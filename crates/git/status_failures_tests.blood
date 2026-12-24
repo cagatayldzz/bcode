@@ -1,0 +1,114 @@
+namespace ws.git
+
+// A status summary never reports a clean or synchronized repository when reading the state failed.
+
+/// Makes `dir` a repository with one commit on `main`.
+fn committed(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, std.test.Asserts } {
+    test_init(dir)
+    test_write(dir, "a.txt", "a")
+    let _ = test_commit(dir, "first", 1000)
+}
+
+/// Gives `main` an upstream on a remote called `origin`.
+fn follow_origin(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    let _ = test_git(dir, ["remote", "add", "origin", "https://example.com/owner/project.git"])
+    let _ = test_git(dir, ["config", "branch.main.remote", "origin"])
+    let _ = test_git(dir, ["config", "branch.main.merge", "refs/heads/main"])
+}
+
+/// Points the remote branch at an id the object database does not hold, as a damaged or half
+/// fetched repository can.
+fn point_remote_branch_at_a_missing_commit(dir: str) needs { std.sys.Fs, std.test.Asserts } {
+    let folder = "$dir/.git/refs/remotes/origin"
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => std.test.fail_msg("could not make $folder") }
+    test_write(folder, "main", "1234567890123456789012345678901234567890\n")
+}
+
+test "a clean and a dirty repository are known" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        committed(dir.path())
+        let .Some(clean) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        assert clean.is_known() && clean.problem().is_none()
+        assert clean.changed() == 0
+        test_write(dir.path(), "b.txt", "b")
+        let .Some(dirty) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        assert dirty.is_known()
+        assert dirty.changed() == 1
+    }
+}
+
+test "an unreadable index is unknown and not clean" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        committed(dir.path())
+        test_write(dir.path(), "b.txt", "b")
+        test_write(dir.path(), ".git/index", "this is not an index")
+        let .Some(found) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        assert !found.is_known()
+        assert std.text.contains(found.status_error ?? "", "Could not read the working tree status")
+        assert found.problem() == found.status_error
+        // No badge for a state nobody saw.
+        assert quick_status(dir.path()).is_none()
+    }
+}
+
+test "a failed refresh keeps the last known changes marked as stale" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        committed(dir.path())
+        test_write(dir.path(), "b.txt", "b")
+        let .Some(before) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        test_write(dir.path(), ".git/index", "this is not an index")
+        let .Some(failed) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        assert failed.changes.len() == 0
+        let kept = failed.clone().keep_last_known(before)
+        assert kept.changes.len() == 1 && kept.changes[0].path == "b.txt"
+        // The error stays, so the values show as stale.
+        assert !kept.is_known()
+    }
+}
+
+test "a failed commit count is unknown and not in sync" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        committed(dir.path())
+        follow_origin(dir.path())
+        point_remote_branch_at_a_missing_commit(dir.path())
+        let .Some(found) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        let .Some(sync) = found.sync.clone() else { std.test.fail_msg("no sync state"); return }
+        assert sync.upstream
+        assert sync.counts_error.is_some() && !found.is_known()
+        assert sync.ahead == 0 && sync.behind == 0
+        // The working tree itself was read.
+        assert found.status_error.is_none()
+        assert quick_status(dir.path()).is_none()
+    }
+}
+
+test "counts from before a failed count are carried over" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        committed(dir.path())
+        follow_origin(dir.path())
+        let _ = test_git(dir.path(), ["update-ref", "refs/remotes/origin/main", "HEAD"])
+        let .Some(healthy) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        assert healthy.is_known()
+        let previous = healthy.clone()
+        let .Some(carried) = previous.sync.clone() else { std.test.fail_msg("no sync state"); return }
+        let edited = carried.clone()
+        edited.ahead = 3
+        previous.sync = .Some(move edited)
+        point_remote_branch_at_a_missing_commit(dir.path())
+        let .Some(failed) = summary(dir.path()) else { std.test.fail_msg("no summary"); return }
+        let kept = failed.clone().keep_last_known(previous)
+        let .Some(sync) = kept.sync.clone() else { std.test.fail_msg("no sync state"); return }
+        assert sync.ahead == 3
+        assert !kept.is_known()
+    }
+}

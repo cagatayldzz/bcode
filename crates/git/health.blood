@@ -1,0 +1,57 @@
+namespace ws.git
+
+// Repository health: a few read-only checks of the things that commonly go wrong, each said in a
+// sentence.
+
+/// Loose objects beyond this size, in KiB, are worth packing.
+const LOOSE_KIB: u64 = 102400
+
+/// One check's result.
+pub struct Finding {
+    pub healthy: bool
+    pub text: str
+}
+
+/// Runs the checks: object integrity (`git fsck`), an unfinished operation, a detached HEAD, a
+/// missing identity, and the size of unpacked objects. Nothing is repaired or changed.
+pub fn repository_health(path: str) -> Vec<Finding> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let findings: Vec<Finding> = []
+    let fsck = repo.run(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"])?
+    if fsck.success {
+        findings.push(Finding { healthy: true, text: "All objects the history needs are there." })
+    } else {
+        let detail = ""
+        let taken: u64 = 0
+        for line in std.text.lines("${fsck.stderr}\n${fsck.stdout}") {
+            if line.len() == 0 || taken == 3 { continue }
+            if detail.len() > 0 { detail.push(" ") }
+            detail.push(line)
+            taken += 1
+        }
+        findings.push(Finding { healthy: false, text: "The object database has problems: $detail" })
+    }
+    let unfinished = repo.operation()
+    if unfinished == .Idle {
+        findings.push(Finding { healthy: true, text: "No Git operation is unfinished." })
+    } else {
+        findings.push(Finding { healthy: false, text: "${unfinished.label()} is unfinished. Finish or abort it." })
+    }
+    if repo.head_ref()?.is_none() {
+        findings.push(Finding { healthy: false, text: "HEAD is detached: new commits belong to no branch." })
+    }
+    if repo.config("user.name")?.is_none() || repo.config("user.email")?.is_none() {
+        findings.push(Finding { healthy: false, text: "No name or e-mail is set for commits (user.name, user.email)." })
+    }
+    let loose: u64 = 0
+    for line in std.text.lines(repo.read(["count-objects", "-v"])?) {
+        if without_prefix(line, "size: ") is .Some(size) {
+            loose = try { std.num.parse_u64(std.text.trim(size))? } catch { _ => 0 }
+        }
+    }
+    if loose > LOOSE_KIB {
+        let megabytes = loose / 1024
+        findings.push(Finding { healthy: false, text: "$megabytes MB of objects are not packed. `git gc` packs them." })
+    }
+    findings
+}

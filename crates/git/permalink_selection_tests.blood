@@ -1,0 +1,75 @@
+namespace ws.git
+
+// A permalink for lines chosen in an editor buffer is compared with the committed file, not only
+// with the disk.
+
+/// Makes `dir` a pushed repository (the remote branch reaches HEAD) whose `a.txt` holds the lines
+/// one to five.
+fn pushed_repository(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, std.test.Asserts } {
+    test_init(dir)
+    test_write(dir, "a.txt", "one\ntwo\nthree\nfour\nfive\n")
+    let _ = test_commit(dir, "first", 1000)
+    let _ = test_git(dir, ["update-ref", "refs/remotes/origin/main", "HEAD"])
+}
+
+/// The warning of the link for lines `first..=last` of `buffer`.
+fn warning_for(dir: str, buffer: str, first: u64, last: u64) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session, std.test.Asserts } fails { Failed } {
+    permalink_source_for_selection("$dir/a.txt", Selection { text: buffer.clone(), first, last })?.warning.clone()
+}
+
+test "a clean buffer gives an exact link without a warning" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        pushed_repository(dir.path())
+        assert warning_for(dir.path(), "one\ntwo\nthree\nfour\nfive\n", 2, 3)?.is_none()
+        assert permalink_source("${dir.path()}/a.txt")?.warning.is_none()
+    }
+}
+
+test "unsaved lines above the selection are reported although the disk is clean" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        pushed_repository(dir.path())
+        assert permalink_source("${dir.path()}/a.txt")?.warning.is_none()
+        let warning = warning_for(dir.path(), "new 1\nnew 2\none\ntwo\nthree\nfour\nfive\n", 4, 5)? ?? ""
+        assert std.text.contains(warning, "unsaved or local changes")
+    }
+}
+
+test "unsaved deletions and edits inside the selection are reported" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        pushed_repository(dir.path())
+        // A deleted line moves the text.
+        assert warning_for(dir.path(), "one\nthree\nfour\nfive\n", 2, 3)?.is_some()
+        // An edit inside the lines.
+        assert warning_for(dir.path(), "one\ntwo changed\nthree\nfour\nfive\n", 2, 2)?.is_some()
+        // Lines the buffer no longer has.
+        assert warning_for(dir.path(), "one\ntwo\nthree\n", 4, 5)?.is_some()
+    }
+}
+
+test "an edit that leaves the selected lines in place does not warn" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        pushed_repository(dir.path())
+        assert warning_for(dir.path(), "one\ntwo\nthree\nfour\nfive\nsix\n", 2, 3)?.is_none()
+        // Line endings of the buffer do not matter.
+        assert warning_for(dir.path(), "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n", 2, 3)?.is_none()
+    }
+}
+
+test "an unpushed commit and changed lines are both told" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        pushed_repository(dir.path())
+        let _ = test_git(dir.path(), ["update-ref", "-d", "refs/remotes/origin/main"])
+        let warning = warning_for(dir.path(), "x\none\ntwo\nthree\nfour\nfive\n", 3, 3)? ?? ""
+        assert std.text.contains(warning, "not pushed") && std.text.contains(warning, "unsaved or local changes")
+    }
+}

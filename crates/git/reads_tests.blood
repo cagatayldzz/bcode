@@ -1,0 +1,91 @@
+namespace ws.git
+
+// Behavior the gcode tests of this area do not cover: the guard, cancellation, renames, and the
+// gcode bugs that were fixed while porting (subfolders and linked worktrees).
+
+test "a subfolder, a submodule and a linked worktree name their branch" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let module = std.test.TempDir.new()?
+        defer module.close_quiet()
+        test_init(module.path())
+        test_write(module.path(), "m.txt", "m\n")
+        let _ = test_commit(module.path(), "module", 1000)
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        std.sys.Fs.make_dir_all("$root/sub")?
+        test_write(root, "sub/a.txt", "one\n")
+        let _ = test_commit(root, "first", 1000)
+        let _ = test_git(root, ["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", module.path().clone(), "dep"])
+        let holder = std.test.TempDir.new()?
+        defer holder.close_quiet()
+        let linked = "${holder.path()}/linked"
+        let _ = test_git(root, ["worktree", "add", "--quiet", "-b", "side", linked.clone()])
+        assert checked_out_branch("$root/sub") == Option.Some("main")
+        assert checked_out_branch("$root/dep") == Option.Some("main")
+        assert checked_out_branch(linked) == Option.Some("side")
+    }
+}
+
+test "a project in a subfolder gets line counts and a moved file is one rename" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        std.sys.Fs.make_dir_all("$root/sub")?
+        test_write(root, "sub/a.txt", "one\ntwo\nthree\n")
+        let _ = test_commit(root, "first", 1000)
+        std.sys.Fs.rename("$root/sub/a.txt", "$root/sub/b.txt")?
+        let .Some(moved) = summary("$root/sub") else { std.test.fail_msg("no summary"); return }
+        assert moved.changes.len() == 1 && moved.changes[0].kind == .Renamed
+        assert moved.changes[0].path == "sub/b.txt"
+        test_write(root, "sub/new.txt", "n\n")
+        let counts = line_counts("$root/sub")
+        assert counts.contains("sub/new.txt")
+        // The index of the repository was not touched.
+        assert test_git(root, ["diff", "--cached", "--name-only"]).len() == 0
+    }
+}
+
+test "an untrusted repository cannot make a read run its programs" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one\n")
+        let _ = test_commit(root, "first", 1000)
+        let marker = "$root/ran"
+        let _ = test_git(root, ["config", "core.fsmonitor", "touch $marker"])
+        let .Some(_) = summary(root) else { std.test.fail_msg("no summary"); return }
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "a search finds messages and changes and can be cancelled" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "needle\n")
+        let _ = test_commit(root, "Add the Thing", 1000)
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        assert search_commits(root, "the thing", .Message, cancel)?.len() == 1
+        assert search_commits(root, "needle", .Content, cancel)?.len() == 1
+        cancel.cancel()
+        let message = try {
+            let _ = search_commits(root, "needle", .Content, cancel)?
+            ""
+        } catch { Failed { message } => message.clone() }
+        assert message == CANCELLED
+    }
+}
+
+test "the version of git is read from its answer" {
+    assert parse_git_version("git version 2.39.5 (Apple Git-154)") == Option.Some((2u64, 39u64))
+    assert parse_git_version("nonsense").is_none()
+}

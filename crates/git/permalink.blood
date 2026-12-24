@@ -1,0 +1,96 @@
+namespace ws.git
+
+// What a permanent link to lines of a file needs: the commit, the file's path in the repository,
+// and what to warn about when the link would not show the same lines.
+
+/// Where a link to a file points.
+pub struct PermalinkSource {
+    /// The full id of HEAD.
+    pub commit: str
+    /// The file relative to the repository, with `/` between folders.
+    pub file: str
+    pub warning: Option<str>
+}
+
+/// The text of the editor buffer a selection was made in, and the lines selected in it.
+pub struct Selection {
+    /// The whole buffer, saved or not.
+    pub text: str
+    /// The first selected line, counted from 1.
+    pub first: u64
+    /// The last selected line, counted from 1.
+    pub last: u64
+}
+
+/// The lines `first..=last` (counted from 1) of `text`, without their line endings; `.None` when
+/// the range reaches past the end.
+fn lines_of(text: str, first: u64, last: u64) -> Option<str> {
+    if first == 0 || last + 1 < first { return .None }
+    let lines = std.text.split(text, "\n")
+    let count = lines.len()
+    // A final line break starts no line.
+    if count > 0 && lines[count - 1].len() == 0 { count -= 1 }
+    if last > count { return .None }
+    let chosen = ""
+    for i in (first - 1)..last {
+        let line = lines[i].clone()
+        chosen.push(if line.ends_with("\r") { line[0..(line.len() - 1)].clone() } else { line })
+        chosen.push("\n")
+    }
+    .Some(chosen)
+}
+
+/// Shared by both readers: `selection` is `.None` when only the file on disk matters.
+fn permalink(file: str, selection: Option<Selection>) -> PermalinkSource needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let canonical_file = try { std.sys.Fs.resolve(file)? } catch { std.sys.IoError { .. } => fail refused("The file could not be read.") }
+    let folder = try { std.path.parent(canonical_file)? } catch { _ => fail refused("The file has no folder.") }
+    let repo = open(folder)?
+    let root = repo.working_tree()?
+    let .Some(relative) = without_prefix(canonical_file, "$root/") else { fail refused("The file is outside the repository.") }
+    let .Some(head) = repo.resolve("HEAD^{commit}")? else { fail refused("This repository has no commit yet.") }
+    let listed = repo.read(["-C", root.clone(), "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", relative.clone()])?
+    let entry = std.text.split_whitespace(std.text.split(listed, "\t")[0])
+    if entry.len() < 3 { fail refused("Commit the file first: it is not part of HEAD.") }
+    // What the link is compared with: the buffer when the lines come from one, otherwise the file
+    // on disk.
+    let current = ""
+    if selection is .Some(chosen) {
+        current = first_line(repo.feed(["hash-object", "--no-filters", "--stdin"], chosen.text)?)
+    } else {
+        current = first_line(repo.read(["hash-object", "--no-filters", "--", canonical_file.clone()])?)
+    }
+    // A branch of the remote that reaches HEAD means the service has the commit.
+    let pushed = repo.read(["for-each-ref", "--contains", head.clone(), "refs/remotes"])?.len() > 0
+    // Both problems matter, so both are told: an unpushed commit must not hide that the lines may
+    // be wrong.
+    let warnings: Vec<str> = []
+    if !pushed { warnings.push("This commit is not pushed yet, so the link will not work until it is.") }
+    if current != entry[2] {
+        if selection is .Some(chosen) {
+            // The link is still exact when the selected lines are the same lines of the commit.
+            let committed = repo.blob_text(entry[2])?
+            let before = lines_of(committed, chosen.first, chosen.last)
+            let after = lines_of(chosen.text, chosen.first, chosen.last)
+            // A range that could not be read on either side is not a match.
+            let same = false
+            if before is .Some(old) && after is .Some(new) { same = old == new }
+            if !same { warnings.push("The selected lines differ from the commit because of unsaved or local changes, so the link may show other lines.") }
+        } else {
+            warnings.push("The file has local changes, so the link may show other lines.")
+        }
+    }
+    let warning: Option<str> = if warnings.len() == 0 { .None } else { .Some(std.text.join(warnings, " ")) }
+    PermalinkSource { commit: head.clone(), file: relative.clone(), warning: move warning }
+}
+
+/// The link's commit and path for a file of the working tree. The file has to be part of HEAD.
+/// Only the file on disk is looked at.
+pub fn permalink_source(file: str) -> PermalinkSource needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    permalink(file, .None)?
+}
+
+/// Like `permalink_source` for lines chosen in an editor buffer, whose numbers are checked against
+/// the committed file.
+pub fn permalink_source_for_selection(file: str, move selection: Selection) -> PermalinkSource needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    permalink(file, .Some(move selection))?
+}

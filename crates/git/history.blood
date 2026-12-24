@@ -1,0 +1,321 @@
+namespace ws.git
+
+// Reading the history of a repository: the commit list, the history of one file, one commit with
+// its changes, and the cheap stamp that tells whether any of it moved.
+
+/// A person named in a commit.
+pub struct Person { pub name: str, pub email: str }
+
+/// A commit in the history list.
+pub struct CommitInfo {
+    /// The full id.
+    pub id: str
+    /// The first seven characters of the id.
+    pub short: str
+    /// The first paragraph of the message as one line.
+    pub summary: str
+    /// The full ids of its parents, the first parent first.
+    pub parents: Vec<str>
+    pub author: str
+    /// The people named in `Co-authored-by:` lines of the message; the author is left out.
+    pub co_authors: Vec<Person>
+    /// When it was made, in seconds since 1970.
+    pub time: i64
+    /// Not on the remote yet: the branch's upstream does not have it (or, without an upstream, no
+    /// remote branch does).
+    pub unpushed: bool = false
+    /// The tags that point at it.
+    pub tags: Vec<str> = []
+}
+
+/// A commit with what it changed.
+pub struct CommitDetail {
+    pub info: CommitInfo
+    /// The message after its first line.
+    pub body: str
+    /// The author's e-mail address, empty when the commit has none.
+    pub author_email: str
+    /// The files it changed, sorted by path (against its first parent; a first commit against
+    /// nothing).
+    pub files: Vec<Change>
+    pub additions: u64
+    pub deletions: u64
+}
+
+/// The fields `read_commits` asks for; each record ends with a NUL byte.
+const COMMIT_FORMAT: str = "--format=%H%x00%P%x00%an%x00%ae%x00%ct%x00%B"
+
+/// How many fields `COMMIT_FORMAT` writes for one commit.
+const COMMIT_FIELDS: u64 = 6
+
+/// The `Co-authored-by: Name <email>` lines of a message, each person once, without the author
+/// (matched by e-mail address).
+fn co_authors(message: str, author_email: str) -> Vec<Person> {
+    let people: Vec<Person> = []
+    for line in std.text.lines(message) {
+        let colon = try { line.find(":")? } catch { _ => continue }
+        if std.text.ascii_lower_str(std.text.trim(line[0..colon].clone())) != "co-authored-by" { continue }
+        let value = std.text.trim(line[(colon + 1)..line.len()].clone())
+        let parts = std.text.split(value, "<")
+        let name = value.clone()
+        let email = ""
+        if parts.len() > 1 {
+            let rest = parts[parts.len() - 1].clone()
+            name = std.text.trim(value[0..(value.len() - rest.len() - 1)].clone())
+            email = std.text.trim(rest)
+            while email.ends_with(">") { email = std.text.trim(email[0..(email.len() - 1)].clone()) }
+        }
+        let lowered = std.text.ascii_lower_str(email)
+        let is_author = email.len() > 0 && lowered == std.text.ascii_lower_str(author_email)
+        let repeated = false
+        for other in people {
+            if email.len() == 0 {
+                if other.name == name { repeated = true }
+            } else if std.text.ascii_lower_str(other.email) == lowered {
+                repeated = true
+            }
+        }
+        if name.len() > 0 && !is_author && !repeated { people.push(Person { name, email }) }
+    }
+    people
+}
+
+/// The first paragraph of a message joined into one line, as Git's summary.
+fn summary_line(message: str) -> str {
+    let summary = ""
+    for line in std.text.lines(message) {
+        let text = std.text.trim(line)
+        if text.len() == 0 {
+            if summary.len() > 0 { break }
+            continue
+        }
+        if summary.len() > 0 { summary.push(" ") }
+        summary.push(text)
+    }
+    summary
+}
+
+/// A commit as read, with the message it came from.
+struct Commit {
+    info: CommitInfo
+    message: str
+    email: str
+}
+
+/// The commits of `COMMIT_FORMAT` output written with `-z`.
+fn parse_commits(text: str) -> Vec<Commit> {
+    let fields = std.text.split(text, "\0")
+    let commits: Vec<Commit> = []
+    let i: u64 = 0
+    while i + COMMIT_FIELDS <= fields.len() {
+        let id = fields[i].clone()
+        let email = fields[i + 3].clone()
+        let message = fields[i + 5].clone()
+        let time: i64 = try { std.num.parse_i64(fields[i + 4])? } catch { _ => 0 }
+        let short = if id.len() > 7 { id[0..7].clone() } else { id.clone() }
+        let info = CommitInfo {
+            id,
+            short,
+            summary: summary_line(message),
+            parents: std.text.split_whitespace(fields[i + 1]),
+            author: fields[i + 2].clone(),
+            co_authors: co_authors(message, email),
+            time,
+        }
+        commits.push(Commit { info: move info, message, email })
+        i += COMMIT_FIELDS
+    }
+    commits
+}
+
+/// Runs `git log` with `selection` and reads the commits it lists.
+fn Repo.read_commits(repo: Repo, selection: Vec<str>) -> Vec<Commit> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let arguments: Vec<str> = ["log", "-z", "--no-show-signature", "--no-decorate", "--encoding=UTF-8", COMMIT_FORMAT]
+    for argument in selection { arguments.push(argument.clone()) }
+    arguments.push("--")
+    parse_commits(repo.read(arguments)?)
+}
+
+/// The rows of commits, without what only some readers know.
+fn rows_of(move commits: Vec<Commit>) -> Vec<CommitInfo> {
+    let rows: Vec<CommitInfo> = []
+    for commit in commits { rows.push(commit.info.clone()) }
+    rows
+}
+
+/// The non-empty lines of a command's output as a set.
+fn line_set(text: str) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for line in std.text.lines(text) {
+        if line.len() > 0 { let _new = set.insert(line.clone()) }
+    }
+    set
+}
+
+/// The commits the remote does not have: from HEAD without what the upstream (else every remote
+/// branch) reaches. Empty without a remote.
+fn Repo.unpushed(repo: Repo) -> Set<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if repo.remotes()?.len() == 0 { return Set.new() }
+    let upstream = repo.resolve("HEAD@{upstream}")?
+    let arguments: Vec<str> = ["rev-list", "HEAD", "--not"]
+    if upstream is .Some(id) { arguments.push(id.clone()) } else { arguments.push("--remotes") }
+    arguments.push("--")
+    line_set(repo.read(arguments)?)
+}
+
+/// The tag names of each tagged commit.
+fn Repo.tags_by_commit(repo: Repo) -> Map<str, Vec<str>> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    // `-d` adds the commit behind each annotated tag, marked `^{}`. Exit code 1 means no tags.
+    let output = repo.run(["show-ref", "--tags", "--dereference"])?
+    let names: Vec<str> = []
+    let targets: Vec<str> = []
+    for line in std.text.lines(output.stdout) {
+        let words = std.text.split(line, " ")
+        if words.len() < 2 { continue }
+        let name = without_prefix(words[1], "refs/tags/") ?? words[1].clone()
+        if name.ends_with("^{}") {
+            // The peeled line follows its tag and replaces the tag object's id.
+            if targets.len() > 0 {
+                let last = targets.len() - 1
+                targets[last] = words[0].clone()
+            }
+        } else {
+            names.push(name)
+            targets.push(words[0].clone())
+        }
+    }
+    let tags: Map<str, Vec<str>> = Map.new()
+    for i in 0..names.len() {
+        let list: Vec<str> = tags.lookup(targets[i]) ?? []
+        list.push(names[i].clone())
+        tags.insert(targets[i].clone(), move list)
+    }
+    tags
+}
+
+/// The last `limit` commits reachable from HEAD, newest first, with which of them are not on the
+/// remote yet and their tags.
+pub fn history(path: str, limit: u64) -> Vec<CommitInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    // Only a branch without commits has an empty history; any other failure is reported, so that
+    // it is not shown as "no commits".
+    if repo.resolve("HEAD^{commit}")?.is_none() {
+        if repo.head_ref()? is .Some(name) && repo.resolve(name)?.is_none() { return [] }
+        fail refused("HEAD does not name a commit.")
+    }
+    let unpushed = repo.unpushed()?
+    let tags = repo.tags_by_commit()?
+    let rows = rows_of(repo.read_commits(["--max-count=$limit", "HEAD"])?)
+    for i in 0..rows.len() {
+        rows[i].unpushed = unpushed.contains(rows[i].id)
+        rows[i].tags = tags.lookup(rows[i].id) ?? []
+    }
+    rows
+}
+
+/// The most recent commits that changed the file at `path`, starting at HEAD.
+pub fn file_history(path: str, limit: u64) -> Vec<CommitInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let folder = try { std.path.parent(path)? } catch { _ => fail refused("The file has no parent folder.") }
+    let parent = try { std.sys.Fs.resolve(folder)? } catch { std.sys.IoError { .. } => fail refused("The folder could not be read.") }
+    let repo = open(parent)?
+    let root = repo.working_tree()?
+    let parts = std.text.split(path, "/")
+    let name = parts[parts.len() - 1].clone()
+    let whole = "$parent/$name"
+    let .Some(relative) = without_prefix(whole, "$root/") else { fail refused("The file is outside the Git working tree.") }
+    if repo.resolve("HEAD^{commit}")?.is_none() { return [] }
+    // `--sparse` keeps every commit of every side branch; only one that differs from its first
+    // parent in the file is followed by a line starting with `:`.
+    let listed = repo.read(["-C", root.clone(), "--literal-pathspecs", "log", "--full-history", "--sparse", "--diff-merges=first-parent", "--raw", "--no-renames", "--no-show-signature", "--format=%H", "HEAD", "--", relative.clone()])?
+    let ids = std.bytes.Bytes.new()
+    let found: u64 = 0
+    let id = ""
+    for line in std.text.lines(listed) {
+        if found == limit { break }
+        if line.starts_with(":") {
+            if id.len() > 0 {
+                ids.push_str(id)
+                ids.push_byte(10)
+                found += 1
+                id = ""
+            }
+        } else if line.len() > 0 {
+            id = line.clone()
+        }
+    }
+    if found == 0 { return [] }
+    let text = repo.feed(["log", "-z", "--no-show-signature", "--no-decorate", "--encoding=UTF-8", COMMIT_FORMAT, "--no-walk=unsorted", "--stdin"], std.text.from_utf8_lossy(ids.view_of()))?
+    rows_of(parse_commits(text))
+}
+
+/// The commit named by an id.
+fn Repo.commit_of(repo: Repo, id: str) -> Commit needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let commits = repo.read_commits(["--max-count=1", id.clone()])?
+    if commits.len() == 0 { fail refused("No commit has the id $id.") }
+    commits[0].clone()
+}
+
+/// `git diff-tree` of a commit against its first parent, or against nothing for a first commit.
+fn Repo.commit_diff(repo: Repo, commit: CommitInfo, options: Vec<str>, files: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let arguments: Vec<str> = ["--literal-pathspecs", "-c", "core.quotepath=false", "diff-tree", "-r", "--no-commit-id", "--no-renames"]
+    for option in options { arguments.push(option.clone()) }
+    if commit.parents.len() > 0 { arguments.push(commit.parents[0].clone()) } else { arguments.push("--root") }
+    arguments.push(commit.id.clone())
+    arguments.push("--")
+    for file in files { arguments.push(file.clone()) }
+    repo.read(arguments)?
+}
+
+/// What a commit says and changed.
+pub fn commit_detail(path: str, id: str) -> CommitDetail needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let commit = repo.commit_of(id)?
+    let fields = std.text.split(repo.commit_diff(commit.info, ["--name-status", "-z"], [])?, "\0")
+    let files: Vec<Change> = []
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let kind: ChangeKind = if fields[i] == "A" { .New } else if fields[i] == "D" { .Deleted } else if fields[i] == "U" { .Conflicted } else { .Modified }
+        files.push(Change { path: fields[i + 1].clone(), kind, staged: false, unstaged: false })
+        i += 2
+    }
+    files.sort_by { (a: Change, b: Change) -> std.Ordering => a.path.cmp(b.path) }
+    let additions: u64 = 0
+    let deletions: u64 = 0
+    for record in std.text.split(repo.commit_diff(commit.info, ["--numstat", "-z"], [])?, "\0") {
+        let counts = std.text.split(record, "\t")
+        if counts.len() < 3 { continue }
+        additions += try { std.num.parse_u64(counts[0])? } catch { _ => 0 }
+        deletions += try { std.num.parse_u64(counts[1])? } catch { _ => 0 }
+    }
+    let body = ""
+    let cut: Option<u64> = try { .Some(commit.message.find("\n")?) } catch { _ => .None }
+    if cut is .Some(at) { body = std.text.trim(commit.message[(at + 1)..commit.message.len()].clone()) }
+    CommitDetail { info: commit.info.clone(), body, author_email: commit.email.clone(), files: move files, additions, deletions }
+}
+
+/// The unified diff of one file in a commit, against its first parent, with the whole file as
+/// context. `file` is relative to the repository.
+pub fn commit_file_diff(path: str, id: str, file: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let commit = repo.commit_of(id)?
+    let context = WHOLE_FILE
+    let options = patch_options()
+    options.push("--patch")
+    options.push("-U$context")
+    repo.commit_diff(commit.info, options, [file.clone()])?
+}
+
+/// A cheap stamp of HEAD and of every branch tip and tag, without walking commits. It moves when
+/// any of them does, also one that is not checked out.
+pub fn history_stamp(path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        let target = repo.resolve("HEAD")? ?? ""
+        let head = repo.head_ref()? ?? ""
+        let refs = repo.read(["for-each-ref", "--sort=refname", "--format=%(refname) %(objectname)", "refs/heads", "refs/remotes", "refs/tags"])?
+        let all = "$head\n$refs"
+        let hash = std.hash.xxh64(std.bytes.of_str(all).view_of(), 0)
+        .Some("$target:$hash")
+    } catch { Failed { .. } => .None }
+}

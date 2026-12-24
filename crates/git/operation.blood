@@ -1,0 +1,49 @@
+namespace ws.git
+
+/// Git's current worktree operation, used to guard commands and show recovery actions.
+@derive(Copy, Eq)
+pub enum Operation {
+    Idle
+    Merge
+    Rebase
+    CherryPick
+    Revert
+    Bisect
+    ApplyMailbox
+}
+
+/// Names the operation for status text and blocked-action messages.
+pub fn Operation.label(operation: Operation) -> str {
+    match operation {
+        .Idle => "No Git operation"
+        .Merge => "Merge"
+        .Rebase => "Rebase"
+        .CherryPick => "Cherry-pick"
+        .Revert => "Revert"
+        .Bisect => "Bisect"
+        .ApplyMailbox => "Patch application"
+    }
+}
+
+/// Whether the marker `name` exists in the git directory.
+fn marker(repo: Repo, name: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists("${repo.git_dir}/$name")? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The operation the marker files of the git directory say is unfinished, in libgit2's order.
+fn Repo.operation(repo: Repo) -> Operation needs { std.sys.Fs } {
+    if marker(repo, "rebase-merge") { return .Rebase }
+    if marker(repo, "rebase-apply/rebasing") { return .Rebase }
+    // Without `rebasing` the folder belongs to `git am`.
+    if marker(repo, "rebase-apply") { return .ApplyMailbox }
+    if marker(repo, "MERGE_HEAD") { return .Merge }
+    if marker(repo, "REVERT_HEAD") { return .Revert }
+    if marker(repo, "CHERRY_PICK_HEAD") { return .CherryPick }
+    if marker(repo, "BISECT_LOG") { return .Bisect }
+    .Idle
+}
+
+/// Reads the repository operation for an opened project.
+pub fn operation(path: str) -> Operation needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    open(path)?.operation()
+}

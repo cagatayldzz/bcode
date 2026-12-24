@@ -357,13 +357,13 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/git/tests/editor_diff.rs` (#10)
 
-- [ ] block_operations_leave_other_changes_intact_and_reject_a_stale_preview
+- [x] block_operations_leave_other_changes_intact_and_reject_a_stale_preview
 
 ## `crates/git/tests/graph.rs` (#10)
 
-- [ ] a_merge_opens_a_second_lane_that_closes_at_the_fork
-- [ ] a_detached_head_is_in_the_graph_and_its_lost_commits_can_be_previewed
-- [ ] a_large_history_is_cut_at_the_limit_and_stays_in_one_lane
+- [x] a_merge_opens_a_second_lane_that_closes_at_the_fork
+- [x] a_detached_head_is_in_the_graph_and_its_lost_commits_can_be_previewed
+- [x] a_large_history_is_cut_at_the_limit_and_stays_in_one_lane
 
 ## `crates/git/tests/head_repair.rs` (#11)
 
@@ -372,17 +372,17 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/git/tests/history.rs` (#10)
 
-- [ ] history_lists_commits_newest_first_with_author_time_and_short_id
-- [ ] an_empty_repository_has_no_history
-- [ ] commits_the_remote_does_not_have_are_marked_and_tags_are_listed
-- [ ] a_commit_lists_its_files_with_kinds_and_line_totals
-- [ ] the_diff_of_one_file_in_a_commit_shows_only_that_file
-- [ ] undoing_the_last_commit_keeps_its_changes_and_returns_its_message
-- [ ] only_a_last_unpushed_commit_that_has_a_parent_can_be_undone
-- [ ] a_tag_is_created_on_a_commit_and_shows_in_the_history
-- [ ] the_history_stamp_changes_only_when_a_commit_is_made
-- [ ] co_authors_are_read_from_the_message_without_the_author_or_repeats
-- [ ] blame_uses_the_current_buffer_and_ignores_unsaved_lines
+- [x] history_lists_commits_newest_first_with_author_time_and_short_id
+- [x] an_empty_repository_has_no_history
+- [x] commits_the_remote_does_not_have_are_marked_and_tags_are_listed
+- [x] a_commit_lists_its_files_with_kinds_and_line_totals
+- [x] the_diff_of_one_file_in_a_commit_shows_only_that_file
+- [ ] undoing_the_last_commit_keeps_its_changes_and_returns_its_message (tests a write; port with #11)
+- [ ] only_a_last_unpushed_commit_that_has_a_parent_can_be_undone (tests a write; port with #11)
+- [ ] a_tag_is_created_on_a_commit_and_shows_in_the_history (tests a write; port with #11)
+- [x] the_history_stamp_changes_only_when_a_commit_is_made
+- [x] co_authors_are_read_from_the_message_without_the_author_or_repeats
+- [x] blame_uses_the_current_buffer_and_ignores_unsaved_lines
 
 ## `crates/git/tests/history_edit.rs` (#11)
 
@@ -437,11 +437,11 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/git/tests/permalink_selection.rs` (#10)
 
-- [ ] a_clean_buffer_gives_an_exact_link_without_a_warning
-- [ ] unsaved_lines_above_the_selection_are_reported_although_the_disk_is_clean
-- [ ] unsaved_deletions_and_edits_inside_the_selection_are_reported
-- [ ] an_edit_that_leaves_the_selected_lines_in_place_does_not_warn
-- [ ] an_unpushed_commit_and_changed_lines_are_both_told
+- [x] a_clean_buffer_gives_an_exact_link_without_a_warning
+- [x] unsaved_lines_above_the_selection_are_reported_although_the_disk_is_clean
+- [x] unsaved_deletions_and_edits_inside_the_selection_are_reported
+- [x] an_edit_that_leaves_the_selected_lines_in_place_does_not_warn
+- [x] an_unpushed_commit_and_changed_lines_are_both_told
 
 ## `crates/git/tests/project_status.rs` (#11)
 
@@ -497,9 +497,9 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/git/tests/shell_path.rs` (#10)
 
-- [ ] the_path_is_read_from_between_the_markers_despite_shell_noise
-- [ ] output_without_markers_gives_no_path
-- [ ] the_script_prints_the_whole_path_between_the_markers
+- [x] the_path_is_read_from_between_the_markers_despite_shell_noise
+- [x] output_without_markers_gives_no_path
+- [x] the_script_prints_the_whole_path_between_the_markers
 
 ## `crates/git/tests/staging.rs` (#11)
 
@@ -520,11 +520,11 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/git/tests/status_failures.rs` (#10)
 
-- [ ] a_clean_and_a_dirty_repository_are_known
-- [ ] an_unreadable_index_is_unknown_and_not_clean
-- [ ] a_failed_refresh_keeps_the_last_known_changes_marked_as_stale
-- [ ] a_failed_commit_count_is_unknown_and_not_in_sync
-- [ ] counts_from_before_a_failed_count_are_carried_over
+- [x] a_clean_and_a_dirty_repository_are_known
+- [x] an_unreadable_index_is_unknown_and_not_clean
+- [x] a_failed_refresh_keeps_the_last_known_changes_marked_as_stale
+- [x] a_failed_commit_count_is_unknown_and_not_in_sync
+- [x] counts_from_before_a_failed_count_are_carried_over
 
 ## `crates/git/tests/submodules.rs` (#11)
 

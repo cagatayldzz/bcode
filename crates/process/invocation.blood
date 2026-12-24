@@ -33,6 +33,9 @@ pub struct Invocation {
     input: str = ""
     /// Run again and again on a timer, so only a slow or impossible run is logged.
     routine: bool = false
+    /// Keeps the output channel's bytes as they are in `Output.bytes`, for a program that writes
+    /// something other than text.
+    binary: bool = false
 }
 
 /// What a program that ran to its end wrote and how it ended.
@@ -44,6 +47,8 @@ pub struct Output {
     stderr: str
     /// Either channel was longer than the limit.
     truncated: bool
+    /// The output channel's bytes, only for an invocation with `binary`.
+    bytes: Vec<u8> = []
 }
 
 /// Why a program did not run to its end.
@@ -269,7 +274,9 @@ fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs
     // A program that ended well in spite of the request succeeded by itself.
     if !success && stopped is .Some(failure) { fail failure }
     let code: Option<u8> = match status { .Code { code } => .Some(code), _ => .None }
+    let bytes: Vec<u8> = if inv.binary { out.kept.view_of().to_vec() } else { [] }
     Output {
+        bytes: move bytes,
         code,
         success,
         stdout: std.text.from_utf8_lossy(out.kept.view_of()),

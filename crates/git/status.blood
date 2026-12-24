@@ -1,0 +1,392 @@
+namespace ws.git
+
+// The working tree's state: what changed, what waits to be synchronized and what is ignored.
+
+/// How a file differs from the last commit.
+@derive(Copy, Eq)
+pub enum ChangeKind {
+    New
+    Modified
+    Deleted
+    Renamed
+    Conflicted
+}
+
+/// The one-letter mark shown beside the file.
+pub fn ChangeKind.mark(kind: ChangeKind) -> str {
+    match kind {
+        .New => "A"
+        .Modified => "M"
+        .Deleted => "D"
+        .Renamed => "R"
+        .Conflicted => "!"
+    }
+}
+
+/// A changed file, with its path relative to the repository.
+pub struct Change {
+    pub path: str
+    pub kind: ChangeKind
+    pub staged: bool
+    pub unstaged: bool
+    /// Where a renamed file was before, relative to the repository.
+    pub from: Option<str> = .None
+}
+
+/// What the sidebar shows about a project's repository.
+pub struct Summary {
+    /// The checked-out branch, or a short commit id when HEAD is detached.
+    pub branch: str
+    /// Files with changes in the working tree or the index, including untracked ones, sorted by
+    /// path.
+    pub changes: Vec<Change>
+    /// Where the branch stands against its remote; `.None` when the repository has no remote.
+    pub sync: Option<Sync>
+    pub operation: Operation
+    /// Why the changes could not be read. While it is set, `changes` holds no information: an empty
+    /// list means "unknown", never "clean".
+    pub status_error: Option<str>
+}
+
+/// How the checked-out branch relates to its remote.
+pub struct Sync {
+    /// The remote the branch follows, or the first remote while the branch has no upstream yet
+    /// (`origin` when there is one).
+    pub remote: str
+    /// The remote's address.
+    pub url: str
+    /// The branch has an upstream branch on the remote.
+    pub upstream: bool
+    /// Commits only here, to push.
+    pub ahead: u64
+    /// Commits only on the remote, to pull (as of the last fetch).
+    pub behind: u64
+    /// When the remote was last fetched, from the time of `FETCH_HEAD`.
+    pub last_fetched: Option<std.time.Timestamp>
+    /// The branch has at least one commit; a fresh repository has nothing to publish yet.
+    pub has_commits: bool
+    /// Why `ahead` and `behind` could not be counted. While it is set they stand for "unknown".
+    pub counts_error: Option<str>
+    /// The branch has commits the remote's default branch does not.
+    pub mergeable: bool
+}
+
+/// How many files have changes.
+pub fn Summary.changed(s: Summary) -> u64 { s.changes.len() }
+
+/// Whether the changed files and the commit counts were both read. Anything that acts on "nothing
+/// changed" or "nothing to push" must check this first.
+pub fn Summary.is_known(s: Summary) -> bool { s.problem().is_none() }
+
+/// The first reason the state is not fully known, for a message to the user.
+pub fn Summary.problem(s: Summary) -> Option<str> {
+    if s.status_error is .Some(error) { return .Some(error.clone()) }
+    if s.sync is .Some(sync) && sync.counts_error is .Some(error) { return .Some(error.clone()) }
+    .None
+}
+
+/// This summary with what a failed read could not provide taken from `previous`, the last one read
+/// for the same repository. The error stays set, so the values show as stale.
+pub fn Summary.keep_last_known(move s: Summary, previous: Summary) -> Summary {
+    let kept = s
+    if kept.status_error.is_some() {
+        let changes: Vec<Change> = []
+        for change in previous.changes { changes.push(change.clone()) }
+        kept.changes = move changes
+    }
+    if previous.sync is .Some(last) && kept.sync.is_some() {
+        let updated = kept.sync.clone()
+        if updated is .Some(sync) && sync.counts_error.is_some() && sync.remote == last.remote {
+            let carried = sync.clone()
+            carried.ahead = last.ahead
+            carried.behind = last.behind
+            kept.sync = .Some(move carried)
+        }
+    }
+    kept
+}
+
+/// How many files have changes, and whether commits are waiting to be pushed. Read `is_known`
+/// before trusting a zero.
+pub fn Summary.status(s: Summary) -> (u64, bool) {
+    let push = false
+    if s.sync is .Some(sync) { push = sync.has_commits && (sync.ahead > 0 || !sync.upstream) }
+    (s.changed(), push)
+}
+
+/// The letters of one side of a status entry that say the side changed.
+fn is_change(letter: str) -> bool { letter != "." && letter != "?" }
+
+/// The text after the first `count` space-separated fields of a status record.
+fn after_fields(record: str, count: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..count {
+        at = try { record.find_from(" ", at)? } catch { _ => return "" } + 1
+    }
+    record[at..record.len()].clone()
+}
+
+/// The change an `XY` pair of `git status --porcelain=v2` stands for.
+fn tracked_change(xy: str, move path: str, move from: Option<str>) -> Change {
+    let x = xy[0..1].clone()
+    let y = xy[1..2].clone()
+    let kind: ChangeKind = if x == "A" || y == "A" {
+        .New
+    } else if x == "D" || y == "D" {
+        .Deleted
+    } else if x == "R" || y == "R" || x == "C" || y == "C" {
+        .Renamed
+    } else {
+        .Modified
+    }
+    Change { path: move path, kind, staged: is_change(x), unstaged: is_change(y), from: move from }
+}
+
+/// The entries of `git status --porcelain=v2 -z`, sorted by path.
+pub fn parse_status(text: str) -> Vec<Change> {
+    let records = std.text.split(text, "\0")
+    let changes: Vec<Change> = []
+    let i: u64 = 0
+    while i < records.len() {
+        let record = records[i].clone()
+        i += 1
+        if record.starts_with("1 ") {
+            changes.push(tracked_change(record[2..4].clone(), after_fields(record, 8), .None))
+        } else if record.starts_with("2 ") {
+            // A rename is followed by the old path as a record of its own.
+            let from = if i < records.len() { records[i].clone() } else { "" }
+            i += 1
+            changes.push(tracked_change(record[2..4].clone(), after_fields(record, 9), .Some(move from)))
+        } else if record.starts_with("u ") {
+            changes.push(Change { path: after_fields(record, 10), kind: .Conflicted, staged: false, unstaged: false })
+        } else if record.starts_with("? ") {
+            changes.push(Change { path: record[2..record.len()].clone(), kind: .New, staged: false, unstaged: true })
+        }
+    }
+    changes.sort_by { (a: Change, b: Change) -> std.Ordering => a.path.cmp(b.path) }
+    changes
+}
+
+/// The changed files of the working tree. A file moved without telling Git shows as one rename,
+/// which takes a second look with the untracked files marked in a copy of the index.
+fn Repo.changes(repo: Repo) -> Vec<Change> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let arguments: Vec<str> = ["-c", "status.renames=true", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--renames"]
+    let changes = parse_status(repo.read(arguments)?)
+    let untracked: Vec<str> = []
+    let deleted = false
+    for change in changes {
+        if change.kind == .New && !change.staged { untracked.push(change.path.clone()) }
+        if change.kind == .Deleted && change.unstaged { deleted = true }
+    }
+    if !deleted || untracked.len() == 0 { return changes }
+    let index = IntentIndex.create(repo, untracked)?
+    defer index.remove()
+    parse_status(repo.read_with(arguments, "GIT_INDEX_FILE", index.file())?)
+}
+
+/// The branch `HEAD` names, or a short id when it is detached; `.None` when neither can be read.
+fn Repo.branch_name(repo: Repo) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if repo.head_ref()? is .Some(name) {
+        return .Some(without_prefix(name, "refs/heads/") ?? name.clone())
+    }
+    if repo.resolve("HEAD")? is .Some(id) && id.len() >= 7 { return .Some(id[0..7].clone()) }
+    .None
+}
+
+/// The names of the remotes.
+fn Repo.remotes(repo: Repo) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    std.text.lines(repo.read(["remote"])?)
+}
+
+/// A value of the configuration, or `.None` when it is not set.
+fn Repo.config(repo: Repo, key: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.run(["config", "--get", key.clone()])?
+    if output.success { .Some(first_line(output.stdout)) } else { .None }
+}
+
+/// The commits only in `local` and only in `remote`; fails when the history cannot be walked.
+fn Repo.ahead_behind(repo: Repo, local: str, remote: str) -> (u64, u64) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let text = repo.read(["rev-list", "--left-right", "--count", "$local...$remote", "--"])?
+    let words = std.text.split_whitespace(text)
+    if words.len() < 2 { fail refused("Git did not count the commits.") }
+    let ahead: u64 = try { std.num.parse_u64(words[0])? } catch { _ => fail refused("Git did not count the commits.") }
+    let behind: u64 = try { std.num.parse_u64(words[1])? } catch { _ => fail refused("Git did not count the commits.") }
+    (ahead, behind)
+}
+
+/// Whether the branch has anything to bring into the remote's default branch: the one its `HEAD`
+/// points at, else `main`, `master` or `develop`. When that cannot be told, the answer is yes.
+fn Repo.has_work_for_default(repo: Repo, remote: str, branch: Option<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let prefix = "refs/remotes/$remote/"
+    let candidates: Vec<str> = []
+    // A clone records the default branch in the remote's HEAD; a remote added by hand has none.
+    let pointed = repo.run(["symbolic-ref", "-q", "${prefix}HEAD"])?
+    if pointed.success { candidates.push(first_line(pointed.stdout)) }
+    for name in ["main", "master", "develop"] { candidates.push("$prefix$name") }
+    let .Some(name) = branch else { return true }
+    for reference in candidates {
+        if repo.resolve(reference)? is .Some(base) {
+            // The default branch never goes into itself.
+            if (without_prefix(reference, prefix) ?? "") == name { return false }
+            return try { repo.ahead_behind("refs/heads/$name", base)?.0 > 0 } catch { Failed { .. } => true }
+        }
+    }
+    true
+}
+
+/// Compares the current branch with its upstream; `.None` without a remote.
+fn Repo.sync_status(repo: Repo) -> Option<Sync> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let remotes = repo.remotes()?
+    let has_commits = repo.resolve("HEAD")?.is_some()
+    // The checked-out branch, only when it has a commit.
+    let branch: Option<str> = .None
+    if has_commits && repo.head_ref()? is .Some(name) {
+        if without_prefix(name, "refs/heads/") is .Some(short) { branch = .Some(short.clone()) }
+    }
+    let followed = ""
+    let tracking = ""
+    if branch is .Some(name) {
+        let line = first_line(repo.read(["for-each-ref", "--format=%(upstream)%00%(upstream:remotename)", "refs/heads/$name"])?)
+        let fields = std.text.split(line, "\0")
+        if fields.len() == 2 {
+            tracking = fields[0].clone()
+            // A local upstream has no remote.
+            if fields[1] != "." { followed = fields[1].clone() }
+        }
+    }
+    let remote = followed.clone()
+    if remote.len() == 0 {
+        if remotes.len() == 0 { return .None }
+        remote = if remotes.contains("origin") { "origin" } else { remotes[0].clone() }
+    }
+    // An upstream whose ref is gone counts as none.
+    let target: Option<str> = .None
+    if tracking.len() > 0 { target = repo.resolve(tracking)? }
+    let upstream = target.is_some()
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    let counts_error: Option<str> = .None
+    // A branch without an upstream has nothing to count; only a failed count is an error, and it
+    // must not look like "in sync".
+    if target is .Some(other) {
+        try {
+            let (a, b) = repo.ahead_behind("HEAD", other)?
+            ahead = a
+            behind = b
+        } catch {
+            Failed { message } => counts_error = .Some("Could not compare the branch with its remote: $message")
+        }
+    }
+    let last_fetched: Option<std.time.Timestamp> = try { .Some(std.sys.Fs.stat("${repo.git_dir}/FETCH_HEAD")?.modified) } catch { std.sys.IoError { .. } => .None }
+    let url = repo.config("remote.$remote.url")? ?? ""
+    let mergeable = repo.has_work_for_default(remote, branch)?
+    .Some(Sync { remote, url, upstream, ahead, behind, last_fetched, has_commits, counts_error, mergeable })
+}
+
+/// Reads the current branch, the changed files and the sync state of the repository containing
+/// `path`; `.None` when it is not inside one.
+pub fn summary(path: str) -> Option<Summary> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        let .Some(branch) = repo.branch_name()? else { return .None }
+        // A failed read is kept apart from an empty list, so the summary never reports a clean
+        // tree it did not see.
+        let status_error: Option<str> = .None
+        let changes: Vec<Change> = try { repo.changes()? } catch {
+            Failed { message } => {
+                status_error = .Some("Could not read the working tree status: $message")
+                []
+            }
+        }
+        let sync = try { repo.sync_status()? } catch { Failed { .. } => .None }
+        .Some(Summary { branch, changes, sync, operation: repo.operation(), status_error })
+    } catch { Failed { .. } => .None }
+}
+
+/// The branch checked out in a folder; `.None` outside a repository or while no branch is checked
+/// out. A submodule, a linked worktree and a subfolder all answer for their repository.
+pub fn checked_out_branch(path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        let .Some(name) = repo.head_ref()? else { return .None }
+        without_prefix(name, "refs/heads/")
+    } catch { Failed { .. } => .None }
+}
+
+/// What the project menu shows beside a project: the changed files and whether commits wait to be
+/// pushed. `.None` outside a repository and when the state could not be read: no badge is better
+/// than a wrong "clean" one.
+pub fn quick_status(path: str) -> Option<(u64, bool)> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let .Some(found) = summary(path) else { return .None }
+    if found.is_known() { .Some(found.status()) } else { .None }
+}
+
+/// The lines added to and removed from one file.
+pub struct LineCount { pub added: u64, pub removed: u64 }
+
+/// Lines added and removed in each file that differs from the last commit, untracked files
+/// included, by path relative to the repository. Binary files count as zero.
+pub fn line_counts(path: str) -> Map<str, LineCount> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let counts: Map<str, LineCount> = Map.new()
+    try {
+        let .Some(repo) = try_open(path)? else { return counts }
+        let text = repo.working_diff(["--numstat", "-z", "--no-renames"], [], .None)?
+        for record in std.text.split(text, "\0") {
+            let fields = std.text.split(record, "\t")
+            if fields.len() < 3 { continue }
+            let added: u64 = try { std.num.parse_u64(fields[0])? } catch { _ => 0 }
+            let removed: u64 = try { std.num.parse_u64(fields[1])? } catch { _ => 0 }
+            counts.insert(fields[2].clone(), LineCount { added, removed })
+        }
+    } catch { Failed { .. } => return counts }
+    counts
+}
+
+/// The ignore rules (`.gitignore`, `.git/info/exclude`, global excludes) of the repository around a
+/// folder.
+pub struct IgnoreRules {
+    repo: Repo
+    /// The folder given to `open`, as it was written.
+    root: str
+}
+
+/// The ignore rules around `root`; `.None` outside a repository.
+pub fn IgnoreRules.open(root: str) -> Option<IgnoreRules> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(root)? else { return .None }
+        if repo.root.len() == 0 { return .None }
+        .Some(IgnoreRules { repo: move repo, root: root.clone() })
+    } catch { Failed { .. } => .None }
+}
+
+/// The ones of `paths` that Git ignores, asked in one command. Paths lie inside the folder given to
+/// `open`; a path outside it is never ignored.
+pub fn IgnoreRules.ignored(rules: IgnoreRules, paths: Vec<str>) -> Set<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    let found: Set<str> = Set.new()
+    let input = std.bytes.Bytes.new()
+    for path in paths {
+        if path.starts_with("${rules.root}/") {
+            input.push_str(path[(rules.root.len() + 1)..path.len()].clone())
+            input.push_byte(0)
+        }
+    }
+    if input.len() == 0 { return found }
+    try {
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        // `--no-index` judges tracked files by the rules too.
+        let invocation = git_invocation(rules.root, ["check-ignore", "--no-index", "-z", "--stdin"], rules.repo.environment)
+        invocation.input = std.text.from_utf8_lossy(input.view_of())
+        // Exit code 1 only says that nothing is ignored.
+        let output = launch(invocation, never)?
+        for name in std.text.split(output.stdout, "\0") {
+            if name.len() > 0 { let _new = found.insert("${rules.root}/$name") }
+        }
+    } catch { Failed { .. } => return found }
+    found
+}
+
+/// Whether Git ignores `path`.
+pub fn IgnoreRules.is_ignored(rules: IgnoreRules, path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    rules.ignored([path.clone()]).contains(path)
+}

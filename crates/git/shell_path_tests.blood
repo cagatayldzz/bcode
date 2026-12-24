@@ -1,0 +1,20 @@
+namespace ws.git
+
+// The login shell's PATH is taken from output that may hold unrelated text.
+
+test "the path is read from between the markers despite shell noise" {
+    let output = "Welcome back\n__PATH_START__/usr/bin:/Users/someone/.bun/bin__PATH_END__\n"
+    assert extract_path(output) == Option.Some("/usr/bin:/Users/someone/.bun/bin")
+}
+
+test "output without markers gives no path" {
+    assert extract_path("nothing here").is_none()
+    assert extract_path("__PATH_START____PATH_END__").is_none()
+}
+
+test "the script prints the whole path between the markers" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let text = test_program("/bin/sh", ["-c", path_script()], [ws.process.Variable { name: "PATH", value: "/usr/bin:/Users/someone/.bun/bin" }])
+        assert extract_path(text) == Option.Some("/usr/bin:/Users/someone/.bun/bin")
+    }
+}

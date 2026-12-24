@@ -1,0 +1,169 @@
+namespace ws.git
+
+// Patches and file versions of the working tree.
+
+/// Context lines that cover any file: a diff of one file carries the whole file, so that the
+/// interface can expand the unchanged lines between and around the changes.
+const WHOLE_FILE: u64 = 1000000000
+
+/// The options that keep a patch the same whatever the user configured, and that run nothing the
+/// repository names.
+fn patch_options() -> Vec<str> {
+    ["--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-indent-heuristic", "--diff-algorithm=myers", "--inter-hunk-context=0", "--submodule=short"]
+}
+
+/// The id of the tree without files, the base of everything before the first commit.
+fn Repo.empty_tree(repo: Repo) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    first_line(repo.feed(["hash-object", "-t", "tree", "--stdin"], "")?)
+}
+
+/// `git diff` of the files on disk against `base` (else HEAD), limited to `files` (all when
+/// empty), with untracked files shown as new.
+fn Repo.working_diff(repo: Repo, options: Vec<str>, files: Vec<str>, base: Option<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let root = repo.working_tree()?
+    let from = ""
+    if base is .Some(id) {
+        from = id.clone()
+    } else if repo.resolve("HEAD^{tree}")? is .Some(_) {
+        from = "HEAD"
+    } else {
+        from = repo.empty_tree()?
+    }
+    let listing: Vec<str> = ["-C", root.clone(), "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--"]
+    for file in files { listing.push(file.clone()) }
+    let untracked: Vec<str> = []
+    for name in std.text.split(repo.read(listing)?, "\0") {
+        if name.len() > 0 { untracked.push(name.clone()) }
+    }
+    let arguments: Vec<str> = ["-C", root, "--literal-pathspecs", "-c", "core.quotepath=false", "diff"]
+    for option in options { arguments.push(option.clone()) }
+    arguments.push(from)
+    arguments.push("--")
+    for file in files { arguments.push(file.clone()) }
+    if untracked.len() == 0 { return repo.read(arguments)? }
+    let index = IntentIndex.create(repo, untracked)?
+    defer index.remove()
+    repo.read_with(arguments, "GIT_INDEX_FILE", index.file())?
+}
+
+/// A patch of the working tree against HEAD or `base`. `renames` pairs a deleted and a new file.
+fn working_tree_patch(path: str, files: Vec<str>, base: Option<str>, renames: bool, whole: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let options = patch_options()
+    options.push("--patch")
+    options.push(if renames { "--find-renames" } else { "--no-renames" })
+    if whole {
+        let context = WHOLE_FILE
+        options.push("-U$context")
+    }
+    repo.working_diff(options, files, base)?
+}
+
+/// The unified diff of one file against the last commit (staged and unstaged changes together,
+/// untracked files as new), with the whole file as context. `file` is relative to the repository.
+pub fn file_diff(path: str, file: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    working_tree_patch(path, [file.clone()], .None, false, true)?
+}
+
+/// `file_diff` of a renamed file: `from` is where it was before, so the patch shows what changed
+/// inside it.
+pub fn renamed_file_diff(path: str, file: str, from: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    working_tree_patch(path, [file.clone(), from.clone()], .None, true, true)?
+}
+
+/// Every staged and unstaged change against HEAD, including untracked files.
+pub fn all_changes_diff(path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    working_tree_patch(path, [], .None, false, false)?
+}
+
+/// The net changes on disk since a fixed starting commit, including committed and untracked files.
+pub fn changes_since(path: str, base: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    check_id(base)?
+    working_tree_patch(path, [], .Some(base.clone()), true, false)?
+}
+
+/// The unified diff of several files against the last commit, in one pass over the repository.
+/// Names match literally, so `app/[id]/page.tsx` is not read as a pattern.
+pub fn diff_files(path: str, files: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if files.len() == 0 { return "" }
+    working_tree_patch(path, files, .None, false, false)?
+}
+
+/// The absolute path of a file given relative to the repository containing `path`.
+pub fn workdir_file(path: str, file: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        if repo.root.len() == 0 { return .None }
+        .Some("${repo.root}/$file")
+    } catch { Failed { .. } => .None }
+}
+
+/// File contents in HEAD and the working tree, bounded per version for previews.
+pub struct FileVersions {
+    pub original: Option<Vec<u8>>
+    pub current: Option<Vec<u8>>
+}
+
+/// The place of `file` in the working folder, refused when it would leave the repository: an empty,
+/// absolute or `..` part, or a folder that is a symbolic link. The file itself may be a link.
+fn confined(root: str, file: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let parts = std.text.split(file, "/")
+    if file.len() == 0 || file.starts_with("/") { fail refused("Select files inside the repository.") }
+    for part in parts {
+        if part == ".." || part == "." { fail refused("Select files inside the repository.") }
+    }
+    let parent = root.clone()
+    for i in 0..(parts.len() - 1) {
+        parent = "$parent/${parts[i]}"
+        let linked = try { std.sys.Fs.stat(parent)?.kind == .Symlink } catch { std.sys.IoError { .. } => false }
+        if linked { fail refused("$file is behind a symbolic link.") }
+    }
+    "$root/$file"
+}
+
+/// The content of the regular file `file` in HEAD; `.None` when HEAD has no such file.
+fn Repo.head_bytes(repo: Repo, file: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if repo.resolve("HEAD^{tree}")?.is_none() { return .None }
+    let listed = repo.read(["-C", repo.root.clone(), "--literal-pathspecs", "ls-tree", "-z", "--long", "HEAD", "--", file.clone()])?
+    let record = std.text.split(listed, "\t")[0].clone()
+    let words = std.text.split_whitespace(record)
+    if words.len() < 4 || (words[0] != "100644" && words[0] != "100755") { return .None }
+    let size: u64 = try { std.num.parse_u64(words[3])? } catch { _ => return .None }
+    if size > limit { fail refused("The original file is too large to preview.") }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let invocation = git_invocation(repo.path, ["cat-file", "blob", words[2].clone()], repo.environment)
+    invocation.binary = true
+    let output = launch(invocation, never)?
+    if !output.success { fail refused(std.text.trim(output.stderr)) }
+    .Some(output.bytes.clone())
+}
+
+/// The content of a regular file on disk; `.None` when there is none.
+fn disk_bytes(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Failed } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        let found = std.sys.Fs.stat(path)?
+        if found.kind != .File { return .None }
+        if found.len > limit { fail refused("The current file is too large to preview.") }
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => fail refused("Could not read the file.")
+        _ => ?
+    }
+}
+
+/// Reads preview versions of a file whose path may have changed since HEAD. Files are relative to
+/// the repository root; a missing version is `.None`.
+pub fn file_versions_with_original(path: str, file: str, original_file: str, limit: u64) -> FileVersions needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let root = repo.working_tree()?
+    let original = repo.head_bytes(original_file, limit)?
+    let current = disk_bytes(confined(root, file)?, limit)?
+    FileVersions { original: move original, current: move current }
+}
+
+/// Reads regular files relative to the repository root.
+pub fn file_versions(path: str, file: str, limit: u64) -> FileVersions needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    file_versions_with_original(path, file, file, limit)?
+}

@@ -1,0 +1,7 @@
+/// `ws.git`: reading repositories through the `git` program. See docs/decisions/git.md.
+Package {
+    name: "ws.git"
+    version: "0.1.0"
+    deps: [Dep { name: "ws.activity" }, Dep { name: "ws.process" }]
+    test_caps: [.Clock, .Env, .Fs, .Process]
+}

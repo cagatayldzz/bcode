@@ -1,0 +1,274 @@
+namespace ws.git
+
+// Running the `git` program. Every command of this package is built here, so that the rules of
+// docs/decisions/git.md hold for each of them.
+
+/// What a stopped operation reports.
+pub const CANCELLED: str = ws.process.CANCELLED
+
+/// How long a local read may take before it is stopped.
+const TIMEOUT_NS: u64 = 120000000000
+
+/// The most output kept from one command; a read that writes more is reported as too large.
+const OUTPUT_LIMIT: u64 = 67108864
+
+/// The oldest `git` the app works with (`merge-tree --write-tree`).
+const OLDEST_GIT: (u64, u64) = (2, 38)
+
+/// Why a Git operation failed, as a sentence for the user.
+pub struct Failed { pub message: str }
+
+/// The failure carrying `message`.
+fn refused(message: str) -> Failed { Failed { message: message.clone() } }
+
+/// An opened repository: where it is, and the environment every `git` run in it gets.
+pub struct Repo {
+    /// The folder `git` is run in.
+    pub path: str
+    /// The top of the working tree; empty for a bare repository.
+    pub root: str
+    /// The git directory of this working tree.
+    pub git_dir: str
+    /// The git directory shared by all working trees.
+    pub common_dir: str
+    environment: Vec<ws.process.Variable>
+}
+
+/// The variables every `git` gets: stable output, no prompts, no index lock taken by a read, and
+/// the login shell's `PATH`.
+fn base_environment() -> Vec<ws.process.Variable> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, ws.git.Session } {
+    let environment: Vec<ws.process.Variable> = [
+        ws.process.Variable { name: "LC_ALL", value: "C" },
+        ws.process.Variable { name: "GIT_TERMINAL_PROMPT", value: "0" },
+        ws.process.Variable { name: "GIT_OPTIONAL_LOCKS", value: "0" },
+    ]
+    let login = login_shell_path()
+    if login.len() > 0 {
+        let current = std.sys.Env.var("PATH") ?? ""
+        let merged = if current.len() > 0 { "$login:$current" } else { login.clone() }
+        environment.push(ws.process.Variable { name: "PATH", value: merged })
+    }
+    environment
+}
+
+/// A copy of the variables, so that one command can add its own.
+fn copied(environment: Vec<ws.process.Variable>) -> Vec<ws.process.Variable> {
+    let copy: Vec<ws.process.Variable> = []
+    for variable in environment { copy.push(ws.process.Variable { name: variable.name.clone(), value: variable.value.clone() }) }
+    copy
+}
+
+/// Runs a prepared invocation, turning a program that did not run to its end into a sentence.
+fn launch(invocation: ws.process.Invocation, cancel: std.tasks.CancelSource) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    try { ws.process.run_cancellable(invocation, cancel)? } catch {
+        ws.process.Failure.NotStarted { reason } => fail refused("Could not run git: $reason")
+        ws.process.Failure.TimedOut { limit_ns } => {
+            let seconds = limit_ns / 1000000000
+            fail refused("Git did not finish within $seconds seconds and was stopped.")
+        }
+        ws.process.Failure.Cancelled => fail refused(CANCELLED)
+    }
+}
+
+/// The word the activity log shows for a command: its first argument that is not an option.
+fn subcommand(arguments: Vec<str>) -> str {
+    let skip = false
+    for argument in arguments {
+        if skip { skip = false } else if argument == "-c" || argument == "-C" { skip = true } else if !argument.starts_with("-") { return "git $argument" }
+    }
+    "git"
+}
+
+/// The invocation of `git -C path arguments`.
+fn git_invocation(path: str, arguments: Vec<str>, environment: Vec<ws.process.Variable>) -> ws.process.Invocation {
+    let all: Vec<str> = ["-C", path.clone()]
+    for argument in arguments { all.push(argument.clone()) }
+    ws.process.Invocation {
+        program: "git",
+        arguments: move all,
+        environment: copied(environment),
+        timeout_ns: TIMEOUT_NS,
+        limit: OUTPUT_LIMIT,
+        label: subcommand(arguments),
+        routine: true,
+    }
+}
+
+/// What a command wrote when it succeeded; its error text otherwise.
+fn expect(output: ws.process.Output) -> str fails { Failed } {
+    if !output.success {
+        let detail = std.text.trim(output.stderr)
+        fail refused(if detail.len() > 0 { detail } else { output.last_line() })
+    }
+    if output.truncated { fail refused("The result is too large to show.") }
+    output.stdout.clone()
+}
+
+/// `text` without `prefix`, or `.None` when it does not start with it.
+fn without_prefix(text: str, prefix: str) -> Option<str> {
+    if !text.starts_with(prefix) { return .None }
+    .Some(text[prefix.len()..text.len()].clone())
+}
+
+/// The lines of a command's output, without the trailing line break.
+fn first_line(text: str) -> str {
+    let lines = std.text.lines(text)
+    if lines.len() > 0 { lines[0].clone() } else { "" }
+}
+
+/// Looks for the repository that holds `path`; `.None` when there is none. Nothing of the
+/// repository is run.
+fn locate(path: str, environment: Vec<ws.process.Variable>) -> Option<Repo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let found = launch(git_invocation(path, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--is-bare-repository"], environment), never)?
+    if !found.success { return .None }
+    let lines = std.text.lines(found.stdout)
+    if lines.len() < 3 { return .None }
+    let root = ""
+    if lines[2] == "false" {
+        let top = launch(git_invocation(path, ["rev-parse", "--show-toplevel"], environment), never)?
+        // Inside the git directory itself there is no working tree to name.
+        if top.success { root = first_line(top.stdout) }
+    }
+    .Some(Repo { path: path.clone(), root, git_dir: lines[0].clone(), common_dir: lines[1].clone(), environment: copied(environment) })
+}
+
+/// Whether the repository at `path` may run its own programs: a trusted folder belongs to it. A
+/// folder outside any repository (where a clone starts) has nothing of its own to distrust.
+pub fn is_trusted(path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let environment = base_environment()
+    let .Some(repo) = locate(path, environment)? else { return true }
+    trusts(repo, environment)?
+}
+
+/// Whether a trusted folder is `repo`'s path or lies in the same working tree.
+fn trusts(repo: Repo, environment: Vec<ws.process.Variable>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let folder = canonical(repo.path)
+    for root in ws.git.Session.trusted_roots() {
+        if root == folder { return true }
+        if repo.root.len() > 0 && locate(root, environment)? is .Some(other) && other.root == repo.root { return true }
+    }
+    false
+}
+
+/// The environment for commands in `path`. In an untrusted repository it carries the settings that
+/// stop the repository from running programs; Git hands them on to the `git` processes it starts.
+fn guarded_environment(repo: Repo) -> Vec<ws.process.Variable> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let environment = copied(repo.environment)
+    if trusts(repo, repo.environment)? { return environment }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let listed = launch(git_invocation(repo.path, ["config", "--list", "--show-scope", "--includes", "-z"], repo.environment), never)?
+    if !listed.success {
+        let detail = std.text.trim(listed.stderr)
+        fail refused("Git could not read this repository's configuration: $detail")
+    }
+    // Settings go through the environment, not `-c`: a filter or driver name may hold `=`. Settings
+    // the app itself was started with stay, and these come after them.
+    let inherited: u64 = try { std.num.parse_u64(std.sys.Env.var("GIT_CONFIG_COUNT") ?? "0")? } catch { _ => 0 }
+    let settings = overrides(parse_config(listed.stdout))
+    for i in 0..settings.len() {
+        let number = inherited + i
+        environment.push(ws.process.Variable { name: "GIT_CONFIG_KEY_$number", value: settings[i].key.clone() })
+        environment.push(ws.process.Variable { name: "GIT_CONFIG_VALUE_$number", value: settings[i].value.clone() })
+    }
+    let count = inherited + settings.len()
+    environment.push(ws.process.Variable { name: "GIT_CONFIG_COUNT", value: "$count" })
+    environment
+}
+
+/// Opens the repository that holds `path`, or `.None` outside a repository.
+pub fn try_open(path: str) -> Option<Repo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let .Some(found) = locate(path, base_environment())? else { return .None }
+    let guarded = guarded_environment(found)?
+    .Some(Repo { environment: move guarded, path: found.path.clone(), root: found.root.clone(), git_dir: found.git_dir.clone(), common_dir: found.common_dir.clone() })
+}
+
+/// Opens the repository that holds `path`.
+pub fn open(path: str) -> Repo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let .Some(repo) = try_open(path)? else { fail refused("could not find repository at '$path'") }
+    repo
+}
+
+/// The working tree of the repository, or a failure for a bare one.
+fn Repo.working_tree(repo: Repo) -> str fails { Failed } {
+    if repo.root.len() == 0 { fail refused("This repository has no working tree.") }
+    repo.root.clone()
+}
+
+/// Runs a command and answers how it ended, whatever its exit code.
+fn Repo.run(repo: Repo, arguments: Vec<str>) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    launch(git_invocation(repo.path, arguments, repo.environment), never)?
+}
+
+/// Runs a command that must succeed and answers what it wrote.
+fn Repo.read(repo: Repo, arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    expect(repo.run(arguments)?)?
+}
+
+/// Like `read`, giving the command `input` on its standard input.
+fn Repo.feed(repo: Repo, arguments: Vec<str>, input: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let invocation = git_invocation(repo.path, arguments, repo.environment)
+    invocation.input = input.clone()
+    expect(launch(invocation, never)?)?
+}
+
+/// Runs a command that must succeed with `name=value` added to its environment.
+fn Repo.read_with(repo: Repo, arguments: Vec<str>, name: str, value: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let invocation = git_invocation(repo.path, arguments, repo.environment)
+    invocation.environment.push(ws.process.Variable { name: name.clone(), value: value.clone() })
+    expect(launch(invocation, never)?)?
+}
+
+/// The full id a name stands for, or `.None` when it names nothing.
+fn Repo.resolve(repo: Repo, name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.run(["rev-parse", "--verify", "-q", "--end-of-options", name.clone()])?
+    if output.success { .Some(first_line(output.stdout)) } else { .None }
+}
+
+/// The ref `HEAD` points at, or `.None` when it is detached.
+fn Repo.head_ref(repo: Repo) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.run(["symbolic-ref", "-q", "HEAD"])?
+    if output.success { .Some(first_line(output.stdout)) } else { .None }
+}
+
+/// Refuses text that is not an object id, so that it can never be read as an option or a name.
+fn check_id(id: str) fails { Failed } {
+    let good = id.len() >= 4 && id.len() <= 64
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { good = false }
+    }
+    if !good { fail refused("This is not a commit id: $id") }
+}
+
+/// The major and minor number in the output of `git version`.
+pub fn parse_git_version(text: str) -> Option<(u64, u64)> {
+    let words = std.text.split_whitespace(text)
+    if words.len() < 3 { return .None }
+    let parts = std.text.split(words[2], ".")
+    if parts.len() < 2 { return .None }
+    let major: u64 = try { std.num.parse_u64(parts[0])? } catch { _ => return .None }
+    let minor: u64 = try { std.num.parse_u64(parts[1])? } catch { _ => return .None }
+    .Some((major, minor))
+}
+
+/// Checked at startup: says so when `git` is missing or older than the app needs.
+pub fn check_git_version() needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let output = launch(git_invocation(".", ["version"], base_environment()), never)?
+    let text = expect(output)?
+    let (major, minor) = OLDEST_GIT
+    let .Some(found) = parse_git_version(text) else { fail refused("Git did not say its version.") }
+    if found.0 < major || (found.0 == major && found.1 < minor) {
+        fail refused("Git $major.$minor or newer is needed; this is ${found.0}.${found.1}.")
+    }
+}

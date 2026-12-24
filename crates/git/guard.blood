@@ -1,0 +1,151 @@
+namespace ws.git
+
+// Which repositories may run their own programs, and how every other one is kept from it.
+//
+// A folder brings its `.git/config` and hooks with it, and Git runs what they name: a file system
+// monitor, a filter, an SSH command, a credential helper, a hook. In a project the user has not
+// trusted, every `git` this package starts is told to use the user's own value (or nothing) for
+// each such setting.
+
+/// One configured value and whether it comes from the repository itself.
+pub struct ConfigEntry {
+    pub local: bool
+    pub key: str
+    pub value: str
+}
+
+/// One setting forced on a `git` command.
+pub struct Setting { pub key: str, pub value: str }
+
+/// Replaces the folders `owner` trusts. Nothing is trusted until this is called.
+pub fn set_trusted_projects(owner: str, roots: Vec<str>) needs { std.sys.Fs, ws.git.Session } {
+    let resolved: Vec<str> = []
+    for root in roots { resolved.push(canonical(root)) }
+    ws.git.Session.trust(owner, resolved)
+}
+
+/// One spelling for one folder, whichever link led to it.
+fn canonical(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// What the user configured outside this repository; the last value of a key is the one in effect.
+fn own_value(entries: Vec<ConfigEntry>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for entry in entries {
+        if !entry.local && entry.key == key { found = .Some(entry.value.clone()) }
+    }
+    found
+}
+
+/// Records that `key` is forced to the user's own value, or to `fallback`.
+fn force(mut settings: Vec<Setting>, entries: Vec<ConfigEntry>, key: str, fallback: str) {
+    let value = own_value(entries, key) ?? fallback.clone()
+    for i in 0..settings.len() {
+        if settings[i].key == key {
+            settings[i].value = value.clone()
+            return
+        }
+    }
+    settings.push(Setting { key: key.clone(), value })
+}
+
+/// The settings that replace what an untrusted repository configured, in the order Git must read
+/// them.
+pub fn overrides(entries: Vec<ConfigEntry>) -> Vec<Setting> {
+    let settings: Vec<Setting> = []
+    // Set whatever the repository says: hooks live in its folder without any setting, and
+    // submodules carry configurations of their own.
+    force(mut settings, entries, "core.fsmonitor", "false")
+    force(mut settings, entries, "core.hooksPath", "/dev/null")
+    force(mut settings, entries, "protocol.ext.allow", "never")
+    force(mut settings, entries, "submodule.recurse", "false")
+    force(mut settings, entries, "fetch.recurseSubmodules", "false")
+    force(mut settings, entries, "push.recurseSubmodules", "no")
+    force(mut settings, entries, "diff.ignoreSubmodules", "dirty")
+    let helpers: Vec<str> = []
+    for entry in entries {
+        if entry.local { override_local(mut settings, mut helpers, entries, entry) }
+    }
+    settings.sort_by { (a: Setting, b: Setting) -> std.Ordering => a.key.cmp(b.key) }
+    // Helpers add up: an empty value drops every one configured so far, and the user's own are
+    // then added back.
+    if helpers.len() > 0 {
+        settings.push(Setting { key: "credential.helper", value: "" })
+        for entry in entries {
+            if !entry.local && entry.key.starts_with("credential.") && entry.key.ends_with(".helper") {
+                settings.push(Setting { key: entry.key.clone(), value: entry.value.clone() })
+            }
+        }
+    }
+    settings
+}
+
+/// Neutralizes one setting of the repository's own configuration when Git would run it.
+fn override_local(mut settings: Vec<Setting>, mut helpers: Vec<str>, entries: Vec<ConfigEntry>, entry: ConfigEntry) {
+    // Git prints the section and the variable in lower case, and the name between them as written.
+    let parts = std.text.split(entry.key, ".")
+    if parts.len() < 2 { return }
+    let section = parts[0].clone()
+    let variable = parts[parts.len() - 1].clone()
+    let named = parts.len() > 2
+    let name = if named { entry.key[(section.len() + 1)..(entry.key.len() - variable.len() - 1)].clone() } else { "" }
+    let key = entry.key.clone()
+    if section == "core" && !named && variable == "sshcommand" {
+        force(mut settings, entries, key, "ssh")
+    } else if section == "core" && !named && (variable == "askpass" || variable == "gitproxy" || variable == "alternaterefscommand" || variable == "editor" || variable == "pager") {
+        force(mut settings, entries, key, "")
+    } else if (section == "sequence" && !named && variable == "editor") || (section == "pager" && !named) || (section == "diff" && !named && variable == "external") {
+        force(mut settings, entries, key, "")
+    } else if section == "gpg" && variable == "program" && (!named || name == "openpgp") {
+        force(mut settings, entries, key, "gpg")
+    } else if section == "gpg" && name == "ssh" && variable == "program" {
+        force(mut settings, entries, key, "ssh-keygen")
+    } else if section == "gpg" && name == "x509" && variable == "program" {
+        force(mut settings, entries, key, "gpgsm")
+    } else if section == "gpg" && name == "ssh" && variable == "defaultkeycommand" {
+        force(mut settings, entries, key, "")
+    } else if section == "filter" && named && (variable == "clean" || variable == "smudge" || variable == "process") {
+        force(mut settings, entries, key, "")
+        // A required filter that does nothing would fail the command.
+        force(mut settings, entries, "filter.$name.required", "false")
+    } else if (section == "diff" && named && (variable == "command" || variable == "textconv")) || (section == "trailer" && named && (variable == "command" || variable == "cmd")) {
+        force(mut settings, entries, key, "")
+    } else if section == "merge" && named && variable == "driver" {
+        force(mut settings, entries, key, "false")
+    } else if section == "lfs" && (name.starts_with("customtransfer.") || name.starts_with("extension.")) && (variable == "path" || variable == "clean" || variable == "smudge") {
+        force(mut settings, entries, key, "")
+    } else if section == "gc" && !named && variable == "recentobjectshook" {
+        force(mut settings, entries, key, "")
+    } else if section == "hook" && named && variable == "command" {
+        // Hooks written into the configuration are not stopped by `core.hooksPath`.
+        force(mut settings, entries, key, "")
+        force(mut settings, entries, "hook.$name.enabled", "false")
+    } else if section == "submodule" && named && variable == "update" && entry.value.starts_with("!") {
+        force(mut settings, entries, key, "checkout")
+    } else if section == "http" && variable == "sslverify" {
+        force(mut settings, entries, key, "true")
+    } else if (section == "http" && variable == "proxy") || (section == "remote" && named && variable == "proxy") {
+        force(mut settings, entries, key, "")
+    } else if section == "credential" && variable == "helper" && !helpers.contains(key) {
+        helpers.push(key)
+    }
+}
+
+/// The entries of `git config --list --show-scope -z`: each is its scope, then the key and, after a
+/// line break, the value. A key without a value means `true`.
+pub fn parse_config(text: str) -> Vec<ConfigEntry> {
+    let fields = std.text.split(text, "\0")
+    let entries: Vec<ConfigEntry> = []
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let scope = fields[i].clone()
+        let pair = fields[i + 1].clone()
+        let cut: Option<u64> = try { .Some(pair.find("\n")?) } catch { _ => .None }
+        let key = if cut is .Some(at) { pair[0..at].clone() } else { pair.clone() }
+        let value = if cut is .Some(at) { pair[(at + 1)..pair.len()].clone() } else { "true" }
+        entries.push(ConfigEntry { local: scope == "local" || scope == "worktree", key, value })
+        i += 2
+    }
+    entries
+}

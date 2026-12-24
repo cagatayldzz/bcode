@@ -1,0 +1,90 @@
+namespace ws.git
+
+// The reflog of HEAD: where it has been, to find commits that no branch reaches any more.
+
+/// How many reflog entries are read.
+pub const REFLOG_LIMIT: u64 = 200
+
+/// One movement of HEAD, newest first.
+pub struct ReflogEntry {
+    /// The commit HEAD moved to.
+    pub id: str
+    /// What moved it, as Git recorded it: `commit: …`, `reset: moving to …`.
+    pub message: str
+    /// When, in seconds since 1970.
+    pub time: i64
+    /// The commits of this state that HEAD no longer reaches.
+    pub lost: u64
+}
+
+/// How many commits of `parents` (those HEAD does not reach, with their parents) `id` reaches.
+fn count_reached(parents: Map<str, Vec<str>>, id: str) -> u64 {
+    let seen: Set<str> = Set.new()
+    let open: Vec<str> = [id.clone()]
+    while open.len() > 0 {
+        let next = open[open.len() - 1].clone()
+        open.truncate(open.len() - 1)
+        if parents.lookup(next) is .Some(above) && seen.insert(next.clone()) {
+            for parent in above { open.push(parent.clone()) }
+        }
+    }
+    seen.len()
+}
+
+/// The commits reachable from `ids` and not from HEAD, each with its parents, in one command.
+fn Repo.lost_parents(repo: Repo, ids: Vec<str>) -> Map<str, Vec<str>> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let input = std.bytes.Bytes.new()
+    for id in ids {
+        input.push_str(id)
+        input.push_byte(10)
+    }
+    input.push_str("^HEAD\n")
+    let text = repo.feed(["rev-list", "--parents", "--ignore-missing", "--stdin"], std.text.from_utf8_lossy(input.view_of()))?
+    let parents: Map<str, Vec<str>> = Map.new()
+    for line in std.text.lines(text) {
+        let words = std.text.split_whitespace(line)
+        if words.len() == 0 { continue }
+        parents.insert(words[0].clone(), words.slice(1, words.len()))
+    }
+    parents
+}
+
+/// Reads the newest entries of HEAD's reflog. Nothing is changed; recovering is creating a branch
+/// at an entry's commit.
+pub fn reflog(path: str) -> Vec<ReflogEntry> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let has_head = repo.resolve("HEAD^{commit}")?.is_some()
+    if !has_head { return [] }
+    let most = REFLOG_LIMIT
+    let text = repo.read(["log", "--walk-reflogs", "-z", "--no-show-signature", "--date=unix", "--max-count=$most", "--format=%H%x00%gd%x00%gs", "HEAD", "--"])?
+    let fields = std.text.split(text, "\0")
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i + 3 <= fields.len() {
+        ids.push(fields[i].clone())
+        i += 3
+    }
+    let parents = repo.lost_parents(ids)?
+    let entries: Vec<ReflogEntry> = []
+    i = 0
+    while i + 3 <= fields.len() {
+        // The selector reads `HEAD@{seconds}`.
+        let selector = fields[i + 1].clone()
+        let time: i64 = 0
+        let parts = std.text.split(selector, "{")
+        if parts.len() > 1 { time = try { std.num.parse_i64(std.text.split(parts[1], "}")[0])? } catch { _ => 0 } }
+        entries.push(ReflogEntry { id: fields[i].clone(), message: fields[i + 2].clone(), time, lost: count_reached(parents, fields[i]) })
+        i += 3
+    }
+    entries
+}
+
+/// The commits a branch made at `id` would bring back: those reachable from it that HEAD does not
+/// reach, newest first. It previews a recovery without changing anything.
+pub fn lost_commits(path: str, id: str, limit: u64) -> Vec<CommitInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    check_id(id)?
+    let selection: Vec<str> = ["--date-order", "--max-count=$limit", id.clone()]
+    if repo.resolve("HEAD^{commit}")? is .Some(head) { selection.push("^$head") }
+    rows_of(repo.read_commits(selection)?)
+}

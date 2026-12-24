@@ -1,0 +1,95 @@
+namespace ws.git
+
+// The commit graph on merges, a detached HEAD and a large history, in temporary repositories.
+
+/// Makes a commit with an empty tree on the given parents, without moving any reference.
+fn bare_commit(dir: str, message: str, seconds: u64, parents: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    // The empty tree is known to Git without being stored.
+    let tree = std.text.trim(test_git(dir, ["hash-object", "-t", "tree", "/dev/null"]))
+    let arguments: Vec<str> = ["-C", dir.clone(), "commit-tree", tree, "-m", message.clone()]
+    for parent in parents {
+        arguments.push("-p")
+        arguments.push(parent.clone())
+    }
+    std.text.trim(test_program("git", move arguments, test_dates(seconds)))
+}
+
+test "a merge opens a second lane that closes at the fork" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        let base = bare_commit(root, "base", 1000, [])
+        let side = bare_commit(root, "side", 2000, [base.clone()])
+        let _ = test_git(root, ["update-ref", "refs/heads/topic", side.clone()])
+        let main = bare_commit(root, "main", 3000, [base.clone()])
+        let merge = bare_commit(root, "merge", 4000, [main.clone(), side.clone()])
+        let _ = test_git(root, ["update-ref", "refs/heads/main", merge.clone()])
+        let rows = graph(root, 100)?
+        assert rows.len() == 4
+        assert rows[0].info.summary == "merge"
+        assert rows[3].info.summary == "base"
+        assert rows[0].refs == ["HEAD", "main"]
+        assert rows[0].edges == [Edge { from: 0, to: 0, upper: false }, Edge { from: 0, to: 1, upper: false }]
+        assert rows[2].info.summary == "side" && rows[2].lane == 1
+        assert rows[2].edges.contains(Edge { from: 1, to: 0, upper: false })
+        assert rows[3].lane == 0
+        assert rows[3].edges == [Edge { from: 0, to: 0, upper: true }]
+    }
+}
+
+test "a detached head is in the graph and its lost commits can be previewed" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        let base = bare_commit(root, "base", 1000, [])
+        let _ = test_git(root, ["update-ref", "refs/heads/main", base.clone()])
+        let lost = bare_commit(root, "only here", 2000, [base.clone()])
+        let _ = test_git(root, ["update-ref", "--no-deref", "HEAD", lost.clone()])
+        let rows = graph(root, 100)?
+        assert rows[0].info.summary == "only here"
+        assert rows[0].refs == ["HEAD"]
+        let _ = test_git(root, ["symbolic-ref", "HEAD", "refs/heads/main"])
+        let found = lost_commits(root, lost, 10)?
+        assert found.len() == 1 && found[0].summary == "only here"
+        assert lost_commits(root, base, 10)?.len() == 0
+        let refused_name = try {
+            let _ = lost_commits(root, "not-a-commit", 10)?
+            false
+        } catch { Failed { .. } => true }
+        assert refused_name
+    }
+}
+
+test "a large history is cut at the limit and stays in one lane" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        // Three thousand commits are written in one run of `fast-import`.
+        let stream = std.bytes.Bytes.new()
+        for number in 0..3000 {
+            let message = "$number"
+            let length = message.len()
+            let time = 1000 + number
+            stream.push_str("commit refs/heads/main\ncommitter Ada <ada@example.com> $time +0000\ndata $length\n$message\n\n")
+        }
+        let invocation = ws.process.Invocation {
+            program: "git",
+            arguments: ["-C", root.clone(), "fast-import", "--quiet"],
+            input: std.text.from_utf8_lossy(stream.view_of()),
+        }
+        let imported = try { ws.process.run(invocation)?.success } catch {
+            ws.process.Failure.NotStarted { .. } | ws.process.Failure.TimedOut { .. } | ws.process.Failure.Cancelled => false
+        }
+        assert imported
+        let rows = graph(root, 1000)?
+        assert rows.len() == 1000
+        for row in rows { assert row.lane == 0 && row.edges.len() <= 2 }
+        assert lay_out([]).len() == 0
+    }
+}

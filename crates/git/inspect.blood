@@ -1,0 +1,131 @@
+namespace ws.git
+
+// Small reads of a repository: its last commit, authors, line history and where repositories are.
+
+/// Creates the folder `parent/name` (it must not exist yet) and starts a repository on `main` in it.
+pub fn create_project(parent: str, name: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let trimmed = std.text.trim(name)
+    if trimmed.len() == 0 || trimmed.contains("/") || trimmed.contains("\\") || trimmed.starts_with(".") {
+        fail refused("Enter a project name without slashes.")
+    }
+    let path = std.path.join(parent, trimmed)
+    let taken = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail refused("Could not look at $path.") }
+    if taken { fail refused("$path already exists.") }
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => fail refused("Could not create $path.") }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let _ = expect(launch(git_invocation(path, ["init", "--quiet", "--initial-branch=main"], base_environment()), never)?)?
+    path
+}
+
+/// The last commit, or `.None` outside a repository or before the first commit.
+fn head_commit(path: str) -> Option<Commit> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        if repo.resolve("HEAD^{commit}")?.is_none() { return .None }
+        let commits = repo.read_commits(["--max-count=1", "HEAD"])?
+        if commits.len() == 0 { .None } else { .Some(commits[0].clone()) }
+    } catch { Failed { .. } => .None }
+}
+
+/// The first line of the last commit's message.
+pub fn head_summary(path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let .Some(commit) = head_commit(path) else { return .None }
+    .Some(commit.info.summary.clone())
+}
+
+/// The full id of the commit HEAD is on; `.None` outside a repository or before the first commit.
+pub fn head_id(path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let .Some(commit) = head_commit(path) else { return .None }
+    .Some(commit.info.id.clone())
+}
+
+/// The summary and the description of a commit's message.
+pub struct Message { pub summary: str, pub description: str }
+
+/// The message of the last commit, to fill the commit box when amending.
+pub fn head_message(path: str) -> Option<Message> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let .Some(commit) = head_commit(path) else { return .None }
+    let cut: Option<u64> = try { .Some(commit.message.find("\n")?) } catch { _ => .None }
+    let summary = if cut is .Some(at) { commit.message[0..at].clone() } else { commit.message.clone() }
+    let rest = if cut is .Some(at) { commit.message[(at + 1)..commit.message.len()].clone() } else { "" }
+    .Some(Message { summary: std.text.trim(summary), description: std.text.trim(rest) })
+}
+
+/// People who made recent commits, the person committing excluded: the suggestions for a
+/// co-author. Scans at most `scan` commits and returns at most `limit` people, most recent first.
+pub fn recent_authors(path: str, scan: u64, limit: u64) -> Vec<Person> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let found: Vec<Person> = []
+    try {
+        let .Some(repo) = try_open(path)? else { return found }
+        if repo.resolve("HEAD^{commit}")?.is_none() { return found }
+        let me = std.text.ascii_lower_str(repo.config("user.email")? ?? "")
+        let seen: Set<str> = Set.new()
+        let listed = repo.read(["log", "--no-show-signature", "--max-count=$scan", "--format=%an%x1f%ae", "HEAD", "--"])?
+        for line in std.text.lines(listed) {
+            if found.len() >= limit { break }
+            let parts = std.text.split(line, "\u{1f}")
+            if parts.len() < 2 { continue }
+            let key = std.text.ascii_lower_str(parts[1])
+            if parts[0].len() == 0 || key.len() == 0 || key == me || !seen.insert(key.clone()) { continue }
+            found.push(Person { name: parts[0].clone(), email: parts[1].clone() })
+        }
+    } catch { Failed { .. } => return found }
+    found
+}
+
+/// The folders directly inside `folder` that are Git repositories, sorted by name. Folders that
+/// cannot be read are skipped.
+pub fn find_repositories(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    try {
+        for entry in std.sys.Fs.list(folder)? {
+            if std.sys.Fs.exists("$folder/${entry.name}/.git") ?? false { names.push(entry.name.clone()) }
+        }
+    } catch { std.sys.IoError { .. } => return [] }
+    names.sort_by { (a: str, b: str) -> std.Ordering => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    let found: Vec<str> = []
+    for name in names { found.push(std.path.join(folder, name)) }
+    found
+}
+
+/// Commit attribution for a line in the editor's current buffer.
+pub struct LineBlame {
+    pub author: str
+    /// When the commit was made, in seconds since 1970.
+    pub time: i64
+    pub commit: str
+    pub summary: str
+}
+
+/// The attribution in `git blame --porcelain` output of one line; `.None` for a line that is not
+/// committed, which Git marks with an id of zeros.
+pub fn parse_blame(text: str) -> Option<LineBlame> {
+    let lines = std.text.lines(text)
+    if lines.len() == 0 { return .None }
+    let commit = std.text.split(lines[0], " ")[0].clone()
+    let zeros = true
+    for i in 0..commit.len() { if commit.byte(i) != 48 { zeros = false } }
+    if zeros { return .None }
+    let author = "Unknown author"
+    let summary = ""
+    let time: i64 = 0
+    for line in lines {
+        if without_prefix(line, "author ") is .Some(value) { author = value.clone() }
+        if without_prefix(line, "summary ") is .Some(value) { summary = value.clone() }
+        if without_prefix(line, "committer-time ") is .Some(value) { time = try { std.num.parse_i64(value)? } catch { _ => 0 } }
+    }
+    .Some(LineBlame { author, time, commit, summary })
+}
+
+/// Attributes a one-based line to its commit, accounting for insertions and edits in the unsaved
+/// buffer.
+pub fn blame_line(path: str, line: u64, buffer: str) -> Option<LineBlame> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let absolute = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+        let folder = try { std.path.parent(absolute)? } catch { _ => return .None }
+        let .Some(repo) = try_open(folder)? else { return .None }
+        let .Some(relative) = without_prefix(absolute, "${repo.root}/") else { return .None }
+        parse_blame(repo.feed(["-C", repo.root.clone(), "--literal-pathspecs", "blame", "--porcelain", "--no-textconv", "-L", "$line,$line", "--contents", "-", "--", relative.clone()], buffer)?)
+    } catch { Failed { .. } => .None }
+}

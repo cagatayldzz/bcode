@@ -1,0 +1,43 @@
+namespace ws.git
+
+// The `PATH` of the user's login shell. An app opened from the Dock or Finder gets a short `PATH`,
+// so programs the repository's settings name (tools a shell finds) fail with "command not found".
+
+/// Marks where the `PATH` starts in the shell's output.
+const PATH_START: str = "__PATH_START__"
+
+/// Marks where the `PATH` ends.
+const PATH_END: str = "__PATH_END__"
+
+/// The shell script that prints the `PATH` between the markers. The braces matter: without them the
+/// shell reads `$PATH` followed by the end marker as one longer variable name, which is empty.
+pub fn path_script() -> str {
+    "printf '%s' \"$PATH_START$${PATH}$PATH_END\""
+}
+
+/// The `PATH` between the markers; a shell may print a banner or other noise around it.
+pub fn extract_path(output: str) -> Option<str> {
+    let start = try { output.find(PATH_START)? } catch { _ => return .None } + PATH_START.len()
+    let end = try { output.find_from(PATH_END, start)? } catch { _ => return .None }
+    let path = std.text.trim(output[start..end].clone())
+    if path.len() == 0 { .None } else { .Some(path) }
+}
+
+/// The `PATH` the user's login shell would give a terminal, read once per session. Empty when the
+/// shell cannot tell.
+pub fn login_shell_path() -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, ws.git.Session } {
+    if ws.git.Session.cached_path() is .Some(path) { return path.clone() }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    let invocation = ws.process.Invocation {
+        program: if shell.len() > 0 { shell.clone() } else { "/bin/zsh" },
+        arguments: ["-ilc", path_script()],
+        timeout_ns: 10000000000,
+        label: "login shell PATH",
+        routine: true,
+    }
+    let found = try { extract_path(ws.process.run(invocation)?.stdout) ?? "" } catch {
+        ws.process.Failure.NotStarted { .. } | ws.process.Failure.TimedOut { .. } | ws.process.Failure.Cancelled => ""
+    }
+    ws.git.Session.keep_path(found)
+    found
+}

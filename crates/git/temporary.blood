@@ -1,0 +1,75 @@
+namespace ws.git
+
+// Files made for one command, in a folder of their own outside every repository.
+
+/// A private folder under the system's temporary folder, removed by its maker.
+struct Scratch { path: str }
+
+/// Makes a new private folder.
+fn Scratch.create() -> Scratch needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let (process, nonce) = std.sys.Fs.temp_seed("ws-git")
+    let now = std.sys.Clock.wall().ns
+    let path = std.path.join(base, "ws-git-$process-$nonce-$now")
+    try { std.sys.Fs.create_dir_mode(path, 448)? } catch {
+        std.sys.IoError { .. } => fail refused("Could not make a temporary folder.")
+    }
+    Scratch { path }
+}
+
+/// Writes a file below the folder, making the folders above it.
+fn Scratch.write(s: Scratch, name: str, content: str) needs { std.sys.Fs } fails { Failed } {
+    let file = "${s.path}/$name"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? s.path.clone())?
+        std.sys.Fs.write(file, std.bytes.of_str(content))?
+    } catch { std.sys.IoError { .. } => fail refused("Could not write a temporary file.") }
+}
+
+/// Removes the folder and what it holds. A folder left behind does no harm.
+fn Scratch.remove(s: Scratch) needs { std.sys.Fs } {
+    let _removed: bool = try { std.sys.Fs.remove_tree(s.path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// A copy of the index in which the untracked files are marked "to be added", so that a diff or a
+/// status sees them. The repository's own index is never touched.
+struct IntentIndex { scratch: Scratch }
+
+/// The path of the copied index.
+fn IntentIndex.file(index: IntentIndex) -> str { "${index.scratch.path}/index" }
+
+/// Removes the copy.
+fn IntentIndex.remove(index: IntentIndex) needs { std.sys.Fs } { index.scratch.remove() }
+
+/// Copies the index and marks `untracked` (paths relative to the repository) in the copy.
+fn IntentIndex.create(repo: Repo, untracked: Vec<str>) -> IntentIndex needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let scratch = Scratch.create()?
+    let index = IntentIndex { scratch: move scratch }
+    let source = "${repo.git_dir}/index"
+    let present = try { std.sys.Fs.exists(source)? } catch { std.sys.IoError { .. } => false }
+    if present {
+        // `-p` keeps the time of the index, which Git compares with the files to find late changes.
+        let copy = ws.process.Invocation { program: "cp", arguments: ["-p", source.clone(), index.file()], label: "copy index", routine: true }
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        let copied = launch(copy, never)?
+        if !copied.success { fail refused("Could not copy the index.") }
+    }
+    let input = std.bytes.Bytes.new()
+    for path in untracked {
+        // A folder here is a repository of its own, which is not added.
+        if path.ends_with("/") { continue }
+        input.push_str(path)
+        input.push_byte(0)
+    }
+    if input.len() > 0 {
+        let arguments: Vec<str> = ["-C", repo.root.clone(), "--literal-pathspecs", "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"]
+        let invocation = git_invocation(repo.path, arguments, repo.environment)
+        invocation.environment.push(ws.process.Variable { name: "GIT_INDEX_FILE", value: index.file() })
+        invocation.input = std.text.from_utf8_lossy(input.view_of())
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        let _ = expect(launch(invocation, never)?)?
+    }
+    index
+}

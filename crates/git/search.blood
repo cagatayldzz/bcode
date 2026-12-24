@@ -1,0 +1,52 @@
+namespace ws.git
+
+// Searching history: commits whose message mentions a text, or whose changes added or removed it.
+
+/// The most commits a search returns, so a common word does not build a huge list.
+pub const SEARCH_LIMIT: u64 = 100
+
+/// What a search looks at.
+@derive(Copy, Eq)
+pub enum SearchKind {
+    /// The commit message (case-insensitive).
+    Message
+    /// Changes that added or removed the text (Git's pickaxe, `-S`).
+    Content
+}
+
+/// One commit found.
+pub struct FoundCommit {
+    pub id: str
+    pub summary: str
+    pub author: str
+    pub time: i64
+}
+
+/// Searches the history of every branch for `query`, newest first. The text is matched literally,
+/// never as a pattern or an option. Cancelling `cancel` stops the search.
+pub fn search_commits(path: str, query: str, kind: SearchKind, cancel: std.tasks.CancelSource) -> Vec<FoundCommit> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let text = std.text.trim(query)
+    if text.len() == 0 { fail refused("Write what to look for.") }
+    if text.contains("\0") { fail refused("The text cannot contain a null character.") }
+    let repo = open(path)?
+    let most = SEARCH_LIMIT
+    let arguments: Vec<str> = ["log", "--all", "--no-color", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--max-count=$most", "--format=%H%x1f%an%x1f%ct%x1f%s", "--fixed-strings"]
+    if kind == .Message {
+        arguments.push("--regexp-ignore-case")
+        arguments.push("--grep=$text")
+    } else {
+        arguments.push("-S$text")
+    }
+    // Nothing after this marker can be read as an option, whatever the query holds.
+    arguments.push("--")
+    let output = expect(launch(git_invocation(repo.path, arguments, repo.environment), cancel)?)?
+    let found: Vec<FoundCommit> = []
+    for line in std.text.lines(output) {
+        let parts = std.text.split(line, "\u{1f}")
+        if parts.len() < 3 { continue }
+        let time: i64 = try { std.num.parse_i64(parts[2])? } catch { _ => continue }
+        let summary = if parts.len() > 3 { parts[3].clone() } else { "" }
+        found.push(FoundCommit { id: parts[0].clone(), summary, author: parts[1].clone(), time })
+    }
+    found
+}

@@ -1,0 +1,56 @@
+namespace ws.git
+
+// Shared by the tests of this package: making and changing throwaway repositories.
+
+/// Runs a program that must succeed and answers what it wrote.
+fn test_program(program: str, move arguments: Vec<str>, move environment: Vec<ws.process.Variable>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    let invocation = ws.process.Invocation { program: program.clone(), arguments: move arguments, environment: move environment }
+    try {
+        let output = ws.process.run(invocation)?
+        if !output.success { std.test.fail_msg(output.stderr) }
+        output.stdout.clone()
+    } catch {
+        ws.process.Failure.NotStarted { .. } | ws.process.Failure.TimedOut { .. } | ws.process.Failure.Cancelled => {
+            std.test.fail_msg("$program did not run")
+            ""
+        }
+    }
+}
+
+/// Runs Git in `dir` with a test identity, without the user's signing.
+fn test_git(dir: str, words: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    let arguments: Vec<str> = ["-C", dir.clone(), "-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgsign=false"]
+    for word in words { arguments.push(word.clone()) }
+    test_program("git", move arguments, [])
+}
+
+/// Starts a repository on `main` in `dir`, with an identity and without hooks of the user's.
+fn test_init(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    let _ = test_git(dir, ["init", "--quiet", "--initial-branch=main"])
+    let _ = test_git(dir, ["config", "user.name", "Ada"])
+    let _ = test_git(dir, ["config", "user.email", "ada@example.com"])
+    let _ = test_git(dir, ["config", "commit.gpgsign", "false"])
+    let _ = test_git(dir, ["config", "core.hooksPath", "/dev/null"])
+}
+
+/// Writes a file of the repository.
+fn test_write(dir: str, name: str, content: str) needs { std.sys.Fs, std.test.Asserts } {
+    try { std.sys.Fs.write("$dir/$name", std.bytes.of_str(content))? } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("could not write $name")
+    }
+}
+
+/// The variables that date a commit at `seconds` since 1970.
+fn test_dates(seconds: u64) -> Vec<ws.process.Variable> {
+    [
+        ws.process.Variable { name: "GIT_AUTHOR_DATE", value: "@$seconds +0000" },
+        ws.process.Variable { name: "GIT_COMMITTER_DATE", value: "@$seconds +0000" },
+    ]
+}
+
+/// Commits everything in `dir` at the given time and answers the new id.
+fn test_commit(dir: str, message: str, seconds: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    let _ = test_git(dir, ["add", "--all"])
+    let _ = test_program("git", ["-C", dir.clone(), "commit", "--quiet", "--allow-empty", "-m", message.clone()], test_dates(seconds))
+    std.text.trim(test_git(dir, ["rev-parse", "HEAD"]))
+}

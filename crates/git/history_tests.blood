@@ -1,0 +1,176 @@
+namespace ws.git
+
+// History ordering, commit details, per-file patches and line attribution in temporary
+// repositories. The gcode tests of undoing a commit and creating tags belong to the writes.
+
+test "history lists commits newest first with author time and short id" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one\n")
+        let _ = test_commit(root, "feat: first", 1000)
+        test_write(root, "a.txt", "two\n")
+        let second = test_commit(root, "fix: second\n\nWith a body.", 2000)
+        let found = history(root, 10)?
+        assert found.len() == 2
+        assert found[0].summary == "fix: second" && found[1].summary == "feat: first"
+        assert found[0].author == "Ada" && found[0].time == 2000
+        assert found[0].id.len() == 40 && found[0].short.len() == 7
+        assert found[0].id == second
+        assert history(root, 1)?.len() == 1
+        // A repository without a remote has nothing to push.
+        assert !found[0].unpushed && !found[1].unpushed
+        let only = file_history("$root/a.txt", 10)?
+        assert only.len() == 2 && only[0].id == second
+    }
+}
+
+test "an empty repository has no history" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        test_init(dir.path())
+        assert history(dir.path(), 10)?.len() == 0
+    }
+}
+
+test "commits the remote does not have are marked and tags are listed" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let _ = test_git(remote.path(), ["init", "--quiet", "--bare", "--initial-branch=main"])
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one\n")
+        let first = test_commit(root, "first", 1000)
+        let _ = test_git(root, ["remote", "add", "origin", remote.path().clone()])
+        // Without an upstream, nothing is on the remote.
+        assert history(root, 10)?[0].unpushed
+
+        let _ = test_git(root, ["push", "--quiet", "--set-upstream", "origin", "main"])
+        test_write(root, "a.txt", "two\n")
+        let _ = test_commit(root, "second", 2000)
+        let _ = test_git(root, ["tag", "v0.1.0", first.clone()])
+        let found = history(root, 10)?
+        assert found[0].unpushed && !found[1].unpushed
+        assert found[1].tags == ["v0.1.0"]
+        assert found[0].tags.len() == 0
+    }
+}
+
+test "a commit lists its files with kinds and line totals" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "keep.txt", "a\nb\n")
+        test_write(root, "gone.txt", "x\n")
+        let first = test_commit(root, "first", 1000)
+        test_write(root, "keep.txt", "a\nB\nc\n")
+        std.sys.Fs.remove("$root/gone.txt")?
+        test_write(root, "new.txt", "n\n")
+        let second = test_commit(root, "second line\n\nThe body\nof it.", 2000)
+
+        let detail = commit_detail(root, second)?
+        assert detail.info.summary == "second line"
+        assert detail.body == "The body\nof it."
+        assert detail.author_email == "ada@example.com"
+        assert detail.files.len() == 3
+        assert detail.files[0].path == "gone.txt" && detail.files[0].kind == .Deleted
+        assert detail.files[1].path == "keep.txt" && detail.files[1].kind == .Modified
+        assert detail.files[2].path == "new.txt" && detail.files[2].kind == .New
+        assert detail.additions == 3 && detail.deletions == 2
+
+        // A first commit is shown against nothing.
+        let initial = commit_detail(root, first)?
+        assert initial.files.len() == 2
+        assert initial.files[0].kind == .New && initial.files[1].kind == .New
+        let refused_name = try {
+            let _ = commit_detail(root, "not an id")?
+            false
+        } catch { Failed { .. } => true }
+        assert refused_name
+    }
+}
+
+test "the diff of one file in a commit shows only that file" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one\n")
+        test_write(root, "b.txt", "other\n")
+        let _ = test_commit(root, "first", 1000)
+        test_write(root, "a.txt", "two\n")
+        test_write(root, "b.txt", "changed\n")
+        let second = test_commit(root, "second", 2000)
+        let patch = commit_file_diff(root, second, "a.txt")?
+        assert std.text.contains(patch, "diff --git a/a.txt b/a.txt")
+        assert std.text.contains(patch, "-one") && std.text.contains(patch, "+two")
+        assert !std.text.contains(patch, "b.txt")
+    }
+}
+
+test "the history stamp changes only when a commit is made" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one\n")
+        let _ = test_commit(root, "feat: first", 1000)
+        let first = history_stamp(root)
+        assert first.is_some()
+        test_write(root, "a.txt", "edited but not committed\n")
+        assert history_stamp(root) == first
+        let _ = test_commit(root, "fix: second", 2000)
+        let second = history_stamp(root)
+        assert second != first
+        // A branch that is not checked out moves the stamp too.
+        let _ = test_git(root, ["branch", "other", "HEAD~1"])
+        assert history_stamp(root) != second
+        assert history_stamp("$root/missing").is_none()
+    }
+}
+
+test "co authors are read from the message without the author or repeats" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one\n")
+        let id = test_commit(root, "subject\n\nBody.\n\nCo-Authored-By: Grace <grace@example.com>\nco-authored-by: Grace <GRACE@example.com>\nCo-authored-by: Ada <ada@example.com>", 1000)
+        let detail = commit_detail(root, id)?
+        assert detail.info.co_authors.len() == 1
+        assert detail.info.co_authors[0].name == "Grace" && detail.info.co_authors[0].email == "grace@example.com"
+        // The list shows them too.
+        let listed = history(root, 10)?
+        assert listed[0].co_authors.len() == 1 && listed[0].co_authors[0].name == "Grace"
+    }
+}
+
+test "blame uses the current buffer and ignores unsaved lines" {
+    provide { ws.activity.Log.Null, ws.git.Session.Untrusted, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "example.txt", "first\nlast\n")
+        let commit = test_commit(root, "Track lines", 1000)
+        let path = "$root/example.txt"
+        let buffer = "added locally\nfirst\nlast\n"
+        assert blame_line(path, 1, buffer).is_none()
+        let found = blame_line(path, 2, buffer)
+        let .Some(blame) = found else { std.test.fail_msg("the committed line has no author"); return }
+        assert blame.author == "Ada"
+        assert blame.commit == commit
+        assert blame.summary == "Track lines"
+    }
+}

@@ -1,0 +1,134 @@
+namespace ws.git
+
+// The commit graph: the commits of every branch in an order where children come before parents, and
+// for each the lane it sits in and the lines that cross its row. Reading only.
+
+/// The most commits a graph holds.
+pub const GRAPH_LIMIT: u64 = 5000
+
+/// A piece of a line within one row, between lanes. The upper half runs from the row's top edge to
+/// its middle, the lower half from the middle to the bottom edge.
+@derive(Copy, Eq)
+pub struct Edge {
+    pub from: u64
+    pub to: u64
+    pub upper: bool
+}
+
+/// One commit of the graph.
+pub struct GraphRow {
+    pub info: CommitInfo
+    /// The branches that end at this commit, and `HEAD` when it is checked out here.
+    pub refs: Vec<str>
+    /// The lane of the commit's dot.
+    pub lane: u64
+    pub edges: Vec<Edge>
+}
+
+/// A commit to place: its id and the ids of its parents.
+pub struct Link {
+    pub id: str
+    pub parents: Vec<str>
+}
+
+/// Where one commit was placed.
+pub struct Placement {
+    pub lane: u64
+    pub edges: Vec<Edge>
+}
+
+/// The first lane without a line, adding one when all are taken. An empty string is a free lane.
+fn free_lane(mut lanes: Vec<str>) -> u64 {
+    for i in 0..lanes.len() {
+        if lanes[i].len() == 0 { return i }
+    }
+    lanes.push("")
+    lanes.len() - 1
+}
+
+/// Places commits, given children first, into lanes: the dot's lane and the edges of each row.
+pub fn lay_out(commits: Vec<Link>) -> Vec<Placement> {
+    // Each lane holds the id of the commit its line is heading for.
+    let lanes: Vec<str> = []
+    let placed: Vec<Placement> = []
+    for commit in commits {
+        let waiting: Vec<u64> = []
+        for i in 0..lanes.len() {
+            if lanes[i] == commit.id { waiting.push(i) }
+        }
+        // A commit nothing led to (a branch tip) takes the first free lane.
+        let lane = if waiting.len() > 0 { waiting[0] } else { free_lane(mut lanes) }
+        let edges: Vec<Edge> = []
+        for i in 0..lanes.len() {
+            if lanes[i].len() > 0 { edges.push(Edge { from: i, to: if waiting.contains(i) { lane } else { i }, upper: true }) }
+        }
+        for i in waiting { lanes[i] = "" }
+        // The other lines pass by in their own lanes.
+        for i in 0..lanes.len() {
+            if lanes[i].len() > 0 { edges.push(Edge { from: i, to: i, upper: false }) }
+        }
+        for position in 0..commit.parents.len() {
+            // A parent another line already heads for is joined there; the first parent otherwise
+            // stays in this lane.
+            let target: Option<u64> = .None
+            for i in 0..lanes.len() {
+                if target.is_none() && lanes[i] == commit.parents[position] { target = .Some(i) }
+            }
+            let to: u64 = 0
+            if target is .Some(found) {
+                to = found
+            } else {
+                to = if position == 0 { lane } else { free_lane(mut lanes) }
+                while to >= lanes.len() { lanes.push("") }
+                lanes[to] = commit.parents[position].clone()
+            }
+            edges.push(Edge { from: lane, to, upper: false })
+        }
+        while lanes.len() > 0 && lanes[lanes.len() - 1].len() == 0 { lanes.truncate(lanes.len() - 1) }
+        placed.push(Placement { lane, edges: move edges })
+    }
+    placed
+}
+
+/// Reads at most `limit` commits reachable from HEAD and from every local and remote branch.
+pub fn graph(path: str, limit: u64) -> Vec<GraphRow> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let refs: Map<str, Vec<str>> = Map.new()
+    let selection: Vec<str> = ["--date-order"]
+    let most = std.num.min(limit, GRAPH_LIMIT)
+    selection.push("--max-count=$most")
+    // HEAD comes first, so a detached HEAD is named and walked even when no branch reaches it.
+    if repo.resolve("HEAD^{commit}")? is .Some(id) {
+        refs.insert(id.clone(), ["HEAD"])
+        selection.push("HEAD")
+    }
+    selection.push("--branches")
+    selection.push("--remotes")
+    for prefix in ["refs/heads/", "refs/remotes/"] {
+        let listed = repo.read(["for-each-ref", "--format=%(objectname) %(refname)", prefix.clone()])?
+        for line in std.text.lines(listed) {
+            let words = std.text.split(line, " ")
+            if words.len() < 2 { continue }
+            let name = without_prefix(words[1], prefix) ?? words[1].clone()
+            // A remote's HEAD only repeats its default branch.
+            if name.ends_with("/HEAD") { continue }
+            let list: Vec<str> = refs.lookup(words[0]) ?? []
+            list.push(name)
+            refs.insert(words[0].clone(), move list)
+        }
+    }
+    let commits = rows_of(repo.read_commits(selection)?)
+    let links: Vec<Link> = []
+    for commit in commits { links.push(Link { id: commit.id.clone(), parents: commit.parents.clone() }) }
+    let placed = lay_out(links)
+    let rows: Vec<GraphRow> = []
+    for i in 0..commits.len() {
+        rows.push(GraphRow {
+            info: commits[i].clone(),
+            refs: refs.lookup(commits[i].id) ?? [],
+            lane: placed[i].lane,
+            edges: placed[i].edges.clone(),
+        })
+    }
+    rows
+}

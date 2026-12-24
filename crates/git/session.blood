@@ -1,0 +1,70 @@
+namespace ws.git
+
+/// What the Git reads remember while the program runs: the folders the user trusts and the `PATH`
+/// of the login shell. The default trusts nothing and leaves `PATH` as it is.
+pub shareable service ws.git.Session default ws.git.Session.Untrusted {
+    /// Replaces the folders `owner` (a profile) trusts. The folders are already resolved.
+    fn trust(owner: str, roots: Vec<str>)
+    /// The folders trusted by any owner.
+    fn trusted_roots() -> Vec<str>
+    /// The login shell's `PATH` once it was read; empty when there is none to add.
+    fn cached_path() -> Option<str>
+    /// Remembers the login shell's `PATH`.
+    fn keep_path(path: str)
+}
+
+/// Trusts nothing and never runs the login shell.
+pub layer ws.git.Session.Untrusted: ws.git.Session {
+    fn trust(owner: str, roots: Vec<str>) {}
+    fn trusted_roots() -> Vec<str> { [] }
+    fn cached_path() -> Option<str> { .Some("") }
+    fn keep_path(path: str) {}
+}
+
+/// What the program's session holds, behind one lock.
+struct Remembered {
+    /// Listed per owner, so that one profile's change never drops another's.
+    owners: Vec<str>
+    roots: Vec<Vec<str>>
+    path: Option<str> = .None
+}
+
+/// Replaces the folders of one owner, adding the owner when it is new.
+fn Remembered.put(mut r: Remembered, owner: str, roots: Vec<str>) {
+    let copy: Vec<str> = []
+    for root in roots { copy.push(root.clone()) }
+    for i in 0..r.owners.len() {
+        if r.owners[i] == owner {
+            r.roots[i] = move copy
+            return
+        }
+    }
+    r.owners.push(owner.clone())
+    r.roots.push(move copy)
+}
+
+/// Every trusted folder.
+fn Remembered.all(r: Remembered) -> Vec<str> {
+    let all: Vec<str> = []
+    for roots in r.roots { for root in roots { all.push(root.clone()) } }
+    all
+}
+
+/// The session of the running program.
+pub layer ws.git.Session.Memory: ws.git.Session {
+    let state: std.sync.Shared<std.sync.Mutex<Remembered>> =
+        std.sync.Shared.new_mutex<Remembered>(Remembered { owners: [], roots: [] })
+
+    fn trust(owner: str, roots: Vec<str>) {
+        std.sync.Shared.with_mutex(state) { mut s => s.put(owner, roots) }
+    }
+    fn trusted_roots() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut s => s.all() }
+    }
+    fn cached_path() -> Option<str> {
+        std.sync.Shared.with_mutex(state) { mut s => s.path.clone() }
+    }
+    fn keep_path(path: str) {
+        std.sync.Shared.with_mutex(state) { mut s => s.path = .Some(path.clone()) }
+    }
+}
