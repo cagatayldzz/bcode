@@ -1,0 +1,82 @@
+/// `ws.syntax`: syntax highlighting and folding, on the C Tree-sitter runtime and grammars called
+/// through FFI. `scripts/fetch-grammars.sh` downloads the C into `vendor` before a build.
+/// See `docs/decisions/syntax.md`.
+Package {
+    name: "ws.syntax"
+    version: "0.1.0"
+    deps: [Dep { name: "regex", source: .Blood }]
+    test_caps: [.Fs]
+    ffi: .Some { value: Ffi {
+        symbols: ["ws_syntax_*"]
+        common: Link {
+            c_sources: [
+                "native/shim.c"
+                "vendor/units/agda_parser.c"
+                "vendor/units/agda_scanner.c"
+                "vendor/units/bash_parser.c"
+                "vendor/units/bash_scanner.c"
+                "vendor/units/c_parser.c"
+                "vendor/units/c_sharp_parser.c"
+                "vendor/units/c_sharp_scanner.c"
+                "vendor/units/cpp_parser.c"
+                "vendor/units/cpp_scanner.c"
+                "vendor/units/css_parser.c"
+                "vendor/units/css_scanner.c"
+                "vendor/units/embedded_template_parser.c"
+                "vendor/units/go_parser.c"
+                "vendor/units/haskell_parser.c"
+                "vendor/units/haskell_scanner.c"
+                "vendor/units/html_parser.c"
+                "vendor/units/html_scanner.c"
+                "vendor/units/java_parser.c"
+                "vendor/units/javascript_parser.c"
+                "vendor/units/javascript_scanner.c"
+                "vendor/units/jsdoc_parser.c"
+                "vendor/units/jsdoc_scanner.c"
+                "vendor/units/json_parser.c"
+                "vendor/units/julia_parser.c"
+                "vendor/units/julia_scanner.c"
+                "vendor/units/kotlin_parser.c"
+                "vendor/units/kotlin_scanner.c"
+                "vendor/units/markdown_inline_parser.c"
+                "vendor/units/markdown_inline_scanner.c"
+                "vendor/units/markdown_parser.c"
+                "vendor/units/markdown_scanner.c"
+                "vendor/units/ocaml_interface_parser.c"
+                "vendor/units/ocaml_interface_scanner.c"
+                "vendor/units/ocaml_parser.c"
+                "vendor/units/ocaml_scanner.c"
+                "vendor/units/php_parser.c"
+                "vendor/units/php_scanner.c"
+                "vendor/units/python_parser.c"
+                "vendor/units/python_scanner.c"
+                "vendor/units/queries.c"
+                "vendor/units/regex_parser.c"
+                "vendor/units/ruby_parser.c"
+                "vendor/units/ruby_scanner.c"
+                "vendor/units/runtime.c"
+                "vendor/units/rust_parser.c"
+                "vendor/units/rust_scanner.c"
+                "vendor/units/scala_parser.c"
+                "vendor/units/scala_scanner.c"
+                "vendor/units/sql_parser.c"
+                "vendor/units/sql_scanner.c"
+                "vendor/units/swift_parser.c"
+                "vendor/units/swift_scanner.c"
+                "vendor/units/toml_parser.c"
+                "vendor/units/toml_scanner.c"
+                "vendor/units/tsx_parser.c"
+                "vendor/units/tsx_scanner.c"
+                "vendor/units/typescript_parser.c"
+                "vendor/units/typescript_scanner.c"
+                "vendor/units/verilog_parser.c"
+                "vendor/units/xml_parser.c"
+                "vendor/units/xml_scanner.c"
+                "vendor/units/yaml_parser.c"
+                "vendor/units/yaml_scanner.c"
+            ]
+            include_dirs: ["vendor/crates/tree-sitter-0.27.3/include", "vendor/crates/tree-sitter-0.27.3/src"]
+            c_flags: ["-std=c11", "-D_DEFAULT_SOURCE", "-D_DARWIN_C_SOURCE"]
+        }
+    } }
+}

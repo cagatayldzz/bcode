@@ -1,0 +1,237 @@
+namespace ws.syntax
+
+/// Where the syntax samples are, from the workspace root.
+const SAMPLES: str = "crates/syntax/testdata"
+
+/// A highlighter that has parsed `source`.
+fn parsed(language: str, source: str) -> Highlighter needs { ws.syntax.Native } {
+    let highlighter = Highlighter.new(language)
+    highlighter.update(.None, source)
+    highlighter
+}
+
+/// Whether any run that holds the byte `offset` has a color.
+fn colored_at(styles: [StyledRange], offset: u64) -> bool {
+    for run in styles {
+        if run.start <= offset && offset < run.end && run.style.color.is_some() { return true }
+    }
+    false
+}
+
+test "upstream parsers load and parse representative source" {
+    provide { std.sys.Host, ws.syntax.Native } {
+        let theme = Theme.default_theme(true)
+        let cases: [(str, str); 31] = [
+            ("agda", "module A where\nanswer : Set\nanswer = Set\n"),
+            ("bash", "echo \"hello\"\n"),
+            ("c", "int main(void) { return 0; }"),
+            ("cpp", "namespace demo { int answer() { return 42; } }"),
+            ("csharp", "class Demo { public int Answer() => 42; }"),
+            ("css", ".demo { color: red; }"),
+            ("ejs", "<p><%= name %></p>"),
+            ("erb", "<p><%= name %></p>"),
+            ("go", "package main\nfunc main() {}\n"),
+            ("haskell", "module Demo where\nanswer = 42\n"),
+            ("html", "<p>Hello</p>"),
+            ("java", "class Demo { int answer() { return 42; } }"),
+            ("javascript", "const answer = 42;"),
+            ("jsdoc", "/**\n * @param {string} name The name.\n */"),
+            ("json", "{\"answer\":42}"),
+            ("julia", "function answer()\n    return 42\nend\n"),
+            ("ocaml", "let answer = 42"),
+            ("ocaml_interface", "val answer : int"),
+            ("php", "<?php echo 42;"),
+            ("python", "def answer():\n    return 42\n"),
+            ("regex", "[a-z]+"),
+            ("ruby", "def answer\n  42\nend\n"),
+            ("rust", "fn answer() -> u8 { 42 }"),
+            ("scala", "object Demo { val answer = 42 }"),
+            ("sql", std.sys.Fs.read_text("$SAMPLES/sample.sql")?),
+            ("typescript", "const answer: number = 42;"),
+            ("verilog", "module demo; endmodule\n"),
+            ("kotlin", "val answer: Int = 42"),
+            ("swift", "let answer: Int = 42"),
+            ("tsx", "const view = <p>Hello</p>;"),
+            ("xml", "<a b=\"c\">d</a>"),
+        ]
+        for (language, source) in cases {
+            let highlighter = parsed(language, source)
+            if !highlighter.is_parsed() { std.test.fail_msg("$language did not load a grammar and query") }
+            if highlighter.has_error() { std.test.fail_msg("$language did not parse its sample") }
+            // Verilog has an upstream parser with no published highlighting query.
+            let styles = highlighter.styles(0, source.len(), theme)
+            let any = false
+            for run in styles {
+                if run.style.color.is_some() { any = true }
+            }
+            if language != "verilog" && !any { std.test.fail_msg("$language did not highlight") }
+            highlighter.close()
+        }
+    }
+}
+
+test "rhai extension source highlights keywords, comments and strings" {
+    provide { std.sys.Host, ws.syntax.Native } {
+        let source = "// Keep the list of devices in the state.\nfn init() { #{ devices: [], error: \"\" } }\nfn view(state) {\n  let rows = [];\n  let runtime = \"iOS\";\n  rows.push(\"iOS Simulator unavailable\");\n  rows.push(`$${runtime} 18`);\n  rows\n}\n"
+        assert language_for("main.rhai") == "rhai"
+        let highlighter = parsed("rhai", source)
+        assert highlighter.is_parsed()
+        let styles = highlighter.styles(0, source.len(), Theme.default_theme(true))
+        for text in ["// Keep", "fn init", "let rows", "\"iOS Simulator unavailable\"", "`$${runtime}"] {
+            if !colored_at(styles, source.find(text)?) { std.test.fail_msg("no color for $text") }
+        }
+        highlighter.close()
+    }
+}
+
+/// The colors gcode's reference gives each byte of a line.
+fn expected_colors(spans: std.json.Value, length: u64, foreground: u32) -> Vec<u32> {
+    let colors: Vec<u32> = std.Vec.filled(length, foreground)
+    for i in 0..spans.len() {
+        let .Some(span) = spans.at_view(i) else { continue }
+        let .Some(start) = span.at_view(0) else { continue }
+        let .Some(end) = span.at_view(1) else { continue }
+        let .Some(color) = span.at_view(2) else { continue }
+        for at in (start.as_u64() ?? 0)..(end.as_u64() ?? 0) {
+            colors[at] = (color.as_u64() ?? 0).to_u32()
+        }
+    }
+    colors
+}
+
+/// Compares both editor palettes against VS Code TextMate captures for the representative documents.
+/// `sample.log` is left out: the log highlighter is part of the file index.
+test "github themes match the reference colors" {
+    provide { std.sys.Host, ws.syntax.Native } {
+        // StoreKit configurations share the JSON grammar and palette exercised below.
+        assert language_for("Products.storekit") == "json"
+        // The limit is zero when the fixture matches fully. Other limits document the remaining
+        // parser differences and keep a change from increasing the number of mismatches.
+        let cases: [(str, u64); 17] = [
+            ("sample.css", 40),
+            ("sample.html", 15),
+            ("sample.js", 48),
+            ("sample.mjs", 7),
+            ("sample.ts", 1),
+            ("sample.tsx", 0),
+            ("sample.json", 4),
+            ("bun.lock", 0),
+            ("sample.yaml", 4),
+            ("sample.yml", 0),
+            ("sample.sh", 12),
+            ("sample.svg", 0),
+            ("sample.md", 61),
+            ("sample.toml", 0),
+            ("sample.tpl", 0),
+            ("sample.txt", 0),
+            // SQL uses the app's comment shade in the reference. Parsed identifiers, booleans, decimal
+            // points and some keywords differ from TextMate, as does the light-theme function shade.
+            ("sample.sql", 57),
+        ]
+        for (dark, mode, foreground, snapshot) in [
+            (true, "dark", 0xe6edf3u32, "github-dark.colors.json"),
+            (false, "light", 0x1f2328u32, "github-light.colors.json"),
+        ] {
+            let theme = Theme.default_theme(dark)
+            theme.apply_palette(foreground, dark)
+            let reference = std.json.Value.parse(std.sys.Fs.read_text("$SAMPLES/$snapshot")?)?
+            for (name, allowed) in cases {
+                let source = std.sys.Fs.read_text("$SAMPLES/$name")?
+                let language = language_for(name)
+                let highlighter = parsed(language, source)
+                if language != "text" && !highlighter.is_parsed() {
+                    std.test.fail_msg("$name did not load its grammar and highlight query")
+                }
+                let actual: Vec<u32> = std.Vec.filled(source.len(), foreground)
+                for run in highlighter.styles(0, source.len(), theme) {
+                    if run.style.color is .Some(color) {
+                        for at in run.start..run.end { actual[at] = color }
+                    }
+                }
+                highlighter.close()
+
+                // Unstyled characters use the theme foreground. The reference stores byte offsets per line.
+                let .Some(expected) = reference.get_view(name) else {
+                    std.test.fail_msg("$name has no reference")
+                    continue
+                }
+                let lines = std.text.lines(source)
+                if expected.len() != lines.len() { std.test.fail_msg("$name changed after its reference was captured") }
+                let position: u64 = 0
+                let mismatches: u64 = 0
+                let places = ""
+                for index in 0..lines.len() {
+                    let line = lines[index].clone()
+                    let .Some(spans) = expected.at_view(index) else { continue }
+                    let colors = expected_colors(spans, line.len(), foreground)
+                    for offset in 0..line.len() {
+                        let byte = line.byte(offset)
+                        // Only the first byte of a character counts, and white space has no color.
+                        if (byte & 0xc0) == 0x80 || byte == 32 || (byte >= 9 && byte <= 13) { continue }
+                        if actual[position + offset] != colors[offset] {
+                            mismatches += 1
+                            let row = index + 1
+                            let column = offset + 1
+                            places.push(" $row:$column")
+                        }
+                    }
+                    position += line.len() + 1
+                }
+                if mismatches > allowed {
+                    std.test.fail_msg("$name ($mode): $mismatches color differences, expected at most $allowed.$places")
+                }
+            }
+        }
+    }
+}
+
+test "carbon recolors keywords, functions, strings and comments" {
+    for (dark, keyword) in [(true, 0xd19dffu32), (false, 0x8e4ec6u32)] {
+        let theme = Theme.default_theme(dark)
+        theme.apply_palette(0, dark)
+        let github = theme.style("keyword")
+        let type_before = theme.style("type")
+        theme.apply_carbon(dark)
+        assert theme.style("keyword") != github
+        assert theme.style("keyword") == .Some(Style { color: .Some(keyword) })
+        assert theme.style("type") == type_before
+        assert theme.style("comment.doc") == theme.style("comment")
+    }
+}
+
+test "file names pick their language" {
+    assert language_for("src/main.rs") == "rust"
+    assert language_for("Cargo.lock") == "toml"
+    assert language_for("home/.zshrc") == "bash"
+    assert language_for(".env.local") == "dotenv"
+    assert language_for("app.Dockerfile") == "dockerfile"
+    assert language_for("notes") == "text"
+}
+
+test "an edit reparses the text and folds follow it" {
+    provide { std.sys.Host, ws.syntax.Native } {
+        let highlighter = parsed("rust", "fn main() {\n    one();\n}\n")
+        assert highlighter.fold_ranges() == [FoldRange { start_line: 0, end_line: 2 }]
+        // Adds a second call on a line of its own.
+        highlighter.update(.Some(Edit { start: 23, old_end: 23, new_end: 34 }), "fn main() {\n    one();\n    two();\n}\n")
+        assert !highlighter.has_error()
+        assert highlighter.fold_ranges() == [FoldRange { start_line: 0, end_line: 3 }]
+        highlighter.close()
+    }
+}
+
+test "code inside a markdown fence is highlighted in its language" {
+    provide { std.sys.Host, ws.syntax.Native } {
+        let source = "# Title\n\n```rust\nfn main() {}\n```\n"
+        let highlighter = parsed("markdown", source)
+        let theme = Theme.default_theme(true)
+        theme.apply_palette(0, true)
+        let at = source.find("fn")?
+        let keyword = false
+        for run in highlighter.styles(0, source.len(), theme) {
+            if run.start <= at && at < run.end { keyword = theme.style("keyword") == .Some(run.style) }
+        }
+        assert keyword
+        highlighter.close()
+    }
+}

@@ -1,0 +1,83 @@
+namespace ws.syntax
+
+/// A part of the text that can be folded: the rows after `start_line` up to `end_line` are hidden.
+@derive(Copy, Eq)
+pub struct FoldRange {
+    pub start_line: u64
+    pub end_line: u64
+}
+
+/// The byte where each row starts.
+fn line_starts(text: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text[i] == 10 { starts.push(i + 1) }
+    }
+    starts
+}
+
+/// A row with its line break.
+fn row_text(text: [u8], starts: [u64], row: u64) -> str {
+    let end = if row + 1 < starts.len() { starts[row + 1] } else { text.len() }
+    str_of(text[starts[row]..end])
+}
+
+/// Whether the first row ends with an opening bracket and the last row starts with its closer.
+fn closes_opened_bracket(first_row: str, last_row: str) -> bool {
+    let first = std.text.trim(first_row)
+    let close = if first.ends_with("(") {
+        ")"
+    } else if first.ends_with("[") {
+        "]"
+    } else if first.ends_with("{") {
+        "}"
+    } else {
+        return false
+    }
+    std.text.trim(last_row).starts_with(close)
+}
+
+/// Whether text after a node on its last row is code, not just separators or a trailing comment.
+fn has_code_after(rest: str) -> bool {
+    let at: u64 = 0
+    while at < rest.len() {
+        let byte = rest.byte(at)
+        if !(byte == 32 || (byte >= 9 && byte <= 13) || byte == 59 || byte == 44) { break }
+        at += 1
+    }
+    let code = rest[at..rest.len()].clone()
+    !(code.is_empty() || code.starts_with("--") || code.starts_with("//") || code.starts_with("#"))
+}
+
+/// The folds of the parsed text, one per starting row. The last row of a node is hidden with the
+/// fold, unless it closes a bracket the first row opens or more code follows the node on it.
+pub fn Highlighter.fold_ranges(h: Highlighter) -> Vec<FoldRange> needs { ws.syntax.Native } {
+    let folds: Vec<FoldRange> = []
+    if h.tree == 0 { return folds }
+    let numbers = take_list(ws.syntax.Native.multiline_nodes(h.tree))
+    let starts = line_starts(h.text)
+    let at: u64 = 0
+    while at < numbers.len() {
+        let end_byte = numbers[at + 1].to_u64()
+        let start_row = numbers[at + 2].to_u64()
+        let end_row = numbers[at + 4].to_u64()
+        let end_column = numbers[at + 5]
+        at += 6
+        // A node that ends at column 0 has no text on its end row, which stays visible.
+        let hide_last = false
+        if end_column != 0 {
+            let start_line = row_text(h.text, starts, start_row)
+            let end_line = row_text(h.text, starts, end_row)
+            let rest = str_of(h.text[end_byte..starts[end_row] + end_line.len()])
+            hide_last = !(closes_opened_bracket(start_line, end_line) || has_code_after(rest))
+        }
+        if !hide_last && end_row - start_row < 2 { continue }
+        let fold = FoldRange { start_line: start_row, end_line: if hide_last { end_row + 1 } else { end_row } }
+        // Kept in order of the starting row; the first fold found for a row stays.
+        let index = folds.len()
+        while index > 0 && folds[index - 1].start_line > fold.start_line { index -= 1 }
+        if index > 0 && folds[index - 1].start_line == fold.start_line { continue }
+        let _inserted: bool = try { std.Vec.insert(mut folds, index, fold)?; true } catch { std.NotFound { .. } => false }
+    }
+    folds
+}

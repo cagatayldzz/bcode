@@ -12,13 +12,15 @@ jobs:
   test:
     name: Check, test and lint (macOS)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned Blood release
         run: |
           sh scripts/ci/install-blood.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the Tree-sitter grammars
+        run: sh scripts/fetch-grammars.sh
       - run: blood check
       - run: blood test
       - run: blood lint

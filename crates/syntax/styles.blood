@@ -1,0 +1,76 @@
+namespace ws.syntax
+
+/// A run of text, as byte offsets, and how it is drawn.
+pub struct StyledRange {
+    pub start: u64
+    pub end: u64
+    pub style: Style
+}
+
+/// A captured run and the style of its capture name, before overlaps are resolved.
+@derive(Copy)
+struct Span {
+    start: u64
+    end: u64
+    style: Style
+}
+
+/// A place where a style starts or ends. `tag` orders the places at one position: ends come first,
+/// then the end of the asked range, then starts, then its start.
+@derive(Copy)
+struct Endpoint {
+    pos: u64
+    tag: u64
+}
+
+/// The tag bit of a start.
+const START_BIT: u64 = 0x8000000000000000
+/// The tag of the end of the asked range.
+const TOTAL_END: u64 = 0x7fffffffffffffff
+/// The tag of the start of the asked range.
+const TOTAL_START: u64 = 0xffffffffffffffff
+
+/// Cuts overlapping spans into runs that cover `start..end`, where a later span wins over an earlier
+/// one and equal neighbours are joined unless a style ended between them.
+fn sweep_styles(start: u64, end: u64, spans: [Span]) -> Vec<StyledRange> {
+    let endpoints: Vec<Endpoint> = [Endpoint { pos: start, tag: TOTAL_START }]
+    for i in 0..spans.len() {
+        if spans[i].start < spans[i].end {
+            endpoints.push(Endpoint { pos: spans[i].start, tag: START_BIT | i })
+            endpoints.push(Endpoint { pos: spans[i].end, tag: i })
+        }
+    }
+    let merged: Vec<StyledRange> = []
+    if endpoints.len() == 1 { return merged }
+    endpoints.push(Endpoint { pos: end, tag: TOTAL_END })
+    endpoints.sort_by { (a: Endpoint, b: Endpoint) -> Ordering => if a.pos == b.pos { a.tag.cmp(b.tag) } else { a.pos.cmp(b.pos) } }
+    let active: Vec<u64> = []
+    let last: u64 = start
+    // Whether a style ended at `last`, which keeps the runs on both sides apart.
+    let ended = false
+    for point in endpoints {
+        if point.pos > last {
+            let style = Style {}
+            for index in active {
+                merge_style(mut style, spans[index].style)
+            }
+            let count = merged.len()
+            if !ended && count > 0 && merged[count - 1].end == last && merged[count - 1].style == style {
+                merged[count - 1].end = point.pos
+            } else {
+                merged.push(StyledRange { start: last, end: point.pos, style })
+            }
+            ended = false
+        }
+        if point.tag != TOTAL_START && point.tag != TOTAL_END {
+            if (point.tag & START_BIT) != 0 {
+                active.push(point.tag & TOTAL_END)
+            } else {
+                active.retain { index => index != point.tag }
+                ended = true
+            }
+        }
+        last = point.pos
+    }
+    merged
+}

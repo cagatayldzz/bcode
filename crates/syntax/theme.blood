@@ -1,0 +1,132 @@
+namespace ws.syntax
+
+/// How a run of text is drawn. An unset field leaves what is under it.
+@derive(Copy, Eq)
+pub struct Style {
+    /// The text color as `0xRRGGBB`.
+    pub color: Option<u32> = .None
+    /// The font weight, such as 700 for bold.
+    pub weight: Option<u16> = .None
+    /// Whether the text is italic.
+    pub italic: Option<bool> = .None
+}
+
+/// Lays `other` over `style`: what `other` sets wins.
+fn merge_style(mut style: Style, other: Style) {
+    if other.color is .Some(color) { style.color = .Some(color) }
+    if other.weight is .Some(weight) { style.weight = .Some(weight) }
+    if other.italic is .Some(italic) { style.italic = .Some(italic) }
+}
+
+/// The styles of the syntax roles, by capture name.
+pub struct Theme {
+    priv roles: Map<str, Style>
+}
+
+/// A style that only sets the color.
+fn colored(color: u32) -> Style {
+    Style { color: .Some(color) }
+}
+
+/// Gives a role a style.
+fn Theme.set(mut theme: Theme, role: str, style: Style) {
+    theme.roles.insert(role.clone(), style)
+}
+
+/// Gives several roles one style.
+fn Theme.set_all(mut theme: Theme, roles: [str], style: Style) {
+    for role in roles {
+        theme.set(role, style)
+    }
+}
+
+/// The style of a capture name. A dotted name without a style of its own takes that of its first part.
+pub fn Theme.style(theme: Theme, name: str) -> Option<Style> {
+    if theme.roles.get_view_str(name) is .Some(style) { return .Some(Style { color: style.color, weight: style.weight, italic: style.italic }) }
+    if !name.contains(".") { return .None }
+    let first = std.text.split(name, ".")[0].clone()
+    if theme.roles.get_view_str(first) is .Some(style) { return .Some(Style { color: style.color, weight: style.weight, italic: style.italic }) }
+    .None
+}
+
+/// The interface kit's default syntax theme, which the editor palette is laid over.
+pub fn Theme.default_theme(dark: bool) -> Theme {
+    let theme = Theme { roles: Map.new() }
+    let italic = Style { italic: .Some(true) }
+    let strong = Style { weight: .Some(700u16) }
+    theme.set("emphasis", italic)
+    theme.set("emphasis.strong", strong)
+    if dark {
+        theme.set("attribute", colored(0x7FAEF9u32))
+        theme.set_all(["boolean", "constant", "number"], colored(0xCC9E00u32))
+        theme.set_all(["comment", "comment.doc"], colored(0x9D9D9Du32))
+        theme.set_all(["constructor", "type"], colored(0xCBA6F7u32))
+        theme.set("embedded", colored(0xCACCCAu32))
+        theme.set("function", colored(0xB3C5F3u32))
+        theme.set("keyword", colored(0x87B1F6u32))
+        theme.set("link_text", Style { color: .Some(0x419CFFu32), italic: .Some(false) })
+        theme.set("link_uri", Style { color: .Some(0x7FAEF9u32), italic: .Some(true) })
+        theme.set_all(["string", "string.special", "string.special.symbol", "text.literal", "text.code.span"], colored(0xA3E09Fu32))
+        theme.set_all(["string.escape", "string.regex"], colored(0x68DC7Cu32))
+        theme.set_all(["tag", "variable.special"], colored(0x419CFFu32))
+        theme.set("title", Style { color: .Some(0xCC9E00u32), weight: .Some(600u16) })
+        theme.set("property", colored(0xBCC4E0u32))
+    } else {
+        theme.set("attribute", colored(0x957931u32))
+        theme.set_all(["boolean", "constant", "variable.special"], colored(0xC5060Bu32))
+        theme.set_all(["comment", "comment.doc"], colored(0x007FFFu32))
+        theme.set_all(["constructor", "keyword", "number", "tag", "title"], colored(0x0433FFu32))
+        theme.set_all(["embedded", "property", "variable"], colored(0x333333u32))
+        theme.set("function", colored(0x0000A2u32))
+        theme.set("link_text", Style { color: .Some(0x0000A2u32), italic: .Some(false) })
+        theme.set("link_uri", Style { color: .Some(0x6A7293u32), italic: .Some(true) })
+        theme.set_all(["string", "string.escape", "string.regex"], colored(0x036A07u32))
+        theme.set_all(["string.special", "string.special.symbol"], colored(0xD21F07u32))
+        theme.set_all(["text.literal", "text.code.span", "type"], colored(0x6F42C1u32))
+    }
+    theme
+}
+
+/// Applies the editor palette (GitHub's colors) to the syntax roles.
+pub fn Theme.apply_palette(mut theme: Theme, foreground: u32, dark: bool) {
+    let label: u32 = if dark { 0x7ee787u32 } else { 0x0550aeu32 }
+    let string: u32 = if dark { 0xa5d6ffu32 } else { 0x0a3069u32 }
+    let literal: u32 = if dark { 0x79c0ffu32 } else { 0x0550aeu32 }
+    let keyword: u32 = if dark { 0xff7b72u32 } else { 0xcf222eu32 }
+    let type_name: u32 = if dark { 0xffa657u32 } else { 0x953800u32 }
+    let function: u32 = if dark { 0xd2a8ffu32 } else { 0x8250dfu32 }
+    let tag: u32 = if dark { 0x7ee787u32 } else { 0x116329u32 }
+    // Grammars that capture labels apart keep a color of their own for them.
+    theme.set("label", colored(label))
+    // The name of a class that is built or listed, and the names of the line-based files.
+    theme.set("constructor", colored(type_name))
+    theme.set_all(["comment", "comment.doc"], colored(if dark { 0x8b949eu32 } else { 0x6e7781u32 }))
+    // Log errors use the theme's strong error foreground.
+    theme.set("tag.doctype", colored(if dark { 0xffa198u32 } else { 0x82071eu32 }))
+    theme.set("string", colored(string))
+    theme.set_all(["keyword", "preproc"], colored(keyword))
+    theme.set("function", colored(function))
+    theme.set("tag", colored(tag))
+    theme.set_all(["boolean", "constant", "number"], colored(literal))
+    theme.set_all(["property", "attribute", "operator", "text.literal", "text.code.span"], colored(literal))
+    theme.set_all(["link_uri", "string.escape", "string.regex", "string.special", "string.special.symbol"], colored(string))
+    theme.set("link_text", colored(foreground))
+    // Markdown headings are bold in the literal blue. List markers use the entity color.
+    theme.set("title", Style { color: .Some(literal), weight: .Some(700u16) })
+    theme.set("punctuation.list_marker", colored(type_name))
+    theme.set("variant", colored(if dark { 0xf2cc60u32 } else { 0x9a6700u32 }))
+    theme.set("emphasis", Style { color: .Some(foreground), italic: .Some(true) })
+    theme.set("emphasis.strong", Style { color: .Some(foreground), weight: .Some(700u16) })
+    theme.set_all(
+        ["type", "variable", "variable.special", "embedded", "enum", "primary", "punctuation", "punctuation.bracket", "punctuation.delimiter"],
+        colored(foreground),
+    )
+}
+
+/// The keyword, function, string and comment colors of the Carbon themes, over `apply_palette`.
+pub fn Theme.apply_carbon(mut theme: Theme, dark: bool) {
+    theme.set("keyword", colored(if dark { 0xd19dffu32 } else { 0x8e4ec6u32 }))
+    theme.set("function", colored(if dark { 0x9eb1ffu32 } else { 0x3e63ddu32 }))
+    theme.set("string", colored(if dark { 0x3dd68cu32 } else { 0x18794eu32 }))
+    theme.set_all(["comment", "comment.doc"], colored(if dark { 0x818181u32 } else { 0xa1a1aau32 }))
+}

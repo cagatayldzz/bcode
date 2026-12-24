@@ -1553,10 +1553,10 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/ui/tests/syntax_highlighting.rs` (#14)
 
-- [ ] upstream_parsers_load_and_parse_representative_source
-- [ ] rhai_extension_source_highlights_keywords_comments_and_strings
-- [ ] github_themes_match_the_reference_colors
-- [ ] carbon_recolors_keywords_functions_strings_and_comments
+- [x] upstream_parsers_load_and_parse_representative_source
+- [x] rhai_extension_source_highlights_keywords_comments_and_strings
+- [x] github_themes_match_the_reference_colors
+- [x] carbon_recolors_keywords_functions_strings_and_comments
 
 ## `crates/ui/tests/terminal_layout.rs` (#31)
 

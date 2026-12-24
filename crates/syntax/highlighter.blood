@@ -1,0 +1,390 @@
+namespace ws.syntax
+
+/// The most ranges one injection layer may cover.
+const MAX_INJECTION_RANGES: u64 = 4096
+/// The most bytes one injection layer may cover.
+const MAX_INJECTION_BYTES: u64 = 524288
+/// The longest name an injection may give for its language.
+const MAX_INJECTION_LANGUAGE_BYTES: u64 = 64
+
+/// A change to the text: the bytes `start..old_end` became the bytes `start..new_end`.
+@derive(Copy)
+pub struct Edit {
+    pub start: u64
+    pub old_end: u64
+    pub new_end: u64
+}
+
+/// A part of the text, as the parser is told about it.
+@derive(Copy)
+struct SourceRange {
+    start: u64
+    end: u64
+    start_row: u32
+    start_column: u32
+    end_row: u32
+    end_column: u32
+}
+
+/// A part of the text parsed in another language.
+struct Layer {
+    language: str
+    ranges: Vec<SourceRange>
+    start: u64
+    end: u64
+    tree: u64
+}
+
+/// Highlights one document: it keeps the syntax trees and reparses them after an edit.
+/// It owns C handles, which `close` frees.
+pub struct Highlighter {
+    priv language: str
+    priv grammar: str
+    /// `.None` for plain text, which is never parsed.
+    priv query: Option<Query>
+    priv injections: Option<Query>
+    /// The highlight queries of injected languages, compiled when first met.
+    priv layer_queries: Map<str, Query>
+    priv layers: Vec<Layer>
+    priv tree: u64
+    priv text: Vec<u8>
+}
+
+/// The row and column of a byte of `text`.
+fn point_at(text: [u8], offset: u64) -> (u32, u32) {
+    let row: u32 = 0
+    let line_start: u64 = 0
+    for i in 0..std.num.min(offset, text.len()) {
+        if text[i] == 10 {
+            row += 1
+            line_start = i + 1
+        }
+    }
+    (row, (offset - line_start).to_u32())
+}
+
+/// A highlighter for a language name, as `language_for` gives it.
+pub fn Highlighter.new(language: str) -> Highlighter needs { ws.syntax.Native } {
+    let highlighter = Highlighter {
+        language: language.clone(),
+        grammar: "",
+        query: .None,
+        injections: .None,
+        layer_queries: Map.new(),
+        layers: [],
+        tree: 0,
+        text: [],
+    }
+    let .Some(config) = language_config(language) else { return highlighter }
+    // Injections, locals and highlights are one query, so their patterns keep that order of precedence.
+    let source = config.injections.clone()
+    source.push(config.locals)
+    source.push(config.highlights)
+    let .Some(query) = Query.new(config.grammar, source) else { return highlighter }
+    // Injection layers are computed apart, so their captures are not highlights.
+    query.disable_before(config.injections.len())
+    highlighter.query = .Some(move query)
+    highlighter.grammar = config.grammar.clone()
+    if !config.injections.is_empty() { highlighter.injections = Query.new(config.grammar, config.injections) }
+    highlighter
+}
+
+/// Whether the text is parsed at all.
+pub fn Highlighter.is_parsed(h: Highlighter) -> bool {
+    h.tree != 0
+}
+
+/// Whether the parsed text holds a syntax error.
+pub fn Highlighter.has_error(h: Highlighter) -> bool needs { ws.syntax.Native } {
+    h.tree != 0 && ws.syntax.Native.tree_has_error(h.tree) != 0
+}
+
+/// The numbers the parser takes for `edit`, which turned `old` into `new`.
+fn edit_numbers(edit: Edit, old: [u8], new: [u8]) -> Vec<u32> {
+    let (start_row, start_column) = point_at(new, edit.start)
+    let (old_row, old_column) = point_at(old, edit.old_end)
+    let (new_row, new_column) = point_at(new, edit.new_end)
+    [
+        edit.start.to_u32(), edit.old_end.to_u32(), edit.new_end.to_u32(),
+        start_row, start_column, old_row, old_column, new_row, new_column,
+    ]
+}
+
+/// Where a byte of the old text is after an edit.
+fn shifted(offset: u64, edit: Edit) -> u64 {
+    if offset <= edit.start { return offset }
+    if offset >= edit.old_end { return offset - edit.old_end + edit.new_end }
+    edit.start
+}
+
+/// Takes the new text. With an `edit` the trees are reused and only what changed is parsed again.
+pub fn Highlighter.update(mut h: Highlighter, edit: Option<Edit>, text: str) needs { ws.syntax.Native } {
+    let new_text = bytes_of(text)
+    if h.query is .None {
+        h.text = move new_text
+        return
+    }
+    let old_tree: u64 = 0
+    if edit is .Some(change) && h.tree != 0 {
+        let numbers = edit_numbers(change, h.text, new_text)
+        ws.syntax.Native.tree_edit(h.tree, numbers)
+        old_tree = h.tree
+        for layer in mut h.layers {
+            ws.syntax.Native.tree_edit(layer.tree, numbers)
+            layer.start = shifted(layer.start, change)
+        }
+    }
+    let no_ranges: Vec<u32> = []
+    let tree = ws.syntax.Native.parse(bytes_of(h.grammar), new_text, no_ranges, old_tree)
+    if h.tree != 0 { ws.syntax.Native.tree_delete(h.tree) }
+    h.tree = tree
+    h.text = move new_text
+    h.parse_layers(old_tree != 0)
+}
+
+/// Whether a range of Markdown inline text holds a byte that can start an inline construct, so plain
+/// prose is not parsed again. It must cover every construct of `markdown-inline.scm`.
+fn has_inline_trigger(text: [u8], start: u64, end: u64) -> bool {
+    for byte in text[start..end] {
+        // In order: * _ ` [ ] ( ) < > ! ~ $
+        match byte {
+            42 | 95 | 96 | 91 | 93 | 40 | 41 | 60 | 62 | 33 | 126 | 36 => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Ranges in order of their position.
+fn sort_ranges(mut ranges: Vec<SourceRange>) {
+    ranges.sort_by { (a: SourceRange, b: SourceRange) -> Ordering => if a.start == b.start { a.end.cmp(b.end) } else { a.start.cmp(b.start) } }
+}
+
+/// The bytes the ranges cover together.
+fn covered_bytes(ranges: [SourceRange]) -> u64 {
+    let bytes: u64 = 0
+    for range in ranges {
+        bytes += range.end - range.start
+    }
+    bytes
+}
+
+/// Combined Markdown inline text is parsed as one tree, so the bytes between kept ranges go back in:
+/// without them a closing backtick of one list item could pair with an opening one of the next.
+fn with_gaps(ranges: [SourceRange]) -> Vec<SourceRange> {
+    let out: Vec<SourceRange> = []
+    let bytes: u64 = 0
+    for i in 0..ranges.len() {
+        let pending: Vec<SourceRange> = []
+        if i > 0 && ranges[i - 1].end < ranges[i].start {
+            pending.push(SourceRange {
+                start: ranges[i - 1].end,
+                end: ranges[i].start,
+                start_row: ranges[i - 1].end_row,
+                start_column: ranges[i - 1].end_column,
+                end_row: ranges[i].start_row,
+                end_column: ranges[i].start_column,
+            })
+        }
+        pending.push(ranges[i])
+        let length = covered_bytes(pending)
+        if out.len() + pending.len() > MAX_INJECTION_RANGES || bytes + length > MAX_INJECTION_BYTES { break }
+        bytes += length
+        for range in pending {
+            out.push(range)
+        }
+    }
+    out
+}
+
+/// The name a capture gives for an injected language.
+fn captured_language(text: [u8], capture: Capture) -> Option<str> {
+    if capture.start >= capture.end || capture.end - capture.start > MAX_INJECTION_LANGUAGE_BYTES { return .None }
+    let name = std.text.trim(str_of(text[capture.start..capture.end]))
+    if name.is_empty() { return .None }
+    .Some(name)
+}
+
+/// The registered name of an injected language, compiling its highlight query when first met.
+fn Highlighter.prepare_language(mut h: Highlighter, name: str) -> Option<str> needs { ws.syntax.Native } {
+    let key = registry_name(name)
+    if h.layer_queries.contains_str(key) { return .Some(key) }
+    let .Some(config) = language_config(key) else { return .None }
+    let .Some(query) = Query.new(config.grammar, config.highlights) else { return .None }
+    h.layer_queries.insert(config.name.clone(), move query)
+    .Some(config.name.clone())
+}
+
+/// Parses one layer over its ranges. `old` is the edited tree of the layer it replaces, or 0.
+fn parse_layer(language: str, grammar: str, text: [u8], move ranges: Vec<SourceRange>, old: u64) -> Option<Layer> needs { ws.syntax.Native } {
+    let numbers: Vec<u32> = []
+    for range in ranges {
+        numbers.push(range.start.to_u32())
+        numbers.push(range.end.to_u32())
+        numbers.push(range.start_row)
+        numbers.push(range.start_column)
+        numbers.push(range.end_row)
+        numbers.push(range.end_column)
+    }
+    let tree = ws.syntax.Native.parse(bytes_of(grammar), text, numbers, old)
+    if tree == 0 { return .None }
+    let start = ranges[0].start
+    let end = ranges[ranges.len() - 1].end
+    .Some(Layer { language: language.clone(), ranges: move ranges, start, end, tree })
+}
+
+/// The ranges one language is to be parsed over.
+struct Planned {
+    language: str
+    ranges: Vec<SourceRange>
+}
+
+/// Finds the injected languages and parses their layers, reusing the old trees when `reuse` is set.
+fn Highlighter.parse_layers(mut h: Highlighter, reuse: bool) needs { ws.syntax.Native } {
+    let old = std.mem.take(mut h.layers)
+    let planned: Vec<Planned> = []
+    let combined: Vec<Planned> = []
+    if h.injections is .Some(injections) && h.tree != 0 {
+        let content: Option<u64> = .None
+        let language_capture: Option<u64> = .None
+        for i in 0..injections.captures.len() {
+            if injections.captures[i] == "injection.content" { content = .Some(i) }
+            if injections.captures[i] == "injection.language" { language_capture = .Some(i) }
+        }
+        let found = injections.matches(h.tree, 0, h.text.len(), h.text)
+        // The languages are resolved first: that compiles queries, which changes `h`.
+        let names: Vec<str> = []
+        let is_combined: Vec<bool> = []
+        for each in found {
+            let name = ""
+            if injections.patterns[each.pattern].language is .Some(fixed) {
+                name = fixed.clone()
+            } else if language_capture is .Some(id) && first_capture(each, id) is .Some(capture) {
+                name = captured_language(h.text, capture) ?? ""
+            }
+            names.push(name)
+            is_combined.push(injections.patterns[each.pattern].combined)
+        }
+        for i in 0..found.len() {
+            if names[i].is_empty() { continue }
+            let key = registry_name(names[i])
+            let ranges: Vec<SourceRange> = []
+            for capture in found[i].captures {
+                if !(content is .Some(id) && capture.id == id) { continue }
+                if key == "markdown_inline" && !has_inline_trigger(h.text, capture.start, capture.end) { continue }
+                ranges.push(SourceRange {
+                    start: capture.start,
+                    end: capture.end,
+                    start_row: capture.start_row,
+                    start_column: capture.start_column,
+                    end_row: capture.end_row,
+                    end_column: capture.end_column,
+                })
+            }
+            if ranges.is_empty() { continue }
+            sort_ranges(mut ranges)
+            if is_combined[i] {
+                let at = combined.find_index { p => p.language == key }
+                if at is .Some(index) {
+                    for range in ranges {
+                        if combined[index].ranges.len() >= MAX_INJECTION_RANGES { break }
+                        if covered_bytes(combined[index].ranges) + (range.end - range.start) > MAX_INJECTION_BYTES { break }
+                        combined[index].ranges.push(range)
+                    }
+                } else if ranges.len() <= MAX_INJECTION_RANGES && covered_bytes(ranges) <= MAX_INJECTION_BYTES {
+                    combined.push(Planned { language: key, ranges })
+                }
+            } else if ranges.len() <= MAX_INJECTION_RANGES && covered_bytes(ranges) <= MAX_INJECTION_BYTES {
+                planned.push(Planned { language: key, ranges })
+            }
+        }
+    }
+    for group in move combined {
+        let Planned { language, ranges } = move group
+        sort_ranges(mut ranges)
+        if language == "markdown_inline" && ranges.len() > 1 { ranges = with_gaps(ranges) }
+        planned.push(Planned { language, ranges })
+    }
+    let layers: Vec<Layer> = []
+    for plan in move planned {
+        let Planned { language, ranges } = move plan
+        let .Some(name) = h.prepare_language(language) else { continue }
+        let .Some(query) = h.layer_queries.get_view_str(name) else { continue }
+        let previous: u64 = 0
+        if reuse {
+            for layer in old {
+                if layer.language == name && layer.start == ranges[0].start { previous = layer.tree }
+            }
+        }
+        let parsed = parse_layer(name, query.grammar, h.text, move ranges, previous)
+        if move parsed is .Some(layer) { layers.push(move layer) }
+    }
+    for layer in old {
+        ws.syntax.Native.tree_delete(layer.tree)
+    }
+    // Layers are looked at from the start of the text; equal starts keep the order they were found in.
+    for layer in move layers {
+        let at = h.layers.len()
+        while at > 0 && h.layers[at - 1].start > layer.start { at -= 1 }
+        let _inserted: bool = try { std.Vec.insert(mut h.layers, at, move layer)?; true } catch { std.NotFound { .. } => false }
+    }
+}
+
+/// Adds a capture's span, cut to the asked range and widened to whole characters.
+fn add_span(mut spans: Vec<Span>, text: [u8], capture: Capture, start: u64, end: u64, style: Style) {
+    let from = std.num.max(capture.start, start)
+    let to = std.num.max(std.num.min(capture.end, end), from)
+    while from > 0 && from < text.len() && (text[from] & 0xc0) == 0x80 { from -= 1 }
+    while to < text.len() && (text[to] & 0xc0) == 0x80 { to += 1 }
+    if from < to { spans.push(Span { start: from, end: to, style }) }
+}
+
+/// The styled runs that cover the bytes `start..end`.
+pub fn Highlighter.styles(h: Highlighter, start: u64, end: u64, theme: Theme) -> Vec<StyledRange> needs { ws.syntax.Native } {
+    let spans: Vec<Span> = []
+    if h.query is .Some(query) && h.tree != 0 {
+        // The host tree first: injected languages win over its broader captures.
+        let last_start: u64 = 0
+        let last_end: u64 = 0
+        let first = true
+        for found in query.matches(h.tree, start, end, h.text) {
+            for capture in found.captures {
+                // Of consecutive captures of one node range the first is kept.
+                if !first && capture.start == last_start && capture.end == last_end { continue }
+                first = false
+                last_start = capture.start
+                last_end = capture.end
+                add_span(mut spans, h.text, capture, start, end, theme.style(query.captures[capture.id]) ?? Style {})
+            }
+        }
+        for layer in h.layers {
+            if layer.end <= start || layer.start >= end { continue }
+            let .Some(layer_query) = h.layer_queries.get_view_str(layer.language) else { continue }
+            let taken: u64 = 0
+            for found in layer_query.matches(layer.tree, start, end, h.text) {
+                let overlaps = layer_query.patterns[found.pattern].allow_overlap
+                for capture in found.captures {
+                    if !overlaps && capture.start < taken { continue }
+                    if !overlaps { taken = capture.end }
+                    add_span(mut spans, h.text, capture, start, end, theme.style(layer_query.captures[capture.id]) ?? Style {})
+                }
+            }
+        }
+    }
+    if spans.is_empty() { return [StyledRange { start, end, style: Style {} }] }
+    sweep_styles(start, end, spans)
+}
+
+/// Frees the trees and queries.
+pub fn Highlighter.close(move h: Highlighter) needs { ws.syntax.Native } {
+    let Highlighter { query, injections, layer_queries, layers, tree, .. } = move h
+    if move query is .Some(owned) { owned.close() }
+    if move injections is .Some(owned) { owned.close() }
+    for (_, owned) in move layer_queries.into_entries() {
+        owned.close()
+    }
+    for layer in layers {
+        ws.syntax.Native.tree_delete(layer.tree)
+    }
+    if tree != 0 { ws.syntax.Native.tree_delete(tree) }
+}

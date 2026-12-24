@@ -1,0 +1,236 @@
+namespace ws.syntax
+
+/// What the registry knows about one language: its grammar and the three query texts.
+pub struct LanguageConfig {
+    /// The name the language is registered under.
+    pub name: str
+    /// The name of the grammar in `native/shim.c`.
+    pub grammar: str
+    pub highlights: str
+    pub injections: str
+    pub locals: str
+}
+
+/// The extension of a file name, without the dot. A name that only starts with a dot has none.
+fn extension_of(name: str) -> str {
+    let dot: u64 = 0
+    for i in 1..name.len() {
+        if name.byte(i) == 46 { dot = i }
+    }
+    if dot == 0 { return "" }
+    name[dot + 1..name.len()].clone()
+}
+
+/// The last part of a path.
+fn file_name_of(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+/// The line-based language of a file name, which is highlighted without a grammar.
+pub fn line_language_for(name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    if name == ".gitignore" { return .Some("gitignore") }
+    if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") { return .Some("dotenv") }
+    if lower == "dockerfile" || lower == "containerfile" || lower.starts_with("dockerfile.") || lower.ends_with(".dockerfile") {
+        return .Some("dockerfile")
+    }
+    if lower.ends_with(".log") { return .Some("log") }
+    .None
+}
+
+/// The syntax highlighting language for a file, by its name and extension.
+pub fn language_for(path: str) -> str {
+    let name = file_name_of(path)
+    if line_language_for(name) is .Some(language) { return language.clone() }
+    // Files known by their whole name, with no extension that tells the language.
+    match name {
+        "Cargo.lock" => return "toml"
+        "Gemfile" | "Rakefile" => return "ruby"
+        "bun.lock" | ".babelrc" | ".eslintrc" | ".prettierrc" | ".swcrc" | ".stylelintrc" => return "json"
+        ".zshrc" | ".zshenv" | ".zprofile" | ".bashrc" | ".bash_profile" | ".bash_aliases" | ".profile" => return "bash"
+        _ => ()
+    }
+    let language = match std.text.ascii_lower_str(extension_of(name)) {
+        "rs" => "rust"
+        "rhai" => "rhai"
+        "toml" => "toml"
+        "json" | "jsonc" | "json5" | "webmanifest" | "code-workspace" | "storekit" => "json"
+        "md" | "markdown" | "mdx" => "markdown"
+        "ts" | "mts" | "cts" => "typescript"
+        "tsx" => "tsx"
+        "vue" => "vue"
+        "js" | "jsx" | "mjs" | "cjs" => "javascript"
+        "html" | "htm" | "xhtml" | "plist" => "html"
+        "xml" | "svg" => "xml"
+        "css" | "scss" => "css"
+        "py" | "pyi" => "python"
+        "sh" | "zsh" | "bash" | "ksh" => "bash"
+        "yml" | "yaml" => "yaml"
+        "swift" => "swift"
+        "kt" | "kts" => "kotlin"
+        "go" => "go"
+        "c" | "h" => "c"
+        "agda" | "lagda" => "agda"
+        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" => "cpp"
+        "cs" => "csharp"
+        "ejs" => "ejs"
+        "erb" | "rhtml" => "erb"
+        "hs" => "haskell"
+        "java" => "java"
+        "jsdoc" => "jsdoc"
+        "jl" => "julia"
+        "ml" => "ocaml"
+        "mli" => "ocaml_interface"
+        "php" | "phtml" => "php"
+        "regex" => "regex"
+        "rb" | "rake" | "gemspec" => "ruby"
+        "scala" | "sc" => "scala"
+        "sql" => "sql"
+        "v" | "vh" | "sv" | "svh" => "verilog"
+        "wgsl" => "wgsl"
+        _ => "text"
+    }
+    language.clone()
+}
+
+/// The registered name an injection or alias means; a registered name is kept as it is.
+fn registry_name(name: str) -> str {
+    let canonical = match name {
+        "jsonc" => "json"
+        "sh" => "bash"
+        "c++" => "cpp"
+        "cs" => "csharp"
+        "scss" => "css"
+        "js" => "javascript"
+        "kt" | "kts" | "ktm" => "kotlin"
+        "md" | "mdx" => "markdown"
+        "markdown-inline" => "markdown_inline"
+        "php3" | "php4" | "php5" | "phtml" => "php"
+        "py" => "python"
+        "rb" => "ruby"
+        "rs" => "rust"
+        "ts" => "typescript"
+        "yml" => "yaml"
+        _ => return name.clone()
+    }
+    canonical.clone()
+}
+
+/// The queries of `names`, in order. A missing one stays empty, which `ws.syntax` tests rule out.
+fn queries(names: [str]) -> str needs { ws.syntax.Native } {
+    let out = ""
+    for name in names {
+        out.push(query_source(name) ?? "")
+    }
+    out
+}
+
+/// A configuration made of built-in queries; an empty name list gives an empty query.
+fn configured(name: str, grammar: str, highlights: [str], injections: [str], locals: [str]) -> LanguageConfig needs { ws.syntax.Native } {
+    LanguageConfig {
+        name: name.clone(),
+        grammar: grammar.clone(),
+        highlights: queries(highlights),
+        injections: queries(injections),
+        locals: queries(locals),
+    }
+}
+
+/// The injections of the JavaScript family, with regular expressions parsed by the ECMAScript patterns.
+fn ecmascript_injections() -> str needs { ws.syntax.Native } {
+    std.text.replace(
+        query_source("kit/javascript-injections") ?? "",
+        "((regex) @injection.content\n  (#set! injection.language \"regex\"))",
+        "((regex pattern: (regex_pattern) @injection.content)\n  (#set! injection.language \"ecmascript_regex\"))",
+    )
+}
+
+/// The upstream SQL query with its captures mapped to the theme's roles. Literals are classified apart,
+/// so the general string capture cannot mask numbers or keyword children.
+fn sql_highlights() -> str needs { ws.syntax.Native } {
+    let query = std.text.replace(query_source("sql-upstream") ?? "", "(literal) @string", query_source("own/sql") ?? "")
+    for role in ["@type.builtin", "@type.qualifier", "@keyword.operator", "@operator", "@attribute", "@storageclass", "@conditional"] {
+        query = std.text.replace(query, role, "@keyword")
+    }
+    std.text.replace(query, "@float", "@number")
+}
+
+/// How a language is highlighted, or `.None` for plain text and names without a grammar.
+pub fn language_config(language: str) -> Option<LanguageConfig> needs { ws.syntax.Native } {
+    let name = registry_name(language)
+    let config = match name {
+        "agda" => configured("agda", "agda", ["agda"], [], [])
+        "bash" => configured("bash", "bash", ["own/bash"], [], [])
+        "c" => configured("c", "c", ["c"], [], [])
+        "cpp" => configured("cpp", "cpp", ["c", "cpp"], [], [])
+        "csharp" => configured("csharp", "c_sharp", ["csharp"], [], [])
+        "css" => configured("css", "css", ["own/css"], [], [])
+        "ejs" => configured("ejs", "embedded_template", ["embedded-template"], ["ejs-injections"], [])
+        "erb" => configured("erb", "embedded_template", ["embedded-template"], ["erb-injections"], [])
+        "go" => configured("go", "go", ["kit/go"], [], [])
+        "haskell" => configured("haskell", "haskell", ["haskell"], ["haskell-injections"], ["haskell-locals"])
+        "html" => configured("html", "html", ["own/html"], ["kit/html-injections"], [])
+        "java" => configured("java", "java", ["java"], [], [])
+        "javascript" => LanguageConfig {
+            name: "javascript",
+            grammar: "javascript",
+            highlights: queries(["own/tsx", "own/javascript"]),
+            injections: ecmascript_injections(),
+            locals: "",
+        }
+        // Rhai shares JavaScript's comments, expressions and interpolated strings.
+        "rhai" => {
+            let highlights = "((identifier) @keyword (#match? @keyword \"^(fn|private|loop|until|export|import|throw)$$\"))\n"
+            highlights.push(query_source("kit/javascript") ?? "")
+            LanguageConfig {
+                name: "rhai",
+                grammar: "javascript",
+                highlights,
+                injections: queries(["kit/javascript-injections"]),
+                locals: "",
+            }
+        }
+        "jsdoc" => configured("jsdoc", "jsdoc", ["jsdoc"], [], [])
+        "json" => configured("json", "json", ["own/json"], [], [])
+        "julia" => configured("julia", "julia", ["own/julia"], [], [])
+        "kotlin" => configured("kotlin", "kotlin", ["kit/kotlin"], [], [])
+        "markdown" => configured("markdown", "markdown", ["own/markdown"], ["kit/markdown-injections"], [])
+        "markdown_inline" => configured("markdown_inline", "markdown_inline", ["own/markdown-inline"], [], [])
+        "ocaml" => configured("ocaml", "ocaml", ["ocaml"], [], ["ocaml-locals"])
+        "ocaml_interface" => configured("ocaml_interface", "ocaml_interface", ["ocaml"], [], ["ocaml-locals"])
+        "php" => configured("php", "php", ["php"], ["kit/php-injections"], [])
+        "python" => configured("python", "python", ["python"], [], [])
+        "regex" => configured("regex", "regex", ["regex"], [], [])
+        "ecmascript_regex" => configured("ecmascript_regex", "regex", ["own/tsx-regex"], [], [])
+        "ruby" => configured("ruby", "ruby", ["ruby"], [], ["ruby-locals"])
+        "rust" => configured("rust", "rust", ["kit/rust"], ["kit/rust-injections"], [])
+        "scala" => configured("scala", "scala", ["scala"], [], ["scala-locals"])
+        "sql" => LanguageConfig { name: "sql", grammar: "sql", highlights: sql_highlights(), injections: "", locals: "" }
+        "swift" => configured("swift", "swift", ["swift"], [], [])
+        "toml" => configured("toml", "toml", ["own/toml"], [], [])
+        "tsx" => LanguageConfig {
+            name: "tsx",
+            grammar: "tsx",
+            highlights: queries(["own/tsx", "own/typescript"]),
+            injections: ecmascript_injections(),
+            locals: "",
+        }
+        "typescript" => LanguageConfig {
+            name: "typescript",
+            grammar: "typescript",
+            highlights: queries(["own/typescript"]),
+            injections: ecmascript_injections(),
+            locals: "",
+        }
+        // The upstream Verilog release supplies a parser but no highlight query.
+        "verilog" => configured("verilog", "verilog", [], [], [])
+        "xml" => configured("xml", "xml", ["own/xml"], [], [])
+        "yaml" => configured("yaml", "yaml", ["own/yaml"], [], [])
+        _ => return .None
+    }
+    .Some(config)
+}

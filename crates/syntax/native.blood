@@ -1,0 +1,53 @@
+namespace ws.syntax
+
+/// The C entry points of `native/shim.c` and the generated query table. Handles are pointers the C side
+/// made; a list is read once with `list_take`, which frees it.
+pub extern service Native {
+    fn query_text(name: [u8], mut out: [u8]) -> u64 = "ws_syntax_query_text";
+    fn parse(grammar: [u8], text: [u8], ranges: [u32], old_tree: u64) -> u64 = "ws_syntax_parse";
+    fn tree_edit(tree: u64, edit: [u32]) = "ws_syntax_tree_edit";
+    fn tree_delete(tree: u64) = "ws_syntax_tree_delete";
+    fn tree_has_error(tree: u64) -> i32 = "ws_syntax_tree_has_error";
+    fn query_new(grammar: [u8], source: [u8]) -> u64 = "ws_syntax_query_new";
+    fn query_delete(query: u64) = "ws_syntax_query_delete";
+    fn query_pattern_count(query: u64) -> u32 = "ws_syntax_query_pattern_count";
+    fn query_capture_count(query: u64) -> u32 = "ws_syntax_query_capture_count";
+    fn query_string_count(query: u64) -> u32 = "ws_syntax_query_string_count";
+    fn query_pattern_start(query: u64, pattern: u32) -> u32 = "ws_syntax_query_pattern_start";
+    fn query_disable_pattern(query: u64, pattern: u32) = "ws_syntax_query_disable_pattern";
+    fn query_capture_name(query: u64, id: u32, mut out: [u8]) -> u64 = "ws_syntax_query_capture_name";
+    fn query_string(query: u64, id: u32, mut out: [u8]) -> u64 = "ws_syntax_query_string";
+    fn query_predicates(query: u64, pattern: u32) -> u64 = "ws_syntax_query_predicates";
+    fn query_matches(query: u64, tree: u64, start: u32, end: u32) -> u64 = "ws_syntax_query_matches";
+    fn multiline_nodes(tree: u64) -> u64 = "ws_syntax_multiline_nodes";
+    fn list_length(list: u64) -> u64 = "ws_syntax_list_length";
+    fn list_take(list: u64, mut out: [u32]) = "ws_syntax_list_take";
+}
+
+/// The bytes of a `str`, as an owned buffer to hand to C.
+fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+/// A UTF-8 buffer as a `str`; invalid bytes are replaced.
+fn str_of(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The numbers of a list made by the C side, freeing it.
+fn take_list(handle: u64) -> Vec<u32> needs { ws.syntax.Native } {
+    let numbers: Vec<u32> = std.Vec.filled(ws.syntax.Native.list_length(handle), 0u32)
+    ws.syntax.Native.list_take(handle, mut numbers)
+    numbers
+}
+
+/// The text of the built-in query `name`, or `.None` when there is no such query.
+pub fn query_source(name: str) -> Option<str> needs { ws.syntax.Native } {
+    let key = bytes_of(name)
+    let empty: Vec<u8> = []
+    let length = ws.syntax.Native.query_text(key, mut empty)
+    if length == 0 { return .None }
+    let out: Vec<u8> = std.Vec.filled(length, 0u8)
+    let _ = ws.syntax.Native.query_text(key, mut out)
+    .Some(str_of(out))
+}

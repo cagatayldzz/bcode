@@ -1,0 +1,257 @@
+namespace ws.syntax
+
+/// A text test of a pattern, as `#eq?`, `#match?` and `#any-of?` write it.
+enum Predicate {
+    /// The captured text equals `value` (`#eq?` and its `not-` and `any-` forms).
+    EqText { capture: u64, value: Vec<u8>, positive: bool, any: bool }
+    /// The texts of two captures are equal.
+    EqCapture { capture: u64, other: u64, positive: bool, any: bool }
+    /// The captured text holds a match of the expression.
+    Matches { capture: u64, pattern: regex.Matcher, positive: bool, any: bool }
+    /// The captured text is one of `values`.
+    AnyOf { capture: u64, values: Vec<str>, positive: bool }
+}
+
+/// What a query says about one of its patterns.
+struct Pattern {
+    predicates: Vec<Predicate>
+    /// `(#set! highlight.allow-overlap)`.
+    allow_overlap: bool = false
+    /// `(#set! injection.language "...")`.
+    language: Option<str> = .None
+    /// `(#set! injection.combined)`.
+    combined: bool = false
+}
+
+/// A compiled query. It owns a C handle, which `close` frees.
+pub struct Query {
+    /// The grammar it was compiled for.
+    priv grammar: str
+    priv handle: u64
+    priv captures: Vec<str>
+    priv patterns: Vec<Pattern>
+}
+
+/// One captured node.
+@derive(Copy)
+struct Capture {
+    id: u64
+    start: u64
+    end: u64
+    start_row: u32
+    start_column: u32
+    end_row: u32
+    end_column: u32
+    /// The node's kind.
+    symbol: u32
+}
+
+/// One match of a pattern.
+struct QueryMatch {
+    pattern: u64
+    captures: Vec<Capture>
+}
+
+/// The capture name or string with `id`.
+fn query_name(handle: u64, id: u32, capture: bool) -> str needs { ws.syntax.Native } {
+    let empty: Vec<u8> = []
+    let length = if capture {
+        ws.syntax.Native.query_capture_name(handle, id, mut empty)
+    } else {
+        ws.syntax.Native.query_string(handle, id, mut empty)
+    }
+    let out: Vec<u8> = std.Vec.filled(length, 0u8)
+    let _ = if capture {
+        ws.syntax.Native.query_capture_name(handle, id, mut out)
+    } else {
+        ws.syntax.Native.query_string(handle, id, mut out)
+    }
+    str_of(out)
+}
+
+/// One step of a predicate: a capture or a string.
+struct Step {
+    capture: bool
+    value: u64
+}
+
+/// Adds one predicate to a pattern. `name` is its first step. False when its expression does not compile.
+fn add_predicate(mut pattern: Pattern, name: str, arguments: [Step], strings: [str]) -> bool {
+    if name == "set!" {
+        if arguments.len() == 0 { return true }
+        let key = strings[arguments[0].value].clone()
+        if key == "highlight.allow-overlap" { pattern.allow_overlap = true }
+        if key == "injection.combined" { pattern.combined = true }
+        if key == "injection.language" && arguments.len() > 1 { pattern.language = .Some(strings[arguments[1].value].clone()) }
+        return true
+    }
+    if arguments.len() < 2 || !arguments[0].capture { return true }
+    let capture = arguments[0].value
+    let positive = !name.contains("not-")
+    let any = name.starts_with("any-") && name != "any-of?"
+    if name.ends_with("eq?") {
+        if arguments[1].capture {
+            pattern.predicates.push(.EqCapture { capture, other: arguments[1].value, positive, any })
+        } else {
+            pattern.predicates.push(.EqText { capture, value: bytes_of(strings[arguments[1].value]), positive, any })
+        }
+    } else if name.ends_with("match?") && !name.ends_with("lua-match?") {
+        let compiled = try regex.Matcher.compile(strings[arguments[1].value], regex.CompileOptions {})
+        match move compiled {
+            .Ok(matcher) => pattern.predicates.push(.Matches { capture, pattern: move matcher, positive, any })
+            .Err(_) => return false
+        }
+    } else if name.ends_with("any-of?") {
+        let values: Vec<str> = []
+        for i in 1..arguments.len() {
+            values.push(strings[arguments[i].value].clone())
+        }
+        pattern.predicates.push(.AnyOf { capture, values, positive })
+    }
+    true
+}
+
+/// Compiles a query for a grammar, or `.None` when the grammar or the expressions refuse it.
+pub fn Query.new(grammar: str, source: str) -> Option<Query> needs { ws.syntax.Native } {
+    let handle = ws.syntax.Native.query_new(bytes_of(grammar), bytes_of(source))
+    if handle == 0 { return .None }
+    let captures: Vec<str> = []
+    for id in 0u32..ws.syntax.Native.query_capture_count(handle) {
+        captures.push(query_name(handle, id, true))
+    }
+    let strings: Vec<str> = []
+    for id in 0u32..ws.syntax.Native.query_string_count(handle) {
+        strings.push(query_name(handle, id, false))
+    }
+    let patterns: Vec<Pattern> = []
+    for index in 0u32..ws.syntax.Native.query_pattern_count(handle) {
+        let pattern = Pattern { predicates: [] }
+        let numbers = take_list(ws.syntax.Native.query_predicates(handle, index))
+        let steps: Vec<Step> = []
+        let at: u64 = 0
+        while at + 1 < numbers.len() {
+            // A step of type 0 closes the predicate collected so far.
+            if numbers[at] == 0 {
+                if steps.len() > 0 && !steps[0].capture {
+                    let name = strings[steps[0].value].clone()
+                    if !add_predicate(mut pattern, name, steps.view_of()[1..steps.len()], strings) {
+                        ws.syntax.Native.query_delete(handle)
+                        return .None
+                    }
+                }
+                steps.clear()
+            } else {
+                steps.push(Step { capture: numbers[at] == 1, value: numbers[at + 1].to_u64() })
+            }
+            at += 2
+        }
+        patterns.push(pattern)
+    }
+    .Some(Query { grammar: grammar.clone(), handle, captures, patterns })
+}
+
+/// Frees the query.
+pub fn Query.close(move query: Query) needs { ws.syntax.Native } {
+    ws.syntax.Native.query_delete(query.handle)
+}
+
+/// Turns off the patterns that start before byte `offset` of the query's source.
+fn Query.disable_before(query: Query, offset: u64) needs { ws.syntax.Native } {
+    for index in 0u32..query.patterns.len().to_u32() {
+        if ws.syntax.Native.query_pattern_start(query.handle, index).to_u64() < offset {
+            ws.syntax.Native.query_disable_pattern(query.handle, index)
+        }
+    }
+}
+
+/// Whether two byte strings are the same.
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The first capture of a match with this id.
+fn first_capture(found: QueryMatch, id: u64) -> Option<Capture> {
+    for capture in found.captures {
+        if capture.id == id { return .Some(capture) }
+    }
+    .None
+}
+
+/// Whether a match passes one predicate. Every captured node must pass, or one for the `any-` forms.
+fn passes(predicate: Predicate, found: QueryMatch, text: [u8]) -> bool {
+    match predicate {
+        .EqText { capture, value, positive, any } => {
+            for node in found.captures {
+                if node.id != capture { continue }
+                let ok = same_bytes(text[node.start..node.end], value) == positive
+                if ok == any { return any }
+            }
+            !any
+        }
+        .EqCapture { capture, other, positive, any } => {
+            let .Some(second) = first_capture(found, other) else { return true }
+            for node in found.captures {
+                if node.id != capture { continue }
+                let ok = same_bytes(text[node.start..node.end], text[second.start..second.end]) == positive
+                if ok == any { return any }
+            }
+            !any
+        }
+        .Matches { capture, pattern, positive, any } => {
+            for node in found.captures {
+                if node.id != capture { continue }
+                let ok = pattern.is_match_bytes_at(text[node.start..node.end], 0) == positive
+                if ok == any { return any }
+            }
+            !any
+        }
+        .AnyOf { capture, values, positive } => {
+            for node in found.captures {
+                if node.id != capture { continue }
+                let listed = false
+                for value in values {
+                    if same_bytes(text[node.start..node.end], bytes_of(value)) { listed = true }
+                }
+                if listed != positive { return false }
+            }
+            true
+        }
+    }
+}
+
+/// The matches in `start..end` whose predicates pass, in the runtime's order.
+fn Query.matches(query: Query, tree: u64, start: u64, end: u64, text: [u8]) -> Vec<QueryMatch> needs { ws.syntax.Native } {
+    let numbers = take_list(ws.syntax.Native.query_matches(query.handle, tree, start.to_u32(), end.to_u32()))
+    let found: Vec<QueryMatch> = []
+    let at: u64 = 0
+    while at < numbers.len() {
+        let pattern = numbers[at].to_u64()
+        let count = numbers[at + 1].to_u64()
+        at += 2
+        let captures: Vec<Capture> = []
+        for _ in 0..count {
+            captures.push(Capture {
+                id: numbers[at].to_u64(),
+                start: numbers[at + 1].to_u64(),
+                end: numbers[at + 2].to_u64(),
+                start_row: numbers[at + 3],
+                start_column: numbers[at + 4],
+                end_row: numbers[at + 5],
+                end_column: numbers[at + 6],
+                symbol: numbers[at + 7],
+            })
+            at += 8
+        }
+        let candidate = QueryMatch { pattern, captures }
+        let ok = true
+        for predicate in query.patterns[pattern].predicates {
+            if !passes(predicate, candidate, text) { ok = false }
+        }
+        if ok { found.push(candidate) }
+    }
+    found
+}
