@@ -2,7 +2,7 @@ namespace ws.process
 
 /// A fixture script, run by the shell so that no file permission is needed. The path is made
 /// absolute with `pwd`, because one test runs the script from another folder.
-fn script(name: str, move rest: Vec<str>) -> Invocation needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+fn script(name: str, move rest: Vec<str>) -> Invocation needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failure } {
     let here = std.text.trim(run(Invocation { program: "pwd" })?.stdout)
     let arguments: Vec<str> = ["$here/crates/process/fixtures/$name"]
     for word in rest { arguments.push(word.clone()) }
@@ -10,19 +10,19 @@ fn script(name: str, move rest: Vec<str>) -> Invocation needs { std.sys.Process,
 }
 
 /// Whether the process with this id still exists.
-fn alive(id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn alive(id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
     try { run(Invocation { program: "kill", arguments: ["-0", id.clone()] })?.success } catch {
         Failure.NotStarted { .. } | Failure.TimedOut { .. } | Failure.Cancelled => false
     }
 }
 
 /// Waits in real time: these tests watch real processes, so a simulated clock would not help.
-fn pause(seconds: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+fn pause(seconds: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failure } {
     let _ = run(Invocation { program: "sleep", arguments: [seconds.clone()] })?
 }
 
 test "a program reports its output, its code and its surroundings" {
-    provide { std.sys.Host } {
+    provide { ws.activity.Log.Null, std.sys.Host } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let invocation = script("report.sh", ["hello", "3"])?
@@ -41,7 +41,7 @@ test "a program reports its output, its code and its surroundings" {
 }
 
 test "a missing program is reported as not started" {
-    provide { std.sys.Host } {
+    provide { ws.activity.Log.Null, std.sys.Host } {
         let refused: Option<str> = try {
             let _ = run(Invocation { program: "this-program-does-not-exist" })?
             .None
@@ -55,7 +55,7 @@ test "a missing program is reported as not started" {
 }
 
 test "a program that runs too long is stopped with everything it started" {
-    provide { std.sys.Host } {
+    provide { ws.activity.Log.Null, std.sys.Host } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let pid_file = dir.join("helper.pid")?
@@ -83,7 +83,7 @@ test "a program that runs too long is stopped with everything it started" {
 }
 
 test "a stop request ends a running program" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { ws.activity.Log.Null, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let invocation = script("parent.sh", [dir.join("pid")?])?
@@ -115,7 +115,7 @@ test "a stop request ends a running program" {
 }
 
 test "a stop asked before the start means the program never runs" {
-    provide { std.sys.Host } {
+    provide { ws.activity.Log.Null, std.sys.Host } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let marker = dir.join("ran")?
@@ -137,7 +137,7 @@ test "a stop asked before the start means the program never runs" {
 }
 
 test "output beyond the limit is read and dropped without blocking the program" {
-    provide { std.sys.Host } {
+    provide { ws.activity.Log.Null, std.sys.Host } {
         let invocation = script("flood.sh", [])?
         invocation.limit = 1000
         let output = run(invocation)?
@@ -148,7 +148,7 @@ test "output beyond the limit is read and dropped without blocking the program" 
 }
 
 test "input reaches the program, and a program that ignores it still ends" {
-    provide { std.sys.Host } {
+    provide { ws.activity.Log.Null, std.sys.Host } {
         let echoed = run(Invocation { program: "cat", input: "ğüş input", timeout_ns: 10000000000 })?
         assert echoed.stdout == "ğüş input"
         // Far more input than a pipe holds, to a program that never reads it.
@@ -158,7 +158,7 @@ test "input reaches the program, and a program that ignores it still ends" {
 }
 
 test "a helper that keeps the pipes open does not hold up the run" {
-    provide { std.sys.Host } {
+    provide { ws.activity.Log.Null, std.sys.Host } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let pid_file = dir.join("helper.pid")?
@@ -168,5 +168,23 @@ test "a helper that keeps the pipes open does not hold up the run" {
         assert timer.elapsed_ms() < 3000
         // The helper is not part of the run any more; the test ends it itself.
         let _ = run(Invocation { program: "kill", arguments: [std.text.trim(std.sys.Fs.read_text(pid_file)?)] })?
+    }
+}
+
+test "a run is recorded in the activity log with how it ended and never with its arguments" {
+    provide { std.sys.Host, ws.activity.Log.Memory } {
+        let _ = run(Invocation { program: "sh", arguments: ["-c", "exit 3", "hidden-word"], label: "a failing step" })?
+        let _ = run(Invocation { program: "true", routine: true })?
+        let refused: bool = try { let _ = run(Invocation { program: "this-program-does-not-exist" })?; false } catch {
+            Failure.NotStarted { .. } | Failure.TimedOut { .. } | Failure.Cancelled => true
+        }
+        assert refused
+        let lines = ws.activity.Log.entries()
+        // The quick routine run leaves no line.
+        assert lines.len() == 2
+        assert lines[0].level == .Error && lines[0].category == "process"
+        assert lines[0].message.starts_with("a failing step → failed (3) (")
+        assert !lines[0].message.contains("hidden-word")
+        assert lines[1].message.contains("this-program-does-not-exist → not run: Could not run it:")
     }
 }

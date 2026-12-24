@@ -1,0 +1,86 @@
+namespace ws.activity
+
+/// One input with what gcode `v0.104.0` answers for it: the text rules, the diff rules and the findings.
+struct Case { input: str, text: str, diff: str, findings: str }
+
+/// Builds the sample values at run time, so the source file holds no token for secret scanners to flag.
+fn filled(template: str) -> str {
+    let text = template.clone()
+    text = text.replace("{GH}", "${"ghp_aB3dE6gH9jK2mN5p"}${"Q8sT1vW4yZ7cF0hJ3kL6"}")
+    text = text.replace("{PAT}", "${"github_pat_11ABCDE"}${"FG0abcdefghij_klmn"}")
+    text = text.replace("{AWS}", "${"AKIAABCDEF"}${"GH12345678"}")
+    text = text.replace("{SK}", "${"sk-proj-Ab12Cd3"}${"4Ef56Gh78Ij90Kl"}")
+    text = text.replace("{GL}", "${"glpat-Ab12Cd3"}${"4Ef56Gh78Ij90"}")
+    text = text.replace("{SLACK}", "${"xoxb-123456"}${"7890-abcdef"}")
+    text = text.replace("{GOOG}", "${"AIzaSyA1234567890ab"}${"cdefghijklmnopqrstuv"}")
+    text = text.replace("{STRIPE}", "${"sk_live_4eC39Hq"}${"LyjWZpNAbCd1234"}")
+    text = text.replace("{JWT}", "${"eyJhbGciOiJIUzI1NiJ9.eyJzdWIi"}${"OiIxMjM0In0.SflKxwRJSMeKKF2QT4"}")
+    text = text.replace("{BEGIN}", "${"-----BEGIN "}${"RSA PRIVATE KEY-----"}")
+    text = text.replace("{END}", "${"-----END RS"}${"A PRIVATE KEY-----"}")
+    text = text.replace("{PGP}", "${"-----BEGIN "}${"PGP PRIVATE KEY BLOCK-----"}")
+    text
+}
+
+/// The answers were written by the Rust code of the reference, run over the same inputs.
+fn cases() -> Vec<Case> {
+    [
+        Case { input: "push with {GH} and {AWS} then {SK}", text: "push with [REDACTED:GitHub token] and [REDACTED:AWS access key] then [REDACTED:API key]", diff: "push with {GH} and {AWS} then {SK}", findings: "" },
+        Case { input: "{PAT} {GL} {SLACK}", text: "[REDACTED:GitHub token] [REDACTED:GitLab token] [REDACTED:Slack token]", diff: "{PAT} {GL} {SLACK}", findings: "" },
+        Case { input: "key={GOOG};\nstripe {STRIPE} jwt {JWT}", text: "key=[REDACTED:Google API key];\nstripe [REDACTED:Stripe key] jwt [REDACTED:JSON web token]", diff: "key={GOOG};\nstripe {STRIPE} jwt {JWT}", findings: "" },
+        Case { input: "const config = { apiKey: \"k9Xv2Lq8Zt4Rm7Wd\", password = 'hunter2hunter2' }", text: "const config = { apiKey: \"[REDACTED:secret value]\", password = '[REDACTED:secret value]' }", diff: "const config = { apiKey: \"k9Xv2Lq8Zt4Rm7Wd\", password = 'hunter2hunter2' }", findings: "" },
+        Case { input: "git clone https://deploy:s3cr3tPassw0rd@example.com/repo.git", text: "git clone https://deploy:[REDACTED:password in a URL]@example.com/repo.git", diff: "git clone https://deploy:s3cr3tPassw0rd@example.com/repo.git", findings: "" },
+        Case { input: "Authorization: Bearer abcdEFGH1234567890xyz\nauthorization: bearer abcdEFGH1234567890xyz==", text: "Authorization: Bearer [REDACTED:bearer token]\nauthorization: bearer [REDACTED:bearer token]", diff: "Authorization: Bearer abcdEFGH1234567890xyz\nauthorization: bearer abcdEFGH1234567890xyz==", findings: "" },
+        Case { input: "let token = self.next_token();\npassword: String,\nconst API_KEY = process.env.API_KEY;\napi_key = \"your-api-key-here\"\nsecret = $${SECRET}\nlet authToken = getAuthToken;\nfn read_secret_file() {}\ntoken = None", text: "let token = self.next_token();\npassword: String,\nconst API_KEY = process.env.API_KEY;\napi_key = \"your-api-key-here\"\nsecret = $${SECRET}\nlet authToken = getAuthToken;\nfn read_secret_file() {}\ntoken = None", diff: "let token = self.next_token();\npassword: String,\nconst API_KEY = process.env.API_KEY;\napi_key = \"your-api-key-here\"\nsecret = $${SECRET}\nlet authToken = getAuthToken;\nfn read_secret_file() {}\ntoken = None", findings: "" },
+        Case { input: "before\n{BEGIN}\nMIIEowIBAAKCAQEA1234\nabcdEFGH5678\n{END}\nafter", text: "before\n[REDACTED:private key]\n[REDACTED:private key]\n[REDACTED:private key]\n[REDACTED:private key]\nafter", diff: "before\n{BEGIN}\nMIIEowIBAAKCAQEA1234\nabcdEFGH5678\n{END}\nafter", findings: "" },
+        Case { input: "one line {BEGIN} MIIE {END} rest\nnext", text: "[REDACTED:private key]\nnext", diff: "one line {BEGIN} MIIE {END} rest\nnext", findings: "" },
+        Case { input: "{PGP}\nlQOYBF\n", text: "[REDACTED:private key]\n[REDACTED:private key]\n[REDACTED:private key]", diff: "{PGP}\nlQOYBF\n", findings: "" },
+        Case { input: "grep \"{BEGIN}\"\nplain", text: "grep \"{BEGIN}\"\nplain", diff: "grep \"{BEGIN}\"\nplain", findings: "" },
+        Case { input: "GET https://api.example.com/?access_token={GH}", text: "GET https://api.example.com/?access_token=[REDACTED:GitHub token]", diff: "GET https://api.example.com/?access_token={GH}", findings: "" },
+        Case { input: "push failed for https://me:{GH}@example.com/r.git", text: "push failed for https://me:[REDACTED:GitHub token]@example.com/r.git", diff: "push failed for https://me:{GH}@example.com/r.git", findings: "" },
+        Case { input: "şifre: parola = Çok9Gizli8Değer7 and SECRET=abcDEF123456ğüş", text: "şifre: parola = Çok9Gizli8Değer7 and SECRET=[REDACTED:secret value]", diff: "şifre: parola = Çok9Gizli8Değer7 and SECRET=abcDEF123456ğüş", findings: "" },
+        Case { input: "ünlü{AWS} {AWS}ü ({AWS})", text: "ünlü{AWS} {AWS}ü ([REDACTED:AWS access key])", diff: "ünlü{AWS} {AWS}ü ({AWS})", findings: "" },
+        Case { input: "base64 secret: abcdefghij+klmnopqrst/uvwx=", text: "base64 secret: [REDACTED:secret value]", diff: "base64 secret: abcdefghij+klmnopqrst/uvwx=", findings: "" },
+        Case { input: "TOKEN=abc12345\tpasswd:'aaaa1111bbbb',auth=zz99zz99zz99;", text: "TOKEN=[REDACTED:secret value]\tpasswd:'[REDACTED:secret value]',auth=[REDACTED:secret value];", diff: "TOKEN=abc12345\tpasswd:'aaaa1111bbbb',auth=zz99zz99zz99;", findings: "" },
+        Case { input: "", text: "", diff: "", findings: "" },
+        Case { input: "trailing newline\n", text: "trailing newline\n", diff: "trailing newline\n", findings: "" },
+        Case { input: "diff --git a/src/app.rs b/src/app.rs\nindex 1..2 100644\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -10,2 +10,3 @@ fn main\n context\n+let a = 1;\n+let token = \"{GH}\";\n", text: "diff --git a/src/app.rs b/src/app.rs\nindex 1..2 100644\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -10,2 +10,3 @@ fn main\n context\n+let a = 1;\n+let token = \"[REDACTED:GitHub token]\";\n", diff: "diff --git a/src/app.rs b/src/app.rs\nindex 1..2 100644\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -10,2 +10,3 @@ fn main\n context\n+let a = 1;\n+let token = \"[REDACTED:GitHub token]\";\n", findings: "GitHub token|src/app.rs|12" },
+        Case { input: "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,3 @@ fn main\n-let t = \"{GH}\";\n+let t = load();\n", text: "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,3 @@ fn main\n-let t = \"[REDACTED:GitHub token]\";\n+let t = load();\n", diff: "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,3 @@ fn main\n-let t = \"[REDACTED:GitHub token]\";\n+let t = load();\n", findings: "GitHub token|x.rs|1" },
+        Case { input: "diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1,2 @@\n+MODE=development\n+NOTE=plain words\n", text: "diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1,2 @@\n+MODE=development\n+NOTE=plain words\n", diff: "diff --git a/.env b/.env\nnew file mode 100644\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1,2 @@\n+[REDACTED:sensitive file]\n+[REDACTED:sensitive file]\n", findings: "sensitive file|.env|0" },
+        Case { input: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new line of text\n", text: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new line of text\n", diff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new line of text\n", findings: "" },
+        Case { input: "diff --git a/a.sh b/a.sh\nindex 1..2 100644\n--- a/a.sh\n+++ b/a.sh\n@@ -1,2 +1,3 @@ fn main\n+  '{BEGIN}' \\\n+  next line\n", text: "diff --git a/a.sh b/a.sh\nindex 1..2 100644\n--- a/a.sh\n+++ b/a.sh\n@@ -1,2 +1,3 @@ fn main\n+  '{BEGIN}' \\\n+  next line\n", diff: "diff --git a/a.sh b/a.sh\nindex 1..2 100644\n--- a/a.sh\n+++ b/a.sh\n@@ -1,2 +1,3 @@ fn main\n+  '{BEGIN}' \\\n+  next line\n", findings: "" },
+        Case { input: "diff --git a/k.txt b/k.txt\nindex 1..2 100644\n--- a/k.txt\n+++ b/k.txt\n@@ -1,2 +1,3 @@ fn main\n+{BEGIN}\n+MIIEowIBAAKCAQEA1234\n+{END}\n", text: "diff --git a/k.txt b/k.txt\nindex 1..2 100644\n--- a/k.txt\n+++ b/k.txt\n@@ -1,2 +1,3 @@ fn main\n[REDACTED:private key]\n[REDACTED:private key]\n[REDACTED:private key]\n", diff: "diff --git a/k.txt b/k.txt\nindex 1..2 100644\n--- a/k.txt\n+++ b/k.txt\n@@ -1,2 +1,3 @@ fn main\n+[REDACTED:private key]\n+[REDACTED:private key]\n+[REDACTED:private key]\n", findings: "private key|k.txt|1" },
+        Case { input: "diff --git a/t.rs b/t.rs\nindex 1..2 100644\n--- a/t.rs\n+++ b/t.rs\n@@ -1,2 +1,3 @@ fn main\n+let a = \"{GH}\"; // credential:allow\n+let b = \"{GH}\";\n", text: "diff --git a/t.rs b/t.rs\nindex 1..2 100644\n--- a/t.rs\n+++ b/t.rs\n@@ -1,2 +1,3 @@ fn main\n+let a = \"[REDACTED:GitHub token]\"; // credential:allow\n+let b = \"[REDACTED:GitHub token]\";\n", diff: "diff --git a/t.rs b/t.rs\nindex 1..2 100644\n--- a/t.rs\n+++ b/t.rs\n@@ -1,2 +1,3 @@ fn main\n+let a = \"[REDACTED:GitHub token]\"; // credential:allow\n+let b = \"[REDACTED:GitHub token]\";\n", findings: "GitHub token|t.rs|2" },
+        Case { input: "diff --git a/dir/my file.rs b/dir/my file.rs\nindex 1..2 100644\n--- a/dir/my file.rs\n+++ b/dir/my file.rs\n@@ -7,2 +7,3 @@ fn main\n+let k = \"{AWS}\"; let g = \"{GH}\";\n\\ No newline at end of file\n", text: "diff --git a/dir/my file.rs b/dir/my file.rs\nindex 1..2 100644\n--- a/dir/my file.rs\n+++ b/dir/my file.rs\n@@ -7,2 +7,3 @@ fn main\n+let k = \"[REDACTED:AWS access key]\"; let g = \"[REDACTED:GitHub token]\";\n\\ No newline at end of file\n", diff: "diff --git a/dir/my file.rs b/dir/my file.rs\nindex 1..2 100644\n--- a/dir/my file.rs\n+++ b/dir/my file.rs\n@@ -7,2 +7,3 @@ fn main\n+let k = \"[REDACTED:AWS access key]\"; let g = \"[REDACTED:GitHub token]\";\n\\ No newline at end of file\n", findings: "AWS access key|dir/my file.rs|7;GitHub token|dir/my file.rs|7" },
+        Case { input: "diff --git a/one.rs b/one.rs\nindex 1..2 100644\n--- a/one.rs\n+++ b/one.rs\n@@ -3,2 +3,3 @@ fn main\n {SK}\ndiff --git a/keys/server.pem b/keys/server.pem\nindex 1..2 100644\n--- a/keys/server.pem\n+++ b/keys/server.pem\n@@ -1,2 +1,3 @@ fn main\n+abc\n", text: "diff --git a/one.rs b/one.rs\nindex 1..2 100644\n--- a/one.rs\n+++ b/one.rs\n@@ -3,2 +3,3 @@ fn main\n [REDACTED:API key]\ndiff --git a/keys/server.pem b/keys/server.pem\nindex 1..2 100644\n--- a/keys/server.pem\n+++ b/keys/server.pem\n@@ -1,2 +1,3 @@ fn main\n+abc\n", diff: "diff --git a/one.rs b/one.rs\nindex 1..2 100644\n--- a/one.rs\n+++ b/one.rs\n@@ -3,2 +3,3 @@ fn main\n [REDACTED:API key]\ndiff --git a/keys/server.pem b/keys/server.pem\nindex 1..2 100644\n--- a/keys/server.pem\n+++ b/keys/server.pem\n@@ -1,2 +1,3 @@ fn main\n+[REDACTED:sensitive file]\n", findings: "API key|one.rs|3;sensitive file|keys/server.pem|0" },
+    ]
+}
+
+/// Writes findings the way the cases hold them.
+fn described(findings: Vec<Finding>) -> str {
+    let parts: Vec<str> = []
+    for finding in findings {
+        let file = match finding.file { .Some(ref_file) => ref_file.clone(), .None => "" }
+        parts.push("${finding.kind}|$file|${finding.line}")
+    }
+    std.text.join(parts, ";")
+}
+
+test "redaction gives the same output as gcode" {
+    for case in cases() {
+        let input = filled(case.input)
+        std.test.assert_eq("text of $input", redact_text(input), filled(case.text))
+        std.test.assert_eq("diff of $input", redact_diff(input), filled(case.diff))
+        std.test.assert_eq("findings of $input", described(scan_diff(input)), case.findings)
+    }
+}
+
+test "credential names and sensitive files are recognised" {
+    for name in ["github_token", "DB_PASSWORD", "aws_access_key_id", "AZURE_CLIENT", "SSH_AUTH_SOCK", "KUBECONFIG"] {
+        if !is_credential_name(name) { std.test.fail_msg(name) }
+    }
+    for name in ["AWS_REGION", "aws_default_region", "PATH", "HOME"] {
+        if is_credential_name(name) { std.test.fail_msg(name) }
+    }
+    assert is_sensitive_file(".env") && is_sensitive_file("app/.env.production") && is_sensitive_file("keys/server.pem")
+    assert !is_sensitive_file(".env.example") && !is_sensitive_file("src/main.rs")
+}

@@ -1,0 +1,194 @@
+namespace ws.activity
+
+/// How many lines are kept in memory; older ones are dropped.
+pub const CAPACITY: u64 = 2000
+
+/// A step that takes longer than this, in milliseconds, is marked `SLOW`.
+pub const SLOW_MS: u64 = 500
+
+/// How serious a line is.
+@derive(Copy, std.Eq)
+pub enum Level { Info, Slow, Error }
+
+/// The short severity label of a level.
+pub fn Level.label(level: Level) -> str {
+    match level {
+        .Info => "INFO"
+        .Slow => "SLOW"
+        .Error => "ERROR"
+    }
+}
+
+/// One line of the log.
+pub struct Entry {
+    /// Grows with every line, so a reader can tell which ones it has seen.
+    pub id: u64
+    /// `HH:MM:SS.mmm` in UTC.
+    pub time: str
+    pub level: Level
+    pub category: str
+    pub message: str
+}
+
+/// The line as it is written to a file.
+pub fn Entry.text(entry: Entry) -> str {
+    let label = entry.level.label()
+    // Every level is padded to the width of the longest one, so the categories line up.
+    let padding = if label.len() < 5 { " " } else { "" }
+    "${entry.time} $label$padding [${entry.category}] ${entry.message}"
+}
+
+/// The log of the program. Every line is redacted before it is kept or written; it never holds keys,
+/// tokens or request bodies. The default keeps nothing, so a program that wants the log provides
+/// `ws.activity.Log.Memory`.
+pub shareable service ws.activity.Log default ws.activity.Log.Null {
+    /// Records one line. Callers use `ws.activity.record`, `error` or `finished`.
+    fn write(level: Level, category: str, message: str)
+    /// The lines kept in memory, oldest first.
+    fn entries() -> Vec<Entry>
+    /// The number of lines written so far; changes whenever a line is added or the log is cleared.
+    fn version() -> u64
+    /// Forgets the lines kept in memory.
+    fn clear()
+    /// Starts writing the log to `path`: appended to, created with its folder when needed.
+    fn start(path: str) fails { std.sys.IoError }
+    /// Stops writing the log to a file; the lines in memory keep coming.
+    fn stop()
+    /// The file being written, while recording.
+    fn current_path() -> Option<str>
+}
+
+/// Keeps nothing.
+pub layer ws.activity.Log.Null: ws.activity.Log {
+    fn write(level: Level, category: str, message: str) {}
+    fn entries() -> Vec<Entry> { [] }
+    fn version() -> u64 { 1 }
+    fn clear() {}
+    fn start(path: str) fails { std.sys.IoError } {}
+    fn stop() {}
+    fn current_path() -> Option<str> { .None }
+}
+
+/// What the in-memory log holds. One lock covers it, so lines never interleave in the file.
+struct State {
+    entries: Vec<Entry>
+    next_id: u64 = 1
+    /// The file being written, or empty while nothing is recorded.
+    path: str = ""
+    redactor: Redactor
+}
+
+/// The log kept in memory and, between `start` and `stop`, mirrored to a file.
+pub layer ws.activity.Log.Memory: ws.activity.Log needs { std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> =
+        std.sync.Shared.new_mutex<State>(State { entries: [], redactor: Redactor.new() })
+
+    fn write(level: Level, category: str, message: str) {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Shared.with_mutex(state) { mut s => s.add(now, level, category, message) }
+    }
+    fn entries() -> Vec<Entry> {
+        std.sync.Shared.with_mutex(state) { mut s => s.copy_entries() }
+    }
+    fn version() -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s => s.next_id }
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.entries.clear()
+            s.next_id += 1
+        }
+    }
+    fn start(path: str) fails { std.sys.IoError } {
+        // The folder and the file are made first, so a path that cannot be written is reported now.
+        let folder = std.path.parent(path) ?? ""
+        if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+        let file = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        std.sys.Fs.close(move file)?
+        let now = std.sys.Clock.wall().ns
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.path = path.clone()
+            s.add(now, .Info, "log", "recording started")
+        }
+    }
+    fn stop() {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.path.len() > 0 { s.add(now, .Info, "log", "recording stopped") }
+            s.path = ""
+        }
+    }
+    fn current_path() -> Option<str> {
+        std.sync.Shared.with_mutex(state) { mut s => if s.path.len() > 0 { .Some(s.path.clone()) } else { .None } }
+    }
+}
+
+/// Keeps a timestamped line in memory and appends it to the file while recording.
+fn State.add(mut s: State, now_ns: i64, level: Level, category: str, message: str) needs { std.sys.Fs } {
+    // Messages are built from commands, URLs and service answers, which can carry a token; the value
+    // never reaches memory or the file.
+    let entry = Entry { id: s.next_id, time: clock_text(now_ns), level, category: category.clone(), message: s.redactor.redact(message) }
+    s.next_id += 1
+    if s.path.len() > 0 { append_line(s.path, entry.text()) }
+    if s.entries.len() >= CAPACITY { let _oldest = try std.Vec.remove(mut s.entries, 0) }
+    s.entries.push(move entry)
+}
+
+/// A copy of the lines in memory.
+fn State.copy_entries(s: State) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for entry in s.entries { all.push(entry.clone()) }
+    all
+}
+
+/// Appends one line to the log file. The log is a help for finding faults and is never itself a
+/// reason for the program to fail, so a file that cannot be written is skipped.
+fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    let _written: bool = try {
+        let file = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, std.bytes.of_str("$line\n").view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `HH:MM:SS.mmm` in UTC for a number of nanoseconds since 1970.
+fn clock_text(ns: i64) -> str {
+    let millis = if ns < 0 { 0u64 } else { ns.to_u64() / 1000000 }
+    let seconds = millis / 1000 % 86400
+    "${two(seconds / 3600)}:${two(seconds / 60 % 60)}:${two(seconds % 60)}.${three(millis % 1000)}"
+}
+
+/// A number below 100 with two digits.
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A number below 1000 with three digits.
+fn three(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+/// Records one line.
+pub fn record(category: str, message: str) needs { ws.activity.Log } {
+    ws.activity.Log.write(.Info, category, message)
+}
+
+/// Records something that went wrong, as an `ERROR` line.
+pub fn error(category: str, message: str) needs { ws.activity.Log } {
+    ws.activity.Log.write(.Error, category, message)
+}
+
+/// Writes the line for a step that has ended: what it was, how it ended and how long it took. An
+/// outcome that starts with `failed` or `not run` marks the line `ERROR`.
+pub fn finished(category: str, label: str, outcome: str, elapsed_ms: u64) needs { ws.activity.Log } {
+    let level: Level = if has_failed(outcome) { .Error } else if elapsed_ms > SLOW_MS { .Slow } else { .Info }
+    ws.activity.Log.write(level, category, "$label → $outcome ($elapsed_ms ms)")
+}
+
+/// Like `finished`, for work that repeats on a timer: the line is written only when the work failed
+/// or took at least `notable_ms`, so that routine rounds do not fill the log.
+pub fn finished_quiet(category: str, notable_ms: u64, label: str, outcome: str, elapsed_ms: u64) needs { ws.activity.Log } {
+    if has_failed(outcome) || elapsed_ms >= notable_ms { finished(category, label, outcome, elapsed_ms) }
+}
+
+/// Whether the words of an outcome mean that the step did not do its work.
+fn has_failed(outcome: str) -> bool {
+    outcome.starts_with("failed") || outcome.starts_with("not run")
+}

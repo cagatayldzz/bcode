@@ -101,7 +101,7 @@ fn is_within(path: str, folder: str) -> bool {
 }
 
 /// What a look at the system wrote, or nothing when the program could not run.
-fn ask(program: str, move arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn ask(program: str, move arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
     let invocation = Invocation { program: program.clone(), arguments: move arguments, timeout_ns: LOOK_NS, label: "Look for local servers", routine: true }
     // A program that is missing or too slow simply has nothing to say.
     let output: Option<Output> = try { .Some(run(invocation)?) } catch {
@@ -112,7 +112,7 @@ fn ask(program: str, move arguments: Vec<str>) -> str needs { std.sys.Process, s
 
 /// The servers started from this app, in its terminals or by its assistants, that work inside
 /// `folder`; the lowest port first. Blocks while the system answers; without `lsof` there are none.
-pub fn listening(folder: str) -> Vec<Server> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn listening(folder: str) -> Vec<Server> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
     let sockets = parse_sockets(ask("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]))
     if sockets.len() == 0 { return [] }
     let ours = descendants(ask("ps", ["-axo", "pid=,ppid="]), std.sys.Process.pid())

@@ -136,16 +136,56 @@ fn kill_group(id: u32) needs { std.sys.Process } {
     let _sent: bool = try { let _ = std.sys.Process.run_status(command)?; true } catch { std.sys.IoError { .. } => false }
 }
 
+/// How long a routine run takes before it is worth a line in the log, in milliseconds.
+const LOOK_SLOW_MS: u64 = 2000
+
 /// Runs the program to its end and collects what it wrote. The time limit ends it and everything it
-/// started.
-pub fn run(inv: Invocation) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+/// started. The run is recorded in the activity log with how long it took and how it ended.
+pub fn run(inv: Invocation) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failure } {
     let never = std.tasks.CancelSource.new()
     defer never.close()
     run_cancellable(inv, never)?
 }
 
 /// Like `run`, also ending the program and what it started when `cancel` is cancelled.
-pub fn run_cancellable(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+pub fn run_cancellable(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failure } {
+    let timer = std.time.Timer.start()
+    let result = try run_unlogged(inv, cancel)
+    let elapsed_ms = timer.elapsed_ns() / 1000000
+    // The label stands for the run; the arguments may hold a credential and are never logged.
+    let label = if inv.label.len() > 0 { inv.label.clone() } else { inv.program.clone() }
+    match move result {
+        .Ok(output) => {
+            if inv.routine {
+                ws.activity.finished_quiet("process", LOOK_SLOW_MS, label, "ok", elapsed_ms)
+            } else {
+                ws.activity.finished("process", label, outcome_of(output), elapsed_ms)
+            }
+            output
+        }
+        .Err(failure) => {
+            let outcome = "not run: ${failure.message()}"
+            if inv.routine {
+                ws.activity.finished_quiet("process", LOOK_SLOW_MS, label, outcome, elapsed_ms)
+            } else {
+                ws.activity.finished("process", label, outcome, elapsed_ms)
+            }
+            fail failure
+        }
+    }
+}
+
+/// How the log words a program that ran to its end.
+fn outcome_of(o: Output) -> str {
+    if o.success { return "ok" }
+    match o.code {
+        .Some(code) => "failed ($code)"
+        .None => "failed (signal)"
+    }
+}
+
+/// The run itself, without the log line.
+fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
     // A stop that was asked for before the start means the program never runs.
     if cancel.is_cancelled() { fail Failure.Cancelled }
 

@@ -3,6 +3,7 @@
 ```text
 apps/desktop        the executable (ws.desktop): calls ws.app.run(), nothing else
 crates/app          ws.app: startup
+crates/activity     ws.activity: the activity log and credential redaction
 crates/process      ws.process: running programs, time limits, local servers
 crates/version      ws.version: release version comparison
 crates/crypto       ws.crypto: Argon2id, XChaCha20-Poly1305, Ed25519 (vendored C, FFI)

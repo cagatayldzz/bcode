@@ -1,0 +1,91 @@
+namespace ws.activity
+
+/// The messages of the lines, oldest first.
+fn messages(lines: Vec<Entry>) -> Vec<str> {
+    let all: Vec<str> = []
+    for entry in lines { all.push(entry.message.clone()) }
+    all
+}
+
+test "work is written to the file only while recording is on" {
+    provide { std.sys.Host, ws.activity.Log.Memory } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("nested/activity.log")?
+
+        finished("git", "before", "ok", 1)
+        assert !std.sys.Fs.exists(path)?
+
+        ws.activity.Log.start(path)?
+        assert ws.activity.Log.current_path() == .Some(path.clone())
+        finished("git", "git status", "ok 7", 2)
+        record("http", "GET https://example.com")
+        finished("git", "git push", "failed: no remote", 3)
+        error("ui", "Could not save")
+        ws.activity.Log.stop()
+        record("git", "after")
+        assert ws.activity.Log.current_path() == .None
+
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("INFO  [git] git status → ok 7 (2 ms)")
+        assert text.contains("[http] GET https://example.com")
+        assert text.contains("ERROR [git] git push → failed: no remote (3 ms)")
+        assert text.contains("ERROR [ui] Could not save")
+        assert text.contains("recording started") && text.contains("recording stopped")
+        assert !text.contains("before") && !text.contains("after")
+    }
+}
+
+test "the newest lines are kept in memory and can be cleared" {
+    provide { std.sys.Host, ws.activity.Log.Memory } {
+        let before = ws.activity.Log.version()
+        record("http", "GET https://example.com/memory")
+        finished("git", "git memory", "failed: nope", 1)
+        assert ws.activity.Log.version() >= before + 2
+
+        let lines = ws.activity.Log.entries()
+        assert lines[0].level == .Info
+        assert lines[1].level == .Error
+        assert lines[1].id > lines[0].id
+        assert lines[1].text().contains("ERROR [git] git memory → failed: nope (1 ms)")
+
+        for index in 0..CAPACITY + 10 { record("flood", "$index") }
+        let kept = ws.activity.Log.entries()
+        assert kept.len() == CAPACITY
+        assert kept[0].message == "10"
+
+        ws.activity.Log.clear()
+        assert ws.activity.Log.entries().len() == 0
+    }
+}
+
+test "a slow step is marked and repeating work is logged only when it fails or is slow" {
+    provide { std.sys.Host, ws.activity.Log.Memory } {
+        finished_quiet("ui", 50, "routine", "ok", 1)
+        finished_quiet("ui", 50, "broken", "not run: missing", 1)
+        finished_quiet("ui", 0, "always", "ok", 1)
+        finished_quiet("ui", 50, "slow", "ok", SLOW_MS + 1)
+        let lines = messages(ws.activity.Log.entries())
+        assert lines.len() == 3
+        assert lines[0].starts_with("broken") && lines[1].starts_with("always") && lines[2].starts_with("slow")
+        assert ws.activity.Log.entries()[2].level == .Slow
+    }
+}
+
+test "the time of a line is the UTC clock" {
+    assert clock_text(0) == "00:00:00.000"
+    assert clock_text(86399007000000) == "23:59:59.007"
+    assert clock_text(90061042000000) == "01:01:01.042"
+}
+
+test "the activity log never keeps a credential" {
+    provide { std.sys.Host, ws.activity.Log.Memory } {
+        let token = filled("{GH}")
+        record("http", "GET https://api.example.com/?access_token=$token")
+        error("git", "push failed for https://me:$token@example.com/r.git")
+        for entry in ws.activity.Log.entries() {
+            assert entry.text().contains("[REDACTED")
+            assert !entry.text().contains(token)
+        }
+    }
+}

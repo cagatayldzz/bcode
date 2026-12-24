@@ -1,0 +1,363 @@
+namespace ws.activity
+
+/// Where a likely credential was found. It carries no part of the value.
+pub struct Finding {
+    /// What it looks like, such as `private key` or `API token`.
+    pub kind: str
+    /// The file of a diff the finding is in.
+    pub file: Option<str>
+    /// The line in the new version of the file (the nearest one for a removed line); 0 when not known.
+    pub line: u64
+}
+
+/// A line that carries this marker is a known stand-in (a test fixture, a self-test of a scanner):
+/// `scan_diff` does not ask the user about it. The value is still hidden before anything is sent.
+pub const ALLOW_MARKER: str = "credential:allow"
+
+/// One detection rule: a kind, a pattern and whether the value is the `value` group (else the whole match).
+struct Rule {
+    kind: str
+    pattern: regex.Matcher
+    grouped: bool
+}
+
+/// The compiled rules. Compiling is the costly part, so keep one `Redactor` and use it again.
+pub struct Redactor {
+    /// `.None` only if a built-in pattern did not compile; everything is then hidden.
+    rules: Option<Rules>
+}
+
+/// Every built-in pattern, compiled.
+struct Rules {
+    rules: Vec<Rule>
+    key_begin: regex.Matcher
+    key_end: regex.Matcher
+}
+
+/// A part of a line that holds a likely credential, as byte offsets.
+struct Hit {
+    start: u64
+    end: u64
+    kind: str
+}
+
+/// Adds a rule to the list.
+fn add_rule(mut rules: Vec<Rule>, kind: str, pattern: str, grouped: bool) fails { regex.Refused } {
+    rules.push(Rule { kind: kind.clone(), pattern: regex.Matcher.compile(pattern, regex.CompileOptions {})?, grouped })
+}
+
+/// Compiles the rules. They are part of this file and the tests compile every one of them; should one
+/// ever fail, the redactor hides whole texts, because going on without a rule would leak values.
+pub fn Redactor.new() -> Redactor {
+    let compiled = try compile_rules()
+    match move compiled {
+        .Ok(rules) => Redactor { rules: .Some(move rules) }
+        .Err(_) => Redactor { rules: .None }
+    }
+}
+
+/// Compiles every built-in pattern.
+fn compile_rules() -> Rules fails { regex.Refused } {
+    let rules: Vec<Rule> = []
+    add_rule(mut rules, "AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", false)?
+    add_rule(mut rules, "GitHub token", r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})\b", false)?
+    add_rule(mut rules, "GitLab token", r"\bglpat-[A-Za-z0-9_\-]{20,}", false)?
+    add_rule(mut rules, "Slack token", r"\bxox[abposr]-[A-Za-z0-9\-]{10,}", false)?
+    add_rule(mut rules, "API key", r"\bsk-[A-Za-z0-9_\-]{20,}", false)?
+    add_rule(mut rules, "Google API key", r"\bAIza[0-9A-Za-z_\-]{35}\b", false)?
+    add_rule(mut rules, "Stripe key", r"\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}", false)?
+    add_rule(mut rules, "JSON web token", r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", false)?
+    add_rule(mut rules, "password in a URL", r"://[^\s/:@]+:(?P<value>[^\s/@]{3,})@", true)?
+    add_rule(mut rules, "bearer token", r"(?i)\bbearer\s+(?P<value>[A-Za-z0-9._~+/\-]{16,}=*)", true)?
+    add_rule(
+        mut rules,
+        "secret value",
+        r#"(?i)[\w.\-]*(?:api[_\-]?key|secret|token|passw(?:or)?d|passwd|private[_\-]?key|access[_\-]?key|auth)[\w.\-]*["']?\s*[:=]\s*["']?(?P<value>[^\s"',;]{8,})"#,
+        true,
+    )?
+    Rules {
+        rules,
+        key_begin: regex.Matcher.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", regex.CompileOptions {})?,
+        key_end: regex.Matcher.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", regex.CompileOptions {})?,
+    }
+}
+
+/// What replaces a hidden value. The kind stays, so a reader knows what was there.
+fn placeholder(kind: str) -> str {
+    "[REDACTED:$kind]"
+}
+
+/// Whether a value that follows `password =` and similar looks like a real secret, not code or a
+/// placeholder: it needs digits and letters, or to be long with base64 characters, and it must not be
+/// an expression or an obvious stand-in.
+fn looks_secret(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    for start in ["$$", "{", "<", "%", "@"] { if value.starts_with(start) { return false } }
+    if value.contains("(") || value.contains(")") { return false }
+    for word in ["example", "changeme", "placeholder", "your", "xxxx", "****", "redacted", "undefined", "dummy", "sample"] {
+        if lower.contains(word) { return false }
+    }
+    for code in ["process.env", "os.environ", "getenv", "secrets.", "env."] {
+        if lower.contains(code) { return false }
+    }
+    let has_digit = false
+    let has_letter = false
+    for i in 0..value.len() {
+        if std.text.is_ascii_digit(value.byte(i)) { has_digit = true }
+        if std.text.is_ascii_alpha(value.byte(i)) { has_letter = true }
+    }
+    (has_digit && has_letter) || (value.len() >= 20 && (value.contains("+") || value.contains("/") || value.contains("=")))
+}
+
+/// The parts of `line` that hold a likely credential, in order and without overlaps.
+fn Rules.matches(r: Rules, line: str) -> Vec<Hit> {
+    let found: Vec<Hit> = []
+    for rule in r.rules {
+        for captures in rule.pattern.captures_all(line) {
+            let range = if rule.grouped { captures.named("value") } else { captures.group(0) }
+            let .Some((start, end)) = range else { continue }
+            if rule.kind == "secret value" && !looks_secret(line[start..end]) { continue }
+            found.push(Hit { start, end, kind: rule.kind.clone() })
+        }
+    }
+    // The earliest and longest match wins where rules overlap, so one value is hidden once. Of two
+    // equal matches the one of the earlier rule stays first.
+    let ordered: Vec<Hit> = []
+    for hit in move found {
+        let at = ordered.len()
+        while at > 0 && comes_before(hit, ordered[at - 1]) { at -= 1 }
+        let _inserted: bool = try { std.Vec.insert(mut ordered, at, move hit)?; true } catch { std.NotFound { .. } => false }
+    }
+    let kept: Vec<Hit> = []
+    for hit in move ordered {
+        if kept.len() == 0 || hit.start >= kept[kept.len() - 1].end { kept.push(move hit) }
+    }
+    kept
+}
+
+/// Whether `a` is earlier than `b`, or starts with it and reaches further.
+fn comes_before(a: Hit, b: Hit) -> bool {
+    a.start < b.start || (a.start == b.start && a.end > b.end)
+}
+
+/// `line` with every likely credential replaced.
+fn Rules.redact_line(r: Rules, line: str) -> str {
+    let found = r.matches(line)
+    if found.len() == 0 { return line.clone() }
+    let text = ""
+    let at: u64 = 0
+    for hit in found {
+        text.push(line[at..hit.start])
+        text.push(placeholder(hit.kind))
+        at = hit.end
+    }
+    text.push(line[at..line.len()])
+    text
+}
+
+/// Whether the key header between `start` and `end` is only mentioned (inside a string, a pattern or
+/// a comment about it) and does not start a key: a real PEM block has the header alone on its line,
+/// while a mention sits next to a quote or backtick.
+fn is_quoted_mention(line: str, start: u64, end: u64) -> bool {
+    (start > 0 && is_quote(line.byte(start - 1))) || (end < line.len() && is_quote(line.byte(end)))
+}
+
+/// Whether the byte is `'`, `"` or a backtick.
+fn is_quote(byte: u8) -> bool {
+    byte == 39 || byte == 34 || byte == 96
+}
+
+/// Redacts one line while following private key blocks: the begin line, the lines inside and the end
+/// line are one secret.
+fn Rules.redact_key_aware(r: Rules, line: str, mut in_key: bool) -> str {
+    if in_key {
+        if r.key_end.captures(line) is .Some(_) { in_key = false }
+        return placeholder("private key")
+    }
+    // A header written inside quotes is text about a key, not a key: the line goes through the ordinary rules.
+    if r.key_begin.captures(line) is .Some(captures) {
+        if captures.group(0) is .Some((start, end)) && !is_quoted_mention(line, start, end) {
+            // A block that ends on the same line (a key on one line) is not left open.
+            in_key = r.key_end.captures(line) is .None
+            return placeholder("private key")
+        }
+    }
+    r.redact_line(line)
+}
+
+/// Hides every likely credential in `text`: a log line, an error message, a report. A private key
+/// block is hidden whole, even across lines.
+pub fn Redactor.redact(r: Redactor, text: str) -> str {
+    let .Some(rules) = r.rules else { return placeholder("unreadable text") }
+    let in_key = false
+    let lines: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        lines.push(rules.redact_key_aware(line, mut in_key))
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `Redactor.redact` for a caller that redacts only once.
+pub fn redact_text(text: str) -> str {
+    Redactor.new().redact(text)
+}
+
+/// Parts of a variable name that mark a credential, compared in upper case.
+const CREDENTIAL_PARTS: [str; 9] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY"]
+
+/// Variables that give access to credentials without carrying one themselves: sockets of agents that
+/// hold keys, and cluster configuration.
+const CREDENTIAL_NAMES: [str; 5] = ["SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "KUBECONFIG", "DOCKER_AUTH_CONFIG"]
+
+/// Prefixes of the variables of cloud providers, which are credentials or choose which ones are used.
+const CREDENTIAL_PREFIXES: [str; 3] = ["AWS_", "AZURE_", "GCP_"]
+
+/// Cloud variables that only name a region and give no access.
+const HARMLESS: [str; 3] = ["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PAGER"]
+
+/// Whether the variable `name` holds, or gives access to, a credential.
+pub fn is_credential_name(name: str) -> bool {
+    let upper = std.text.ascii_upper_str(name)
+    for harmless in HARMLESS { if upper == harmless { return false } }
+    for known in CREDENTIAL_NAMES { if upper == known { return true } }
+    for prefix in CREDENTIAL_PREFIXES { if upper.starts_with(prefix) { return true } }
+    for part in CREDENTIAL_PARTS { if upper.contains(part) { return true } }
+    false
+}
+
+/// Whether a file name usually holds credentials: environment files, private keys, key stores.
+pub fn is_sensitive_file(path: str) -> bool {
+    let parts = std.text.split(path, "/")
+    let name = std.text.ascii_lower_str(parts[parts.len() - 1])
+    for template in [".example", ".sample", ".template", ".dist"] { if name.ends_with(template) { return false } }
+    if name == ".env" || name.starts_with(".env.") { return true }
+    for known in ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".pgpass", "credentials.json", "service-account.json"] {
+        if name == known { return true }
+    }
+    for extension in [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"] { if name.ends_with(extension) { return true } }
+    false
+}
+
+/// What a line of a unified diff is.
+enum DiffLine {
+    /// `diff --git a/x b/y`: a new file starts (with its path).
+    File { path: str }
+    /// `@@ -a,b +c,d @@`: a hunk starts at this line of the new file.
+    Hunk { start: u64 }
+    /// Other header lines (`index`, `---`, `+++`, `new file mode`).
+    Header
+    /// A line of a hunk: its first character is `+`, `-` or a space.
+    Body
+}
+
+/// Tells what a diff line is. Lines before the first hunk of a file are headers, and so are `---` and
+/// `+++` there.
+fn classify(line: str, in_hunk: bool) -> DiffLine {
+    if line.starts_with("diff --git ") {
+        let parts = std.text.split(line[11..line.len()].clone(), " b/")
+        return DiffLine.File { path: parts[parts.len() - 1].clone() }
+    }
+    if line.starts_with("@@ ") {
+        for part in std.text.split(line[3..line.len()].clone(), " ") {
+            if part.starts_with("+") {
+                let numbers = std.text.split(part[1..part.len()].clone(), ",")
+                return DiffLine.Hunk { start: std.num.parse_u64(numbers[0]) ?? 0 }
+            }
+        }
+        return DiffLine.Hunk { start: 0 }
+    }
+    // An empty line is the end of the text, not a line of the hunk (a context line is at least its leading space).
+    if !in_hunk || line.len() == 0 { return .Header }
+    .Body
+}
+
+/// The likely credentials in a unified diff: every place a value would leave the machine. Nothing of
+/// the values is kept.
+pub fn scan_diff(diff: str) -> Vec<Finding> {
+    let redactor = Redactor.new()
+    let findings: Vec<Finding> = []
+    // A diff that cannot be checked counts as one finding, so it is not sent without a question.
+    let .Some(r) = redactor.rules else {
+        findings.push(Finding { kind: "unchecked text", file: .None, line: 0 })
+        return findings
+    }
+    let reported: Vec<str> = []
+    let in_key = false
+    let file: Option<str> = .None
+    let in_hunk = false
+    let number: u64 = 0
+    for line in std.text.split(diff, "\n") {
+        match classify(line, in_hunk) {
+            .File { path } => {
+                file = .Some(path.clone())
+                in_hunk = false
+            }
+            .Hunk { start } => {
+                in_hunk = true
+                number = start
+            }
+            .Header => {}
+            .Body => {
+                let marker = line.byte(0)
+                let text = line[1..line.len()].clone()
+                let at = number
+                if marker != 45 { number += 1 }
+                if file is .Some(path) && is_sensitive_file(path) {
+                    let seen = false
+                    for other in reported { if other == path { seen = true } }
+                    if !seen {
+                        reported.push(path.clone())
+                        findings.push(Finding { kind: "sensitive file", file: .Some(path.clone()), line: 0 })
+                    }
+                    continue
+                }
+                // A marked line is a known stand-in: no question for the user (its value is still hidden in what is sent).
+                if !in_key && text.contains(ALLOW_MARKER) { continue }
+                let was_in_key = in_key
+                let hidden = r.redact_key_aware(text, mut in_key)
+                if hidden == placeholder("private key") {
+                    // One finding for a whole block: the line it starts on.
+                    if !was_in_key { findings.push(Finding { kind: "private key", file: file.clone(), line: at }) }
+                    continue
+                }
+                for hit in r.matches(text) {
+                    findings.push(Finding { kind: hit.kind.clone(), file: file.clone(), line: at })
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// The diff with every likely credential hidden. The content of a sensitive file is replaced whole,
+/// because such a file is a secret as a whole.
+pub fn redact_diff(diff: str) -> str {
+    let redactor = Redactor.new()
+    let .Some(r) = redactor.rules else { return placeholder("unreadable text") }
+    let sensitive = false
+    let in_hunk = false
+    let in_key = false
+    let out: Vec<str> = []
+    for line in std.text.split(diff, "\n") {
+        match classify(line, in_hunk) {
+            .File { path } => {
+                sensitive = is_sensitive_file(path)
+                in_hunk = false
+                out.push(line.clone())
+            }
+            .Hunk { start: _ } => {
+                in_hunk = true
+                out.push(line.clone())
+            }
+            .Header => out.push(line.clone())
+            .Body => {
+                // The marker is one byte: `+`, `-` or a space.
+                let marker = line[0..1].clone()
+                let text = line[1..line.len()].clone()
+                let hidden = if sensitive { placeholder("sensitive file") } else { r.redact_key_aware(text, mut in_key) }
+                out.push("$marker$hidden")
+            }
+        }
+    }
+    std.text.join(out, "\n")
+}
