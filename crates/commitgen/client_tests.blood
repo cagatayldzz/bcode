@@ -1,0 +1,241 @@
+namespace ws.commitgen
+
+/// One answer of the stand-in service.
+struct Answer { status: u64, body: str }
+
+/// What the stand-in service received.
+struct Received { url: str, authorization: str, body: str }
+
+/// The stand-in for the chat service: it gives the loaded answers in order and keeps the requests.
+shareable service Provider {
+    fn load(answers: Vec<Answer>)
+    fn next(request: ws.http.Request) -> ws.http.Response
+    fn received() -> Vec<Received>
+}
+
+/// The answers still to give and the requests received.
+struct ProviderState { answers: Vec<Answer>, at: u64 = 0, received: Vec<Received> = [] }
+
+/// The provider in memory.
+layer Provider.Memory: Provider {
+    let state: std.sync.Shared<std.sync.Mutex<ProviderState>> = std.sync.Shared.new_mutex<ProviderState>(ProviderState { answers: [] })
+
+    fn load(answers: Vec<Answer>) {
+        std.sync.Shared.with_mutex(state) { mut s => s.take(answers) }
+    }
+    fn next(request: ws.http.Request) -> ws.http.Response {
+        std.sync.Shared.with_mutex(state) { mut s => s.answer(request) }
+    }
+    fn received() -> Vec<Received> {
+        std.sync.Shared.with_mutex(state) { mut s => s.copy_received() }
+    }
+}
+
+/// Keeps a copy of the answers to give.
+fn ProviderState.take(mut s: ProviderState, answers: Vec<Answer>) {
+    for one in answers { s.answers.push(Answer { status: one.status, body: one.body.clone() }) }
+}
+
+/// Records the request and takes the next answer.
+fn ProviderState.answer(mut s: ProviderState, request: ws.http.Request) -> ws.http.Response {
+    let authorization = ""
+    for header in request.headers {
+        if header.name == "Authorization" { authorization = header.value.clone() }
+    }
+    s.received.push(Received { url: request.url.clone(), authorization, body: request.body.clone() ?? "" })
+    let at = s.at
+    s.at += 1
+    if at >= s.answers.len() { return ws.http.Response { status: 500 } }
+    ws.http.Response { status: s.answers[at].status, body: s.answers[at].body.clone() }
+}
+
+/// A copy of what was received.
+fn ProviderState.copy_received(s: ProviderState) -> Vec<Received> {
+    let all: Vec<Received> = []
+    for one in s.received { all.push(Received { url: one.url.clone(), authorization: one.authorization.clone(), body: one.body.clone() }) }
+    all
+}
+
+/// The client that asks the stand-in.
+layer Client.Provided: ws.http.Client needs { Provider } {
+    fn exchange(request: ws.http.Request) -> ws.http.Response fails { ws.http.Failure } { Provider.next(request) }
+}
+
+/// A client that is rate limited once, and whose user cancels while the answer is on its way.
+layer Client.Cancelling(cancel: std.tasks.CancelSource): ws.http.Client needs { Provider } {
+    fn exchange(request: ws.http.Request) -> ws.http.Response fails { ws.http.Failure } {
+        cancel.cancel()
+        Provider.next(request)
+    }
+}
+
+/// A successful answer with this message.
+fn answer(content: str) -> Answer {
+    Answer { status: 200, body: "{\"choices\":[{\"message\":{\"content\":${std.json.encode(content)}}}]}" }
+}
+
+/// A failed answer with this status and sentence.
+fn failure(status: u64, message: str) -> Answer {
+    Answer { status, body: "{\"error\":{\"message\":${std.json.encode(message)}}}" }
+}
+
+/// Settings with a key and the given service address (empty for the default).
+fn settings(url: str) -> Config { Config { api_key: "sk-test", api_url: url.clone() } }
+
+/// The address of a model on this computer.
+const LOCAL: str = "http://127.0.0.1:1234/v1"
+
+/// A small change.
+const DIFF: str = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n+hello\n"
+
+/// The summary of the generated message, or the sentence of the failure after `!`.
+fn outcome(config: Config, instructions: str, diff: str) -> str needs { ws.http.Client, ws.commitgen.Queue, std.sys.Clock, ws.activity.Log } {
+    try { generate(config, instructions, diff)?.summary.clone() } catch { Failed { message } => "!$message" }
+}
+
+test "the diff is sent with the key and the answer becomes the message" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([answer("feat: greet the user")])
+        assert outcome(settings(""), "Be brief.", DIFF) == "feat: greet the user"
+        let requests = Provider.received()
+        assert requests[0].url == "https://api.openai.com/v1/chat/completions"
+        assert requests[0].authorization == "Bearer sk-test"
+        assert requests[0].body.contains("gpt-4o-mini")
+        assert requests[0].body.contains("+hello")
+        assert requests[0].body.contains("Be brief.")
+    }
+}
+
+test "a rejected key says so" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([failure(401, "bad key")])
+        assert outcome(settings(""), "", DIFF).contains("API key was rejected")
+    }
+}
+
+test "other failures carry the service message" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([failure(500, "overloaded")])
+        let error = outcome(settings(""), "", DIFF)
+        assert error.contains("HTTP 500") && error.contains("overloaded")
+    }
+}
+
+test "an answer without text is an error" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([answer("   ")])
+        assert outcome(settings(""), "", DIFF).starts_with("!")
+    }
+}
+
+/// A patch of one file with `length` characters on its line.
+fn file_patch(name: str, length: u64) -> str {
+    let line = ""
+    for _i in 0..length { line.push("x") }
+    "diff --git a/$name b/$name\n+$line\n"
+}
+
+test "a large diff is summarized in parts and merged" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([answer("feat: part one"), answer("fix: part two"), answer("feat: both parts")])
+        let config = settings("")
+        config.max_input_tokens = 2200
+        let diff = "${file_patch("a", 4000)}${file_patch("b", 4000)}"
+        assert outcome(config, "", diff) == "feat: both parts"
+        // Both summaries are requested before the final merge.
+        let requests = Provider.received()
+        assert requests.len() == 3
+        assert requests[0].body.contains("a/a") && !requests[0].body.contains("a/b")
+        assert requests[1].body.contains("a/b") && !requests[1].body.contains("a/a b/a")
+        assert requests[2].body.contains("feat: part one") && requests[2].body.contains("fix: part two")
+    }
+}
+
+test "no changes and no key fail before any request" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        assert outcome(settings(""), "", "  ").contains("no changes")
+        assert outcome(Config {}, "", DIFF).contains("API key")
+        assert Provider.received().len() == 0
+    }
+}
+
+test "a rate limit that lasts a moment is waited out and the request sent again" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        let limited = "Rate limit reached for gpt-4o-mini on tokens per min (TPM). Please try again in 37ms."
+        Provider.load([failure(429, limited), failure(429, limited), answer("feat: after the wait")])
+        assert outcome(settings(""), "Be brief.", DIFF) == "feat: after the wait"
+        assert Provider.received().len() == 3
+    }
+}
+
+test "a rate limit that asks for a long wait is reported with the time" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([failure(429, "Rate limit reached. Please try again in 90s.")])
+        let error = outcome(settings(""), "Be brief.", DIFF)
+        assert error.contains("rate limiting") && error.contains("Try again in 90 seconds")
+        assert Provider.received().len() == 1
+    }
+}
+
+// A credential in the diff never reaches the service, and neither the log nor the error text keeps it.
+test "credentials in the diff are hidden before the request is sent" {
+    provide { std.sys.Host, ws.activity.Log.Memory, Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared } {
+        let token = "ghp_${"aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3kL6"}"
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n+let token = \"$token\";\n+let name = 1;\n"
+        Provider.load([answer("feat: add a token")])
+        assert outcome(settings(""), "Be brief.", diff) == "feat: add a token"
+        let body = Provider.received()[0].body.clone()
+        assert !body.contains(token)
+        assert body.contains("[REDACTED") && body.contains("let name = 1;")
+        for entry in ws.activity.Log.entries() { assert !entry.text().contains(token) }
+    }
+}
+
+test "an insecure or invalid service address is refused" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        for url in ["http://api.example.com/v1", "ftp://example.com/v1", "javascript:alert(1)", "api.example.com/v1", "https://user:pass@example.com/v1"] {
+            let error = outcome(settings(url), "", DIFF)
+            assert error.contains("not allowed") && !error.contains("pass@")
+        }
+        assert Provider.received().len() == 0
+    }
+}
+
+test "a loopback model over plain http keeps working" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([answer("feat: local model")])
+        assert outcome(settings(LOCAL), "", DIFF) == "feat: local model"
+        assert Provider.received()[0].url == "$LOCAL/chat/completions"
+    }
+}
+
+// A large collection of files uses at most four summaries and a merge, even after per-file shortening.
+test "oversized multi file diffs stay within the generation budget" {
+    provide { Provider.Memory, Client.Provided, ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        let diff = ""
+        for file in 0..100u64 { diff.push(file_patch("$file", 2000)) }
+        let answers: Vec<Answer> = []
+        for _i in 0..5u64 { answers.push(answer("feat: summarize changes")) }
+        Provider.load(answers)
+        let config = settings("")
+        config.max_input_tokens = 1800
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        let generated = generate_cancellable(config, "", diff, never)?
+        assert generated.message.summary == "feat: summarize changes"
+        assert generated.truncated
+        assert Provider.received().len() == 5
+    }
+}
+
+// Cancelling a job during rate-limit backoff prevents sending the patch again.
+test "cancelling during backoff stops retries" {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    provide { Provider.Memory, Client.Cancelling(cancel), ws.commitgen.Queue.Shared, std.sys.Clock.Fixed, ws.activity.Log.Null } {
+        Provider.load([failure(429, "Please try again in 5s.")])
+        let error = try { let _generated = generate_cancellable(settings(""), "", DIFF, cancel)?; "" } catch { Failed { message } => message.clone() }
+        assert error.contains("cancelled")
+        assert Provider.received().len() == 1
+    }
+}

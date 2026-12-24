@@ -24,7 +24,7 @@ At the tag: 969 files, 125,136 lines of Rust, 1,235 tests.
 | [#16](https://github.com/cagatayldzz/bcode/issues/16) | Hosting | 22 | 4,401 | 83 | no |
 | [#17](https://github.com/cagatayldzz/bcode/issues/17) | Secrets and backup | 23 | 5,665 | 59 | no |
 | [#18](https://github.com/cagatayldzz/bcode/issues/18) | Tracker and CLI | 15 | 3,748 | 34 | no |
-| [#19](https://github.com/cagatayldzz/bcode/issues/19) | Commit messages | 9 | 1,183 | 38 | no |
+| [#19](https://github.com/cagatayldzz/bcode/issues/19) | Commit messages | 9 | 1,183 | 38 | yes |
 | [#20](https://github.com/cagatayldzz/bcode/issues/20) | Conversations | 24 | 3,169 | 39 | no |
 | [#21](https://github.com/cagatayldzz/bcode/issues/21) | Devices and disk | 23 | 2,034 | 17 | no |
 | [#22](https://github.com/cagatayldzz/bcode/issues/22) | Platform UI gaps | 3 | 472 | 0 | no |

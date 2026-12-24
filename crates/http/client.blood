@@ -1,0 +1,114 @@
+namespace ws.http
+
+/// The C entry points of `native/shim.m`.
+pub shareable extern service Native {
+    fn send(method: [u8], url: [u8], headers: [u8], body: [u8], has_body: i32, timeout_ms: u64) -> u64 = "ws_http_send";
+    fn status(handle: u64) -> i32 = "ws_http_status";
+    fn size(handle: u64, part: i32) -> u64 = "ws_http_size";
+    fn copy(handle: u64, part: i32, mut out: [u8]) -> i32 = "ws_http_copy";
+    fn release(handle: u64) = "ws_http_free";
+}
+
+/// The answer's header lines, as the shim numbers the parts.
+const PART_HEADERS: i32 = 0
+/// The answer's body.
+const PART_BODY: i32 = 1
+/// Why there is no answer.
+const PART_ERROR: i32 = 2
+
+/// One header of a request or an answer.
+pub struct Header { name: str, value: str }
+
+/// One request.
+pub struct Request {
+    method: str
+    url: str
+    headers: Vec<Header> = []
+    /// The text sent as the body, when there is one.
+    body: Option<str> = .None
+    timeout_ms: u64 = 30000
+}
+
+/// What the service answered; an error status is an answer too.
+pub struct Response {
+    status: u64
+    headers: Vec<Header> = []
+    body: str = ""
+}
+
+/// The value of the first header of this name, compared without regard to case.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(name)
+    for header in r.headers {
+        if std.text.ascii_lower_str(header.name) == wanted { return .Some(header.value.clone()) }
+    }
+    .None
+}
+
+/// Why no answer arrived: the policy refused the request, or the transport failed.
+pub struct Failure { message: str }
+
+/// One exchange with a server. It never follows a redirect; `send` applies the redirect policy.
+/// Callers check the address first, which `send` does for every hop.
+pub shareable service ws.http.Client {
+    /// Sends the request once and waits for the answer.
+    fn exchange(request: Request) -> Response fails { Failure }
+}
+
+/// The client of the system, over `NSURLSession`.
+pub layer ws.http.Client.System: ws.http.Client needs { ws.http.Native } {
+    fn exchange(request: Request) -> Response fails { Failure } {
+        exchange_native(request)?
+    }
+}
+
+/// The request's headers as the lines the shim reads. A control character would add a header of its
+/// own, so it is refused.
+fn header_lines(headers: Vec<Header>) -> str fails { Failure } {
+    let lines = ""
+    for header in headers {
+        if has_control(header.name) || has_control(header.value) { fail Failure { message: "A request header contains characters that cannot be sent." } }
+        lines.push("${header.name}: ${header.value}\n")
+    }
+    lines
+}
+
+/// Whether the text holds an ASCII control character.
+fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) == 127 { return true }
+    }
+    false
+}
+
+/// One request through the shim; the answer is copied out and released.
+fn exchange_native(request: Request) -> Response needs { ws.http.Native } fails { Failure } {
+    let lines = header_lines(request.headers)?
+    let body = request.body.clone() ?? ""
+    let has_body: i32 = if request.body is .Some(_) { 1 } else { 0 }
+    let handle = ws.http.Native.send(std.bytes.of_str(request.method).view_of(), std.bytes.of_str(request.url).view_of(), std.bytes.of_str(lines).view_of(), std.bytes.of_str(body).view_of(), has_body, request.timeout_ms)
+    if handle == 0 { fail Failure { message: "The request could not be sent." } }
+    defer ws.http.Native.release(handle)
+    let status = ws.http.Native.status(handle)
+    if status < 0 { fail Failure { message: read_part(handle, PART_ERROR) } }
+    let headers: Vec<Header> = []
+    for line in std.text.split(read_part(handle, PART_HEADERS), "\n") {
+        let .Some(colon) = find_colon(line) else { continue }
+        headers.push(Header { name: line[0..colon].clone(), value: line[colon + 2..line.len()].clone() })
+    }
+    Response { status: status.to_u64(), headers: move headers, body: read_part(handle, PART_BODY) }
+}
+
+/// Where the `: ` that separates a header's name from its value starts.
+fn find_colon(line: str) -> Option<u64> {
+    try { .Some(line.find(": ")?) } catch { std.NotFound { .. } => .None }
+}
+
+/// One part of an answer as text.
+fn read_part(handle: u64, part: i32) -> str needs { ws.http.Native } {
+    let bytes: Vec<u8> = []
+    for _i in 0..ws.http.Native.size(handle, part) { bytes.push(0u8) }
+    // The buffer has the length just asked for, so the copy cannot be refused.
+    let _status = ws.http.Native.copy(handle, part, mut bytes)
+    std.text.from_utf8_lossy(bytes.view_of())
+}

@@ -1,0 +1,198 @@
+namespace ws.http
+
+// The transport policy of every request that carries a credential:
+// - HTTPS only, except for a loopback address, where plain HTTP never leaves the machine;
+// - no user name or password inside the address, which would end up in logs and history;
+// - a redirect is followed only to the same origin, so a credential never reaches another host.
+
+/// How many redirects are followed before the request fails.
+pub const MAX_REDIRECTS: u64 = 5
+
+/// An address taken apart far enough to apply the policy.
+struct Address {
+    scheme: str
+    /// Lower case, without the brackets of an IPv6 address.
+    host: str
+    port: Option<u64>
+    /// What follows the authority: the path, query and fragment, or nothing.
+    rest: str
+}
+
+/// The port the address means: the one written, else the scheme's own.
+fn Address.effective_port(a: Address) -> u64 {
+    a.port ?? (if a.scheme == "https" { 443 } else { 80 })
+}
+
+/// `scheme://host[:port]`, to resolve a redirect that names only a path.
+fn Address.origin(a: Address) -> str {
+    let host = if a.host.contains(":") { "[${a.host}]" } else { a.host.clone() }
+    if a.port is .Some(port) { return "${a.scheme}://$host:$port" }
+    "${a.scheme}://$host"
+}
+
+/// An address for a message, without anything after the host's query (a query can hold a token).
+fn shown(url: str) -> str {
+    let end = url.len()
+    for i in 0..url.len() {
+        if url.byte(i) == 63 || url.byte(i) == 35 { end = i; break }
+    }
+    url[0..url.floor_char_boundary(std.num.min<u64>(end, 80))].clone()
+}
+
+/// Where the first of `/`, `?` and `#` stands, or the end.
+fn authority_end(text: str) -> u64 {
+    for i in 0..text.len() {
+        if text.byte(i) == 47 || text.byte(i) == 63 || text.byte(i) == 35 { return i }
+    }
+    text.len()
+}
+
+/// Where the first occurrence of `part` starts.
+fn position(text: str, part: str) -> Option<u64> {
+    try { .Some(text.find(part)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Where the last `:` of the text stands.
+fn last_colon(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == 58 { found = .Some(i) }
+    }
+    found
+}
+
+/// A port number.
+fn parse_port(text: str) -> Option<u64> {
+    let value: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if value is .Some(port) && port <= 65535 { return .Some(port) }
+    .None
+}
+
+/// Takes an address apart. Anything that is not a plain `http` or `https` address with a host is refused.
+fn parse_address(url: str) -> Address fails { Failure } {
+    let url = url.trim()
+    let .Some(mark) = position(url, "://") else {
+        fail Failure { message: "\"${shown(url)}\" is not a web address. It must start with https://." }
+    }
+    let scheme = std.text.ascii_lower_str(url[0..mark].clone())
+    if scheme != "http" && scheme != "https" { fail Failure { message: "The address uses \"$scheme://\", which is not supported. Use https://." } }
+    let after = url[mark + 3..url.len()].clone()
+    let end = authority_end(after)
+    let authority = after[0..end].clone()
+    if authority.contains("@") { fail Failure { message: "The address must not contain a user name or password. Enter the credential in its own field." } }
+    let host = authority.clone()
+    let port_text: Option<str> = .None
+    if authority.starts_with("[") {
+        // An IPv6 address: `[::1]` or `[::1]:8080`.
+        let .Some(close) = position(authority, "]") else { fail Failure { message: "The address has an unclosed [ in its host." } }
+        host = authority[1..close].clone()
+        let tail = authority[close + 1..authority.len()].clone()
+        if tail.starts_with(":") && tail.len() > 1 { port_text = .Some(tail[1..tail.len()].clone()) }
+    } else {
+        if last_colon(authority) is .Some(colon) {
+            host = authority[0..colon].clone()
+            port_text = .Some(authority[colon + 1..authority.len()].clone())
+        }
+    }
+    let port: Option<u64> = .None
+    if port_text is .Some(text) {
+        port = parse_port(text)
+        if port is .None { fail Failure { message: "\"$text\" is not a valid port number." } }
+    }
+    if host.len() == 0 { fail Failure { message: "The address has no host name." } }
+    Address { scheme, host: std.text.ascii_lower_str(host), port, rest: after[end..after.len()].clone() }
+}
+
+/// Whether a host name or address can only mean this computer.
+pub fn is_loopback_host(host: str) -> bool {
+    let name = std.text.ascii_lower_str(host.replace("[", "").replace("]", ""))
+    if name == "localhost" || name.ends_with(".localhost") || name == "::1" { return true }
+    let parts = std.text.split(name, ".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts {
+        let .Some(value) = parse_port(part) else { return false }
+        if value > 255 { return false }
+    }
+    true
+}
+
+/// Checks an address that will receive a credential. HTTPS is required; plain HTTP is accepted for a
+/// loopback address only.
+pub fn check_endpoint(url: str) fails { Failure } {
+    let address = parse_address(url)?
+    if address.scheme == "http" && !is_loopback_host(address.host) {
+        fail Failure { message: "Refused to send a credential to ${address.host} over plain http. Use https://, or http://localhost for a service on this computer." }
+    }
+}
+
+/// The folder of the path a redirect relative to it starts from.
+fn path_folder(rest: str) -> str {
+    let end = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == 63 || rest.byte(i) == 35 { end = i; break }
+    }
+    let slash: u64 = 0
+    for i in 0..end {
+        if rest.byte(i) == 47 { slash = i }
+    }
+    rest[0..slash].clone()
+}
+
+/// Where a redirect from `from` to `location` leads, when it is safe to follow with the same headers:
+/// the same host and port, over https (or http for a loopback address, or an upgrade of http to https
+/// on the default ports). Anything else is an error that names the host.
+pub fn redirect_target(from: str, location: str) -> str fails { Failure } {
+    let source = parse_address(from)?
+    let target_url = if location.contains("://") {
+        location.clone()
+    } else if location.starts_with("//") {
+        "${source.scheme}:$location"
+    } else if location.starts_with("/") {
+        "${source.origin()}$location"
+    } else {
+        "${source.origin()}${path_folder(source.rest)}/$location"
+    }
+    let target = parse_address(target_url)?
+    let same_origin = target.scheme == source.scheme && target.host == source.host && target.effective_port() == source.effective_port()
+    let upgrade = source.scheme == "http" && target.scheme == "https" && target.host == source.host && source.port is .None && target.port is .None
+    if !(same_origin || upgrade) {
+        fail Failure { message: "The service redirected the request to ${target.host}, which is a different address. The credential was not sent there." }
+    }
+    check_endpoint(target_url)?
+    target_url
+}
+
+/// A copy of the headers.
+fn copy_headers(headers: Vec<Header>) -> Vec<Header> {
+    let all: Vec<Header> = []
+    for header in headers { all.push(Header { name: header.name.clone(), value: header.value.clone() }) }
+    all
+}
+
+/// Sends a request under the policy. The address is checked first, and a redirect is followed (up to
+/// `MAX_REDIRECTS` times) only where `redirect_target` allows it. A redirect that changes the method
+/// (301, 302, 303) is repeated as a `GET` without the body, as browsers do. `charge` is asked before
+/// every hop, with whether the body goes along; a sentence it returns stops the request.
+pub fn send(request: Request, charge: (bool) -> Option<str>) -> Response needs { ws.http.Client } fails { Failure } {
+    let method = request.method.clone()
+    let url = request.url.clone()
+    let body = request.body.clone()
+    for _hop in 0..=MAX_REDIRECTS {
+        check_endpoint(url)?
+        if charge(body is .Some(_)) is .Some(refusal) { fail Failure { message: refusal.clone() } }
+        let hop = Request { method: method.clone(), url: url.clone(), headers: copy_headers(request.headers), body: body.clone(), timeout_ms: request.timeout_ms }
+        let response = ws.http.Client.exchange(hop)?
+        let status = response.status
+        if !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { return response }
+        let .Some(location) = response.header("location") else { return response }
+        url = redirect_target(url, location)?
+        if status >= 301 && status <= 303 && method != "GET" {
+            method = "GET"
+            body = .None
+        }
+    }
+    fail Failure { message: "The service redirected the request too many times." }
+}

@@ -1,0 +1,14 @@
+/// `ws.http`: requests over HTTPS through `NSURLSession`, with the transport policy of every request
+/// that carries a credential. See `docs/decisions/crypto.md`.
+Package {
+    name: "ws.http"
+    version: "0.1.0"
+    ffi: .Some { value: Ffi {
+        symbols: ["ws_http_*"]
+        common: Link {
+            c_sources: ["native/shim.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation"]
+        }
+    } }
+}

@@ -1,0 +1,192 @@
+namespace ws.commitgen
+
+/// The commit message split into what goes in the summary field and in the description field.
+@derive(std.Eq)
+pub struct Message { summary: str, description: str }
+
+/// The line that stands where the rest of an oversized file patch was.
+const TRUNCATED_LINE: str = "[diff truncated]\n"
+
+/// The rules the model follows: the Conventional Commits convention, shaped by the settings, then the
+/// user's own instructions.
+pub fn system_prompt(config: Config, instructions: str) -> str {
+    let prompt = "You are to act as the author of a commit message in git. Your mission is to create clean and comprehensive commit messages in the Conventional Commits convention, such as `feat: add search` or `fix(ui): keep the cursor visible`. I will send you the output of `git diff` and you are to convert it into a commit message. Use the present tense and the imperative mood. Do not add any text besides the commit message, no quotes and no code fences."
+    if config.omit_scope { prompt.push(" Do not put a scope in parentheses after the type.") }
+    if config.emoji { prompt.push(" Start the subject with a GitMoji that fits the change, in the form `✨ feat: ...`.") }
+    if config.one_line {
+        prompt.push(" Write one single line: a concise commit message that covers all changes with an emphasis on the primary update. Do not write a body and do not list a commit per file.")
+    } else {
+        prompt.push(" Write a subject line, then an empty line and a short body. The subject must not be longer than 72 characters.")
+        if config.description { prompt.push(" The body describes what changed in a few short lines.") }
+    }
+    if config.why && !config.one_line {
+        prompt.push(" Explain why the change was made, not only what changed.")
+    } else if config.why {
+        prompt.push(" Let the subject say why the change was made when the diff makes that clear.")
+    }
+    let language = config.language.clone()
+    for known in languages() {
+        if known.code == config.language { language = known.name.clone() }
+    }
+    prompt.push(" Write the commit message in $language.")
+    let instructions = instructions.trim()
+    if instructions.len() > 0 { prompt.push("\n\nAdditional instructions from the user, which win over the rules above:\n$instructions") }
+    prompt
+}
+
+/// The number of characters of a text.
+fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    // Every byte that does not continue a character starts one.
+    for i in 0..text.len() {
+        if text.byte(i) < 128 || text.byte(i) >= 192 { count += 1 }
+    }
+    count
+}
+
+/// Tokens for a number of characters: about four characters each.
+fn tokens_for(chars: u64) -> u64 { (chars + 3) / 4 }
+
+/// A cheap estimate of the tokens in `text`. A real tokenizer would be slower than the request.
+pub fn estimate_tokens(text: str) -> u64 { tokens_for(char_count(text)) }
+
+/// The lines of a text, each with its line break.
+fn lines_with_breaks(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 10 {
+            lines.push(text[start..i + 1].clone())
+            start = i + 1
+        }
+    }
+    if start < text.len() { lines.push(text[start..text.len()].clone()) }
+    lines
+}
+
+/// Cuts a unified diff into parts of at most `max_tokens` (estimated), per file: files are kept whole
+/// and grouped while they fit; a file that alone is too large is cut at a line and marked.
+pub fn split_diff(diff: str, max_tokens: u64) -> Vec<str> {
+    let budget = std.num.max<u64>(max_tokens, 1)
+    let files: Vec<str> = []
+    let file = ""
+    for line in lines_with_breaks(diff) {
+        if line.starts_with("diff --git ") && file.len() > 0 {
+            files.push(file.clone())
+            file = ""
+        }
+        file.push(line)
+    }
+    if file.len() > 0 { files.push(file) }
+    let parts: Vec<str> = []
+    let current = ""
+    let current_chars: u64 = 0
+    for one in files {
+        if one.trim().len() == 0 { continue }
+        let piece = if estimate_tokens(one) > budget { truncated_file(one, budget) } else { one.clone() }
+        let chars = char_count(piece)
+        if current.len() > 0 && tokens_for(current_chars) + tokens_for(chars) > budget {
+            parts.push(current.clone())
+            current = ""
+            current_chars = 0
+        }
+        current.push(piece)
+        current_chars += chars
+    }
+    if current.len() > 0 { parts.push(current) }
+    parts
+}
+
+/// Fits an oversized file patch into the budget and marks the omitted text.
+fn truncated_file(file: str, budget: u64) -> str {
+    let kept = ""
+    let chars: u64 = 0
+    let marker = std.num.max<u64>(8, estimate_tokens("\n$TRUNCATED_LINE"))
+    for line in lines_with_breaks(file) {
+        if tokens_for(chars) + estimate_tokens(line) + marker > budget { break }
+        kept.push(line)
+        chars += char_count(line)
+    }
+    if !kept.ends_with("\n") { kept.push("\n") }
+    kept.push(TRUNCATED_LINE)
+    kept
+}
+
+/// The text without the quotes and backticks around it.
+fn without_quotes(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && (text.byte(start) == 34 || text.byte(start) == 96) { start += 1 }
+    while end > start && (text.byte(end - 1) == 34 || text.byte(end - 1) == 96) { end -= 1 }
+    text[start..end].clone()
+}
+
+/// Where the first line break stands.
+fn first_break(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == 10 { return .Some(i) }
+    }
+    .None
+}
+
+/// Turns the model's answer into the two fields: the first line is the summary, the rest the
+/// description. Code fences and quotes around the answer are removed. With `one_line` the description
+/// is dropped.
+pub fn parse_message(raw: str, one_line: bool) -> Message {
+    let text = raw.trim()
+    if text.starts_with("```") {
+        let rest = if first_break(text) is .Some(at) { text[at + 1..text.len()].clone() } else { "" }
+        let end = rest.trim()
+        if end.ends_with("```") {
+            text = end[0..end.len() - 3].clone().trim()
+        } else {
+            text = end
+        }
+    }
+    let inner = without_quotes(text).trim()
+    let summary = inner.clone()
+    let description = ""
+    if first_break(inner) is .Some(at) {
+        summary = inner[0..at].clone()
+        description = inner[at + 1..inner.len()].clone()
+    }
+    Message { summary: summary.trim(), description: if one_line { "" } else { description.trim() } }
+}
+
+/// Keeps at most `max_lines` lines of each file of a unified diff and marks the files that were cut.
+/// The start of a file's change says most about it.
+pub fn shorten_files(diff: str, max_lines: u64) -> str {
+    let out = ""
+    let lines: u64 = 0
+    let skipped: u64 = 0
+    for line in lines_with_breaks(diff) {
+        if line.starts_with("diff --git ") {
+            if skipped > 0 { out.push("[$skipped more lines left out]\n") }
+            lines = 0
+            skipped = 0
+        }
+        lines += 1
+        if lines <= max_lines { out.push(line) } else { skipped += 1 }
+    }
+    if skipped > 0 { out.push("[$skipped more lines left out]\n") }
+    out
+}
+
+/// The message for a change nothing could be generated for. It is made from the changed files alone:
+/// a commit message is read by others, so nothing the user typed may end up in it.
+pub fn fallback_message(diff: str) -> Message {
+    // Each file of a patch starts with this line, which ends with the path the file has now.
+    let files: Vec<str> = []
+    for line in diff.lines() {
+        if !line.starts_with("diff --git ") { continue }
+        let rest = line[11..line.len()].clone()
+        if !rest.contains(" b/") { continue }
+        let parts = std.text.split(rest, " b/")
+        files.push(parts[parts.len() - 1].clone())
+    }
+    if files.len() == 0 { return Message { summary: "chore: update files", description: "" } }
+    if files.len() == 1 { return Message { summary: "chore: update ${files[0]}", description: "" } }
+    let names: Vec<str> = []
+    for file in files { names.push("- $file") }
+    Message { summary: "chore: update ${files.len()} files", description: std.text.join(names, "\n") }
+}

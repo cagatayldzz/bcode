@@ -1,0 +1,378 @@
+namespace ws.commitgen
+
+/// The tokens kept free for the instructions and the answer in each request.
+const RESERVED_TOKENS: u64 = 1000
+
+/// How often a request the service turned away for a moment is sent again.
+const ATTEMPTS: u64 = 5
+
+/// The longest the service may ask to be left alone before the request is sent again, in
+/// milliseconds; asking for more is reported instead.
+const LONGEST_WAIT_MS: u64 = 20000
+
+/// The longest wait a service's answer can name, in seconds.
+const MAX_ASKED_SECONDS: f64 = 3600.0
+
+/// How many jobs can hold a place in the queue.
+const JOB_LIMIT: u64 = 16
+
+/// The most diff summaries before the final merge.
+const MAX_PARTS: u64 = 4
+
+/// The most HTTP requests of one job, including retries, redirects and the merge.
+const REQUEST_LIMIT: u64 = 8
+
+/// The most prompt bytes of one job, including prompts sent again.
+const INPUT_LIMIT: u64 = 2097152
+
+/// Lines kept per file when the whole patch would need too many requests.
+const SHORT_FILE_LINES: u64 = 40
+
+/// How long one request may take, in milliseconds.
+const REQUEST_TIMEOUT_MS: u64 = 90000
+
+/// How often a waiting job looks for a stop, in milliseconds.
+const SLICE_MS: u64 = 50
+
+/// What a cancelled job reports.
+const CANCELLED: str = "Commit message generation was cancelled."
+
+/// Why no message was written.
+pub struct Failed { message: str }
+
+/// A message and whether any of the diff was left out of the request.
+pub struct Generated { message: Message, truncated: bool }
+
+/// Keeps generation to one job at a time across windows and bounds the jobs that wait, so large diffs
+/// cannot create a burst of background calls.
+pub shareable service ws.commitgen.Queue {
+    /// Takes a place among the waiting jobs; false when there is none.
+    fn reserve() -> bool
+    /// Gives the place back.
+    fn release()
+    /// Takes the one slot at the provider; false while another job has it.
+    fn try_enter() -> bool
+    /// Frees the slot.
+    fn leave()
+}
+
+/// The places and the slot.
+struct Places { pending: u64 = 0, busy: bool = false }
+
+/// One queue for the whole program.
+pub layer ws.commitgen.Queue.Shared: ws.commitgen.Queue {
+    let state: std.sync.Shared<std.sync.Mutex<Places>> = std.sync.Shared.new_mutex<Places>(Places {})
+
+    fn reserve() -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.take_place() }
+    }
+    fn release() {
+        std.sync.Shared.with_mutex(state) { mut s => if s.pending > 0 { s.pending -= 1 } }
+    }
+    fn try_enter() -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.take_slot() }
+    }
+    fn leave() {
+        std.sync.Shared.with_mutex(state) { mut s => s.busy = false }
+    }
+}
+
+/// Counts one more waiting job when there is room.
+fn Places.take_place(mut p: Places) -> bool {
+    if p.pending >= JOB_LIMIT { return false }
+    p.pending += 1
+    true
+}
+
+/// Takes the slot when it is free.
+fn Places.take_slot(mut p: Places) -> bool {
+    if p.busy { return false }
+    p.busy = true
+    true
+}
+
+/// The chat completions URL for the configured service address.
+fn endpoint(config: Config) -> str {
+    let base = config.api_url.trim()
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == 47 { end -= 1 }
+    let base = base[0..end].clone()
+    if base.len() == 0 { return "https://api.openai.com/v1/chat/completions" }
+    if base.ends_with("/chat/completions") { return base }
+    "$base/chat/completions"
+}
+
+/// Fails when a stop was asked for.
+fn check_cancelled(cancel: std.tasks.CancelSource) fails { Failed } {
+    if cancel.is_cancelled() { fail Failed { message: CANCELLED.clone() } }
+}
+
+/// Waits in short slices, so a stop interrupts queueing and retry delays.
+fn wait_or_cancel(wait_ms: u64, cancel: std.tasks.CancelSource) needs { std.sys.Clock } fails { Failed } {
+    let left = wait_ms
+    while left > 0 {
+        check_cancelled(cancel)?
+        let slice = std.num.min<u64>(left, SLICE_MS)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        left -= slice
+    }
+    check_cancelled(cancel)?
+}
+
+/// The attempts and prompt bytes a job has left.
+struct Budget { requests: u64, bytes: u64 }
+
+/// Reserves one attempt and its prompt bytes; the sentence that refuses it when none are left.
+fn Budget.charge(mut b: Budget, bytes: u64) -> Option<str> {
+    if b.requests == 0 || bytes > b.bytes { return .Some("Commit message generation reached its request or input limit. Try selecting fewer files.") }
+    b.requests -= 1
+    b.bytes -= bytes
+    .None
+}
+
+/// Why one attempt failed, and how long the service asks to wait before another.
+struct Attempt { message: str, wait_ms: Option<u64> }
+
+/// Seconds as whole milliseconds, within the limit of an asked wait.
+fn milliseconds(seconds: f64) -> u64 {
+    let limited = if seconds < 0.0 { 0.0 } else if seconds > MAX_ASKED_SECONDS { MAX_ASKED_SECONDS } else { seconds }
+    (limited * 1000.0).to_u64()
+}
+
+/// A number with a fraction, when the text is one.
+fn parse_number(text: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(text)?) } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// How long the service asks to wait, in milliseconds: the `Retry-After` header (seconds), else the
+/// "try again in 37ms" or "in 1.5s" its message carries.
+fn asked_wait(header: Option<str>, detail: str) -> Option<u64> {
+    if header is .Some(value) {
+        if parse_number(value.trim()) is .Some(seconds) && seconds >= 0.0 && seconds < 1.0e300 { return .Some(milliseconds(seconds)) }
+    }
+    if !detail.contains("try again in ") { return .None }
+    let rest = std.text.split(detail, "try again in ")[1].clone()
+    let digits: u64 = 0
+    while digits < rest.len() && (std.text.is_ascii_digit(rest.byte(digits)) || rest.byte(digits) == 46) { digits += 1 }
+    let .Some(value) = parse_number(rest[0..digits].clone()) else { return .None }
+    let unit = rest[digits..rest.len()].clone().trim()
+    if unit.starts_with("ms") { return .Some(milliseconds(value / 1000.0)) }
+    if unit.starts_with("s") { return .Some(milliseconds(value)) }
+    if unit.starts_with("m") { return .Some(milliseconds(value * 60.0)) }
+    .None
+}
+
+/// A JSON text value holding `value`.
+fn json_text(value: str) -> str { std.json.encode(value) }
+
+/// The request body of one chat completion.
+fn request_body(model: str, system: str, user: str) -> str {
+    "{\"model\":${json_text(model)},\"messages\":[{\"role\":\"system\",\"content\":${json_text(system)}},{\"role\":\"user\",\"content\":${json_text(user)}}]}"
+}
+
+/// The text at `error.message` of an answer, or nothing.
+fn error_detail(answer: std.json.Value) -> str {
+    let error: std.json.Value = answer.get("error") ?? .Null
+    let message: std.json.Value = error.get("message") ?? .Null
+    message.as_str() ?? ""
+}
+
+/// The text at `choices[0].message.content` of an answer, or nothing.
+fn answer_content(answer: std.json.Value) -> str {
+    let choices: std.json.Value = answer.get("choices") ?? .Null
+    let first: std.json.Value = choices.at(0) ?? .Null
+    let message: std.json.Value = first.get("message") ?? .Null
+    let content: std.json.Value = message.get("content") ?? .Null
+    content.as_str() ?? ""
+}
+
+/// A successful answer's text, or why the attempt failed and when to try again.
+fn read_answer(response: ws.http.Response) -> str fails { Attempt } {
+    let value: std.json.Value = try { std.json.Value.parse(response.body)? } catch { std.json.Bad { .. } => .Null }
+    let status = response.status
+    if status != 200 {
+        let detail = error_detail(value)
+        let wait: Option<u64> = .None
+        if status == 429 || status == 502 || status == 503 || status == 504 {
+            wait = .Some(asked_wait(response.header("retry-after"), detail) ?? 0)
+        }
+        let message = if status == 401 {
+            "The API key was rejected. Check it in the commit message settings."
+        } else if status == 429 {
+            "The service is rate limiting requests or the quota is used up. $detail".trim()
+        } else {
+            "The service answered with HTTP $status. $detail".trim()
+        }
+        fail Attempt { message, wait_ms: wait }
+    }
+    let content = answer_content(value)
+    if content.trim().len() == 0 { fail Attempt { message: "The service sent no commit message.", wait_ms: .None } }
+    content
+}
+
+/// Sends one attempt. The diff and the key go only over https (or to this computer), and a redirect
+/// never carries them to another host; every hop is charged to the job's budget.
+fn attempt_once(config: Config, system: str, user: str, mut budget: Budget, cancel: std.tasks.CancelSource) -> str needs { ws.http.Client } fails { Attempt } {
+    let headers: Vec<ws.http.Header> = [ws.http.Header { name: "Content-Type", value: "application/json" }]
+    if config.api_key.len() > 0 { headers.push(ws.http.Header { name: "Authorization", value: "Bearer ${config.api_key}" }) }
+    let request = ws.http.Request { method: "POST", url: endpoint(config), headers: move headers, body: .Some(request_body(config.model, system, user)), timeout_ms: REQUEST_TIMEOUT_MS }
+    let prompt_bytes = system.len() + user.len()
+    let response = try {
+        ws.http.send(request, { has_prompt =>
+            if cancel.is_cancelled() { .Some(CANCELLED.clone()) } else { budget.charge(if has_prompt { prompt_bytes } else { 0 }) }
+        })?
+    } catch {
+        ws.http.Failure { message } => fail Attempt { message: "Could not reach the commit message service: $message", wait_ms: .None }
+    }
+    read_answer(response)?
+}
+
+/// One attempt with its line in the activity log: status and text lengths, never the texts.
+fn attempt_logged(config: Config, system: str, user: str, mut budget: Budget, cancel: std.tasks.CancelSource) -> str needs { ws.http.Client, std.sys.Clock, ws.activity.Log } fails { Attempt } {
+    let label = "POST ${endpoint(config)} model=${config.model} prompt=${system.len() + user.len()} chars"
+    let started = std.sys.Clock.now()
+    let result = try attempt_once(config, system, user, mut budget, cancel)
+    let elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+    match move result {
+        .Ok(text) => {
+            ws.activity.finished("http", label, "ok, answer ${text.len()} chars", elapsed_ms)
+            text
+        }
+        .Err(failure) => {
+            ws.activity.finished("http", label, "failed: ${failure.message}", elapsed_ms)
+            fail failure
+        }
+    }
+}
+
+/// One request to the chat API; the answer's text. A request turned away for a moment is sent again
+/// after the time the service asks for (a little longer each time when it names none).
+fn complete(config: Config, system: str, user: str, mut budget: Budget, cancel: std.tasks.CancelSource) -> str needs { ws.http.Client, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    for attempt in 1..=ATTEMPTS {
+        // A stop is checked before trying again and wins over a late result.
+        check_cancelled(cancel)?
+        let result = try attempt_logged(config, system, user, mut budget, cancel)
+        match move result {
+            .Ok(text) => {
+                check_cancelled(cancel)?
+                return text
+            }
+            .Err(failure) => {
+                let .Some(asked) = failure.wait_ms else { fail Failed { message: failure.message.clone() } }
+                if attempt >= ATTEMPTS { fail Failed { message: "${failure.message} Retry limit reached." } }
+                let step: u64 = 250
+                for _i in 0..attempt { step *= 2 }
+                let wait = std.num.max<u64>(asked, step)
+                if wait > LONGEST_WAIT_MS { fail Failed { message: "${failure.message} Try again in ${wait / 1000} seconds." } }
+                wait_or_cancel(wait, cancel)?
+            }
+        }
+    }
+    fail Failed { message: "Retry limit reached." }
+}
+
+/// Writes a commit message for `diff` (a unified diff). A diff larger than the configured limit is
+/// split per file, each part is summarized, and the summaries are merged in a last request. It blocks:
+/// call it off the interface thread.
+///
+/// Likely credentials in the diff are hidden before anything is sent. The interface shows
+/// `ws.activity.scan_diff` to the user first so they can review or leave files out.
+pub fn generate(config: Config, instructions: str, diff: str) -> Message needs { ws.http.Client, ws.commitgen.Queue, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let generated = generate_cancellable(config, instructions, diff, never)?
+    generated.message.clone()
+}
+
+/// Like `generate`, stopping between requests and during waits when `cancel` is cancelled, and telling
+/// whether any of the diff was left out. A request in flight ends with its answer or time limit.
+pub fn generate_cancellable(config: Config, instructions: str, diff: str, cancel: std.tasks.CancelSource) -> Generated needs { ws.http.Client, ws.commitgen.Queue, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_cancelled(cancel)?
+    if diff.trim().len() == 0 { fail Failed { message: "There are no changes to describe." } }
+    if config.needs_api_key() { fail Failed { message: "Add your API key in the commit message settings first." } }
+    // An address that would send the diff or the key in the clear is refused before any work.
+    try { ws.http.check_endpoint(endpoint(config))? } catch {
+        ws.http.Failure { message } => fail Failed { message: "The commit message service address is not allowed. $message" }
+    }
+    // A place is taken before the diff is scanned and kept, so waiting jobs are bounded.
+    if !ws.commitgen.Queue.reserve() { fail Failed { message: "The commit message generator is busy. Try again in a moment." } }
+    defer ws.commitgen.Queue.release()
+    let system = system_prompt(config, instructions)
+    // The scan is repeated here, not trusted from the caller: this is the last step before the network.
+    let found = ws.activity.scan_diff(diff).len()
+    let safe_diff = ws.activity.redact_diff(diff)
+    if found > 0 { ws.activity.record("http", "hid $found likely credentials in the diff before sending it") }
+    // One job at a time is at the provider. A waiting job can stop without sending its diff.
+    while !ws.commitgen.Queue.try_enter() {
+        wait_or_cancel(SLICE_MS, cancel)?
+    }
+    defer ws.commitgen.Queue.leave()
+    let generated = summarize(config, system, safe_diff, cancel)?
+    let message = parse_message(generated.message.summary, config.one_line)
+    if message.summary.len() == 0 { fail Failed { message: "The service sent no commit message." } }
+    Generated { message, truncated: generated.truncated }
+}
+
+/// The parts of the diff that are sent, and whether something was left out.
+struct Parts { parts: Vec<str>, truncated: bool }
+
+/// Cuts the diff to the budget of one request and to at most `MAX_PARTS` requests.
+fn cut(diff: str, user_tokens: u64) -> Parts {
+    let parts = split_diff(diff, user_tokens)
+    let total: u64 = 0
+    let truncated = false
+    for part in parts {
+        total += part.len()
+        if part.contains("[diff truncated]") { truncated = true }
+    }
+    if total != diff.len() { truncated = true }
+    if parts.len() > MAX_PARTS {
+        truncated = true
+        let shortened = split_diff(shorten_files(diff, SHORT_FILE_LINES), user_tokens)
+        let first: Vec<str> = []
+        for i in 0..std.num.min<u64>(shortened.len(), MAX_PARTS) { first.push(shortened[i].clone()) }
+        parts = move first
+    }
+    Parts { parts: move parts, truncated }
+}
+
+/// Where the first `count` characters of a text end, when it is longer than that.
+fn char_limit(text: str, count: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) < 128 || text.byte(i) >= 192 {
+            if seen == count { return .Some(i) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// Summarizes a bounded set of parts and merges the summaries in one last request. The raw answer is
+/// returned as the summary of the message, for the caller to take apart.
+fn summarize(config: Config, system: str, diff: str, cancel: std.tasks.CancelSource) -> Generated needs { ws.http.Client, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let limit = std.num.min<u64>(config.max_input_tokens, 128000)
+    let taken = estimate_tokens(system) + RESERVED_TOKENS
+    let user_tokens = if limit > taken { limit - taken } else { 0 }
+    if user_tokens < 32 { fail Failed { message: "The instructions leave too little room for the diff. Shorten the instructions or increase the input limit." } }
+    let cut_diff = cut(diff, user_tokens)
+    let truncated = cut_diff.truncated
+    let budget = Budget { requests: REQUEST_LIMIT, bytes: INPUT_LIMIT }
+    if cut_diff.parts.len() == 1 {
+        let answer = complete(config, system, cut_diff.parts[0], mut budget, cancel)?
+        return Generated { message: Message { summary: answer, description: "" }, truncated }
+    }
+    // One after another, so a stop ends the remaining requests.
+    let summaries: Vec<str> = []
+    for part in cut_diff.parts { summaries.push(complete(config, system, part, mut budget, cancel)?) }
+    let merge = "These commit messages describe parts of one change. Merge them into a single commit message:\n\n${std.text.join(summaries, "\n\n")}"
+    // Answers can be of any length. The merge fits the same budget as the diff.
+    if char_limit(merge, user_tokens * 4) is .Some(end) {
+        merge = merge[0..end].clone()
+        truncated = true
+    }
+    let answer = complete(config, system, merge, mut budget, cancel)?
+    Generated { message: Message { summary: answer, description: "" }, truncated }
+}

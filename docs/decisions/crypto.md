@@ -5,13 +5,13 @@ the three primitives the platform does not offer to C.** macOS only for now.
 
 | Need | Used by gcode for | Choice | State |
 | --- | --- | --- | --- |
-| HTTPS | hosting APIs, AI commit messages, R2 backup, updates | `NSURLSession` through a small Objective-C shim: system trust store and proxy settings | decided, not built |
+| HTTPS | hosting APIs, AI commit messages, R2 backup, updates | `NSURLSession` through a small Objective-C shim: system trust store and proxy settings | built (`ws.http`) |
 | Argon2id | password stretching of sealed secrets | Monocypher | built, tested |
 | XChaCha20-Poly1305 | sealed secrets | Monocypher | built, tested |
 | Ed25519 verification | release signatures | Monocypher | built, tested |
 | SHA-256, HMAC-SHA256 | checksums, R2 request signing | CommonCrypto | decided, not built |
 | Random bytes | salts, nonces, keys | `arc4random_buf` | decided, not built |
-| Stored tokens | hosting accounts | Security.framework Keychain, under this app's own service name | decided, not built |
+| Stored tokens | hosting accounts | Security.framework Keychain, under this app's own service name | built (`ws.keychain`) |
 
 ## Why Monocypher
 

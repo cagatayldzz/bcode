@@ -1,0 +1,12 @@
+/// `ws.commitgen`: commit message generation through an OpenAI-compatible chat service. The settings
+/// live in `commit.json` in the data directory and the API key in the Keychain.
+Package {
+    name: "ws.commitgen"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ws.activity" }
+        Dep { name: "ws.http", allow_ffi: true }
+        Dep { name: "ws.keychain", allow_ffi: true }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler]
+}

@@ -1,0 +1,24 @@
+namespace ws.keychain
+
+/// The sentence a refused secret is reported with; empty when it was saved.
+fn refusal(secret: str) -> str needs { ws.keychain.Store } {
+    try { ws.keychain.Store.set("scratch:key", secret)?; "" } catch { Refused { message } => message.clone() }
+}
+
+test "the memory store keeps, replaces and forgets secrets" {
+    provide { ws.keychain.Store.Memory } {
+        assert ws.keychain.Store.get("scratch:key") is .None
+        assert refusal("one") == "" && refusal("two") == ""
+        assert (ws.keychain.Store.get("scratch:key") ?? "") == "two"
+        ws.keychain.Store.delete("scratch:key")
+        assert ws.keychain.Store.get("scratch:key") is .None
+    }
+}
+
+// Only reads and refusals reach the real Keychain, so a test never leaves an item behind.
+test "the system store finds nothing under an unused name and refuses control characters" {
+    provide { ws.keychain.Store.System } {
+        assert ws.keychain.Store.get("test:never-saved") is .None
+        assert refusal("a\nb").contains("cannot be stored")
+    }
+}

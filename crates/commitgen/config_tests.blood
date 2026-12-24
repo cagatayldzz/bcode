@@ -1,0 +1,193 @@
+namespace ws.commitgen
+
+/// A credential store that refuses every write, like a locked Keychain.
+layer Store.Locked: ws.keychain.Store {
+    fn get(key: str) -> Option<str> { .None }
+    fn set(key: str, secret: str) fails { ws.keychain.Refused } { fail ws.keychain.Refused { message: "The Keychain is locked." } }
+    fn delete(key: str) {}
+}
+
+/// The stored key, or an empty string.
+fn stored() -> str needs { ws.keychain.Store } { ws.keychain.Store.get(API_KEY_REF) ?? "" }
+
+/// The sentence a save fails with; empty when it succeeded.
+fn save_error(mut config: Config, path: str) -> str needs { std.sys.Fs, ws.keychain.Store } {
+    try { config.save(path)?; "" } catch { NotSaved { message } => message.clone() }
+}
+
+test "a missing file gives the defaults" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let config = Config.load(config_path(dir.path()))
+        assert config.model == DEFAULT_MODEL
+        assert config.max_input_tokens == DEFAULT_MAX_INPUT_TOKENS
+        assert config.language == "en"
+        assert config.one_line && config.omit_scope
+        assert !config.description && !config.why && !config.emoji && !config.git_push
+        assert config.api_key == ""
+        assert config.needs_api_key()
+    }
+}
+
+test "the default instructions ask for a short subject" {
+    assert DEFAULT_INSTRUCTIONS.contains("60 characters")
+}
+
+test "saved settings load back and missing keys keep defaults" {
+    provide { std.sys.Host, ws.keychain.Store.Memory } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(std.path.join(dir.path(), "nested"))
+        let config = Config { api_key: "sk-test", model: "gpt-4o", language: "tr", max_input_tokens: 8000, one_line: false, git_push: true }
+        assert save_error(mut config, path) == ""
+        // The file holds a reference to the key, never the key.
+        assert !std.sys.Fs.read_text(path)?.contains("sk-test")
+        assert stored() == "sk-test"
+        let loaded = Config.load(path)
+        assert loaded.api_key == "" && loaded.api_key_saved && !loaded.needs_api_key()
+        loaded.resolve_api_key()
+        assert loaded == config
+
+        std.sys.write_text(path, "{\"model\": \"gpt-4.1\", \"max_input_tokens\": \"many\", \"why\": \"maybe\"}")?
+        let partial = Config.load(path)
+        assert partial.model == "gpt-4.1"
+        assert partial.max_input_tokens == DEFAULT_MAX_INPUT_TOKENS
+        assert !partial.why
+    }
+}
+
+test "a broken file gives the defaults" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(dir.path())
+        std.sys.write_text(path, "not json")?
+        assert Config.load(path) == Config {}
+    }
+}
+
+test "the file is private to the user" {
+    provide { std.sys.Host, ws.keychain.Store.Memory } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(dir.path())
+        assert save_error(mut Config {}, path) == ""
+        assert std.sys.Fs.stat(path)?.mode % 512 == 384
+    }
+}
+
+test "a dotfile from an earlier setup can be imported" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "old")
+        assert Config.import_dotfile(path) is .None
+        std.sys.write_text(path, "# note\nOCO_API_KEY=sk-keep\nOCO_MODEL='gpt-4o'\nOCO_LANGUAGE=\"tr\"\nOCO_TOKENS_MAX_INPUT=8000\nOCO_ONE_LINE_COMMIT=false\nOCO_GITPUSH=true\nOCO_API_URL=undefined\nOCO_WHY=maybe\n")?
+        let .Some(config) = Config.import_dotfile(path) else { std.test.fail_msg("not imported"); return }
+        assert config.api_key == "sk-keep" && config.model == "gpt-4o" && config.language == "tr"
+        assert config.max_input_tokens == 8000
+        assert !config.one_line && config.git_push && !config.why
+        assert config.api_url == ""
+    }
+}
+
+// A provider chosen by an earlier version is ignored: the file still loads and keeps its settings.
+test "an old provider key is ignored" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(dir.path())
+        std.sys.write_text(path, "{\"provider\": \"apple-intelligence\", \"model\": \"gpt-4.1\"}")?
+        assert Config.load(path).model == "gpt-4.1"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a plain text key is migrated to the store" {
+    provide { std.sys.Host, ws.keychain.Store.Memory } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(dir.path())
+        std.sys.write_text(path, "{\"api_key\": \"sk-legacy\", \"model\": \"gpt-4.1\"}")?
+        assert Config.load_migrated(path).api_key == "sk-legacy"
+        assert stored() == "sk-legacy"
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("sk-legacy") && text.contains(API_KEY_REF)
+        let reloaded = Config.load_migrated(path)
+        reloaded.resolve_api_key()
+        assert reloaded.api_key == "sk-legacy" && reloaded.model == "gpt-4.1"
+    }
+}
+
+test "a missing credential needs a key" {
+    provide { std.sys.Host, ws.keychain.Store.Memory } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(dir.path())
+        assert save_error(mut Config {}, path) == ""
+        let config = Config.load(path)
+        config.resolve_api_key()
+        assert config.api_key == "" && config.needs_api_key()
+
+        // A reference whose credential was deleted from the store resolves to an empty key.
+        std.sys.write_text(path, "{\"api_key_ref\": \"$API_KEY_REF\"}")?
+        let dangling = Config.load(path)
+        assert !dangling.needs_api_key()
+        dangling.resolve_api_key()
+        assert dangling.api_key == ""
+    }
+}
+
+test "a failed migration keeps the key" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(dir.path())
+        let original = "{\"api_key\": \"sk-legacy\", \"model\": \"gpt-4.1\"}"
+        std.sys.write_text(path, original)?
+        provide { Store.Locked } {
+            assert Config.load_migrated(path).api_key == "sk-legacy"
+        }
+        assert std.sys.Fs.read_text(path)? == original
+
+        // The same key moves once the store works again.
+        provide { ws.keychain.Store.Memory } {
+            let _migrated = Config.load_migrated(path)
+            assert stored() == "sk-legacy"
+        }
+        assert !std.sys.Fs.read_text(path)?.contains("sk-legacy")
+    }
+}
+
+test "saving reports store failures and clearing removes the key" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = config_path(dir.path())
+        let config = Config { api_key: "sk-test" }
+        provide { Store.Locked } {
+            assert save_error(mut config, path).contains("locked")
+        }
+        assert !std.sys.Fs.exists(path)?
+
+        provide { ws.keychain.Store.Memory } {
+            assert save_error(mut config, path) == ""
+            config.api_key = ""
+            assert save_error(mut config, path) == ""
+            assert stored() == ""
+        }
+        assert !Config.load(path).api_key_saved
+    }
+}
+
+// The settings file never exists with wider permissions than the owner's, and no temporary copy stays.
+test "saving leaves no temporary file" {
+    provide { std.sys.Host, ws.keychain.Store.Memory } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let config = Config { api_key: "sk-test" }
+        assert save_error(mut config, config_path(dir.path())) == ""
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}

@@ -94,53 +94,53 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/commitgen/tests/commit_client.rs` (#19)
 
-- [ ] the_diff_is_sent_with_the_key_and_the_answer_becomes_the_message
-- [ ] a_rejected_key_says_so
-- [ ] other_failures_carry_the_service_message
-- [ ] an_answer_without_text_is_an_error
-- [ ] a_large_diff_is_summarized_in_parts_and_merged
-- [ ] no_changes_and_no_key_fail_before_any_request
-- [ ] a_rate_limit_that_lasts_a_moment_is_waited_out_and_the_request_sent_again
-- [ ] a_rate_limit_that_asks_for_a_long_wait_is_reported_with_the_time
-- [ ] credentials_in_the_diff_are_hidden_before_the_request_is_sent
-- [ ] an_insecure_or_invalid_service_address_is_refused
-- [ ] a_loopback_model_over_plain_http_keeps_working
-- [ ] oversized_multi_file_diffs_stay_within_the_generation_budget
-- [ ] cancelling_during_backoff_stops_retries
+- [x] the_diff_is_sent_with_the_key_and_the_answer_becomes_the_message
+- [x] a_rejected_key_says_so
+- [x] other_failures_carry_the_service_message
+- [x] an_answer_without_text_is_an_error
+- [x] a_large_diff_is_summarized_in_parts_and_merged
+- [x] no_changes_and_no_key_fail_before_any_request
+- [x] a_rate_limit_that_lasts_a_moment_is_waited_out_and_the_request_sent_again
+- [x] a_rate_limit_that_asks_for_a_long_wait_is_reported_with_the_time
+- [x] credentials_in_the_diff_are_hidden_before_the_request_is_sent
+- [x] an_insecure_or_invalid_service_address_is_refused
+- [x] a_loopback_model_over_plain_http_keeps_working
+- [x] oversized_multi_file_diffs_stay_within_the_generation_budget
+- [x] cancelling_during_backoff_stops_retries
 
 ## `crates/commitgen/tests/commit_config.rs` (#19)
 
-- [ ] a_missing_file_gives_the_defaults
-- [ ] the_default_instructions_ask_for_a_short_subject
-- [ ] saved_settings_load_back_and_missing_keys_keep_defaults
-- [ ] a_broken_file_gives_the_defaults
-- [ ] the_file_is_private_to_the_user
-- [ ] a_dotfile_from_an_earlier_setup_can_be_imported
-- [ ] an_old_provider_key_is_ignored
-- [ ] a_plain_text_key_is_migrated_to_the_store
-- [ ] a_missing_credential_needs_a_key
-- [ ] a_failed_migration_keeps_the_key
-- [ ] saving_reports_store_failures_and_clearing_removes_the_key
-- [ ] saving_leaves_no_temporary_file
+- [x] a_missing_file_gives_the_defaults
+- [x] the_default_instructions_ask_for_a_short_subject
+- [x] saved_settings_load_back_and_missing_keys_keep_defaults
+- [x] a_broken_file_gives_the_defaults
+- [x] the_file_is_private_to_the_user
+- [x] a_dotfile_from_an_earlier_setup_can_be_imported
+- [x] an_old_provider_key_is_ignored
+- [x] a_plain_text_key_is_migrated_to_the_store
+- [x] a_missing_credential_needs_a_key
+- [x] a_failed_migration_keeps_the_key
+- [x] saving_reports_store_failures_and_clearing_removes_the_key
+- [x] saving_leaves_no_temporary_file
 
 ## `crates/commitgen/tests/commit_prompt.rs` (#19)
 
-- [ ] the_default_prompt_asks_for_one_conventional_line_without_scope
-- [ ] settings_change_the_prompt
-- [ ] a_small_diff_stays_in_one_part
-- [ ] a_large_diff_is_split_between_files_never_inside_one
-- [ ] a_file_larger_than_the_limit_is_truncated_and_marked
-- [ ] an_empty_diff_has_no_parts
-- [ ] the_first_line_is_the_summary_and_the_rest_the_description
-- [ ] one_line_mode_drops_the_description
-- [ ] fences_and_quotes_around_the_answer_are_removed
-- [ ] shortening_keeps_the_start_of_each_file_and_marks_the_cut
-- [ ] the_fallback_message_names_the_changed_files
+- [x] the_default_prompt_asks_for_one_conventional_line_without_scope
+- [x] settings_change_the_prompt
+- [x] a_small_diff_stays_in_one_part
+- [x] a_large_diff_is_split_between_files_never_inside_one
+- [x] a_file_larger_than_the_limit_is_truncated_and_marked
+- [x] an_empty_diff_has_no_parts
+- [x] the_first_line_is_the_summary_and_the_rest_the_description
+- [x] one_line_mode_drops_the_description
+- [x] fences_and_quotes_around_the_answer_are_removed
+- [x] shortening_keeps_the_start_of_each_file_and_marks_the_cut
+- [x] the_fallback_message_names_the_changed_files
 
 ## `crates/commitgen/tests/diff_fuzz.rs` (#19)
 
-- [ ] any_diff_can_be_cut
-- [ ] any_answer_has_a_one_line_summary
+- [x] any_diff_can_be_cut
+- [x] any_answer_has_a_one_line_summary
 
 ## `crates/conversation/tests/conversation.rs` (#20)
 
@@ -743,17 +743,17 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/hosting/tests/transport.rs` (#16)
 
-- [ ] https_is_accepted_and_remote_http_is_refused
-- [ ] loopback_http_is_the_explicit_exception
-- [ ] invalid_schemes_and_addresses_are_refused
-- [ ] a_user_name_or_password_in_the_address_is_refused_without_echoing_it
-- [ ] a_bad_address_in_a_message_never_shows_its_query
-- [ ] redirects_stay_on_the_same_origin
-- [ ] a_redirect_to_another_host_never_receives_the_credential
-- [ ] a_redirect_on_the_same_origin_keeps_the_headers_and_is_followed
-- [ ] a_remote_http_request_is_refused_before_anything_is_sent
-- [ ] a_loop_of_redirects_ends_with_an_error
-- [ ] a_delete_is_sent_as_a_delete
+- [x] https_is_accepted_and_remote_http_is_refused
+- [x] loopback_http_is_the_explicit_exception
+- [x] invalid_schemes_and_addresses_are_refused
+- [x] a_user_name_or_password_in_the_address_is_refused_without_echoing_it
+- [x] a_bad_address_in_a_message_never_shows_its_query
+- [x] redirects_stay_on_the_same_origin
+- [x] a_redirect_to_another_host_never_receives_the_credential
+- [x] a_redirect_on_the_same_origin_keeps_the_headers_and_is_followed
+- [x] a_remote_http_request_is_refused_before_anything_is_sent
+- [x] a_loop_of_redirects_ends_with_an_error
+- [x] a_delete_is_sent_as_a_delete
 
 ## `crates/index/tests/fuzzy.rs` (#13)
 

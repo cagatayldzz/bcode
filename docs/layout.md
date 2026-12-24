@@ -13,6 +13,9 @@ crates/terminal     ws.terminal: shell sessions (PTY, emulation), key and mouse 
 crates/version      ws.version: release version comparison
 crates/crypto       ws.crypto: Argon2id, XChaCha20-Poly1305, Ed25519 (vendored C, FFI)
 crates/storage      ws.storage: what is kept on disk (profiles, projects, preferences, trust, recovery)
+crates/http         ws.http: HTTPS requests through NSURLSession (Objective-C shim) and the transport policy
+crates/keychain     ws.keychain: secrets in the macOS Keychain (Security.framework shim)
+crates/commitgen    ws.commitgen: commit message settings, prompts and the chat API client
 crates/product      ws.product: the product's name, generated from product.toml
 tools/genproduct    ws.genproduct: writes crates/product/generated.blood
 scripts/build       build helpers: the pinned TypeScript language server for the app bundle

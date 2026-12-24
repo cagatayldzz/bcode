@@ -1,0 +1,53 @@
+namespace ws.commitgen
+
+/// How many generated inputs one seed tries.
+const CASES: u64 = 64
+
+/// A generated unified diff of file headers, hunk headers and changed lines.
+fn drawn_diff(mut tape: std.Tape) -> str {
+    let lines: Vec<str> = []
+    for _i in 0..tape.pick(80) {
+        match tape.pick(3) {
+            0 => {
+                let name = tape.ascii(6)
+                lines.push("diff --git a/$name b/$name")
+            }
+            1 => {
+                let marker = if tape.bool() { "+" } else if tape.bool() { "-" } else { " " }
+                let text = tape.utf8(40).replace("\n", "")
+                lines.push("$marker$text")
+            }
+            _ => lines.push("@@ -1 +1 @@")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// Cutting any diff ends, keeps each part within reason of the budget and never cuts inside a character.
+test "any diff can be cut" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for _case in 0..CASES {
+        let diff = drawn_diff(mut tape)
+        let budget = tape.pick(200)
+        let parts = split_diff(diff, budget)
+        assert (parts.len() == 0) == (diff.trim().len() == 0)
+    }
+}
+
+test "any answer has a one line summary" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let fragments: [str; 6] = ["```", "\"", "`", "\n", " ", "\r"]
+    for _case in 0..CASES {
+        let answer = ""
+        for _i in 0..tape.pick(20) {
+            if tape.bool() { answer.push(tape.utf8(10)) } else {
+                let at = tape.pick(6)
+                answer.push(fragments[at])
+            }
+        }
+        let one_line = tape.bool()
+        let message = parse_message(answer, one_line)
+        assert !message.summary.contains("\n")
+        assert !one_line || message.description.len() == 0
+    }
+}

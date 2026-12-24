@@ -1,0 +1,180 @@
+namespace ws.http
+
+/// One answer of the stand-in server: a status and the target of a redirect.
+struct Answer { status: u64, location: str = "" }
+
+/// What the stand-in server received.
+struct Seen { method: str, url: str, headers: str }
+
+/// Answers each exchange with the next answer and records what was asked.
+shareable service Script {
+    fn load(answers: Vec<Answer>)
+    fn next(request: Request) -> Response
+    fn seen() -> Vec<Seen>
+}
+
+/// The answers still to give and the requests received.
+struct ScriptState { answers: Vec<Answer>, at: u64 = 0, seen: Vec<Seen> = [] }
+
+/// Gives the loaded answers in order; a script that runs out answers 200.
+layer Script.Memory: Script {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptState>> = std.sync.Shared.new_mutex<ScriptState>(ScriptState { answers: [] })
+
+    fn load(answers: Vec<Answer>) {
+        std.sync.Shared.with_mutex(state) { mut s => s.take(answers) }
+    }
+    fn next(request: Request) -> Response {
+        std.sync.Shared.with_mutex(state) { mut s => s.answer(request) }
+    }
+    fn seen() -> Vec<Seen> {
+        std.sync.Shared.with_mutex(state) { mut s => s.copy_seen() }
+    }
+}
+
+/// Keeps a copy of the answers to give.
+fn ScriptState.take(mut s: ScriptState, answers: Vec<Answer>) {
+    for one in answers { s.answers.push(Answer { status: one.status, location: one.location.clone() }) }
+}
+
+/// Records the request and takes the next answer.
+fn ScriptState.answer(mut s: ScriptState, request: Request) -> Response {
+    let headers = ""
+    for header in request.headers { headers.push("${header.name}: ${header.value}\n") }
+    s.seen.push(Seen { method: request.method.clone(), url: request.url.clone(), headers })
+    let at = s.at
+    s.at += 1
+    if at >= s.answers.len() { return Response { status: 200 } }
+    let answer_headers: Vec<Header> = []
+    if s.answers[at].location.len() > 0 { answer_headers.push(Header { name: "Location", value: s.answers[at].location.clone() }) }
+    Response { status: s.answers[at].status, headers: move answer_headers }
+}
+
+/// A copy of what was received.
+fn ScriptState.copy_seen(s: ScriptState) -> Vec<Seen> {
+    let all: Vec<Seen> = []
+    for one in s.seen { all.push(Seen { method: one.method.clone(), url: one.url.clone(), headers: one.headers.clone() }) }
+    all
+}
+
+/// The client the policy tests run against.
+layer Client.Scripted: ws.http.Client needs { Script } {
+    fn exchange(request: Request) -> Response fails { Failure } { Script.next(request) }
+}
+
+/// The sentence a refused address is reported with; empty when it is accepted.
+fn refusal(url: str) -> str {
+    try { check_endpoint(url)?; "" } catch { Failure { message } => message.clone() }
+}
+
+/// The target of a redirect, or the sentence that refuses it, after `!`.
+fn target(from: str, location: str) -> str {
+    try { redirect_target(from, location)? } catch { Failure { message } => "!$message" }
+}
+
+test "https is accepted and remote http is refused" {
+    assert refusal("https://api.github.com/user") == ""
+    assert refusal("https://gitlab.example.com:8443/api/v4") == ""
+    let error = refusal("http://api.example.com/v1")
+    assert error.contains("plain http") && error.contains("api.example.com")
+    assert refusal("http://192.168.1.20:11434/v1") != ""
+    assert refusal("http://10.0.0.5/v1") != ""
+}
+
+test "loopback http is the explicit exception" {
+    for url in ["http://localhost:8080/v1", "http://127.0.0.1:1234/v1", "http://127.1.2.3/v1", "http://[::1]:8080/v1", "http://app.localhost/v1", "http://LOCALHOST/v1"] {
+        std.test.assert_eq(url, refusal(url), "")
+    }
+    assert is_loopback_host("[::1]") && is_loopback_host("localhost")
+    for host in ["localhost.example.com", "127.0.0.1.example.com", "128.0.0.1", "127.0.0", "evil-localhost"] {
+        assert !is_loopback_host(host)
+        assert refusal("http://$host/v1") != ""
+    }
+}
+
+test "invalid schemes and addresses are refused" {
+    for url in ["ftp://example.com/v1", "file:///etc/passwd", "javascript:alert(1)", "example.com/v1", "", "ws://example.com", "https://", "https://host:notaport/x", "https://[::1/x"] {
+        if refusal(url) == "" { std.test.fail_msg("accepted $url") }
+    }
+}
+
+test "a user name or password in the address is refused without echoing it" {
+    let error = refusal("https://user:s3cretPassw0rd@example.com/v1")
+    assert error.contains("user name or password") && !error.contains("s3cretPassw0rd")
+}
+
+test "a bad address in a message never shows its query" {
+    assert !refusal("ftp-ish?token=abc123secret").contains("abc123secret")
+}
+
+test "redirects stay on the same origin" {
+    assert target("https://api.example.com/a/b", "/c") == "https://api.example.com/c"
+    assert target("https://api.example.com/a/b", "c") == "https://api.example.com/a/c"
+    assert target("https://api.example.com/a", "https://api.example.com/z") == "https://api.example.com/z"
+    assert target("http://api.example.com/a", "https://api.example.com/a") == "https://api.example.com/a"
+    assert target("http://localhost:3000/a", "/b") == "http://localhost:3000/b"
+    for location in ["https://evil.example.net/a", "//evil.example.net/a", "https://api.example.com:8443/a", "http://api.example.com/a", "ftp://api.example.com/a"] {
+        if !target("https://api.example.com/a", location).starts_with("!") { std.test.fail_msg("followed $location") }
+    }
+    let error = target("https://api.example.com/a", "https://evil.example.net/a")
+    assert error.contains("evil.example.net") && error.contains("not sent")
+}
+
+/// A request with one credential header.
+fn guarded(method: str, url: str) -> Request {
+    Request { method: method.clone(), url: url.clone(), headers: [Header { name: "PRIVATE-TOKEN", value: "glpat-test" }] }
+}
+
+/// The sentence a failed request is reported with; empty when it got an answer.
+fn sent(request: Request) -> str needs { ws.http.Client } {
+    try { let _response = send(request, { _body => .None })?; "" } catch { Failure { message } => message.clone() }
+}
+
+test "a redirect to another host never receives the credential" {
+    provide { Script.Memory, Client.Scripted } {
+        Script.load([Answer { status: 302, location: "http://127.0.0.1:2/stolen" }])
+        let error = sent(guarded("GET", "http://127.0.0.1:1/api"))
+        assert error.contains("different address") && error.contains("not sent")
+        assert Script.seen().len() == 1
+    }
+}
+
+test "a redirect on the same origin keeps the headers and is followed" {
+    provide { Script.Memory, Client.Scripted } {
+        Script.load([Answer { status: 301, location: "/moved" }])
+        assert sent(guarded("GET", "http://127.0.0.1:1/old")) == ""
+        let seen = Script.seen()
+        assert seen.len() == 2
+        assert seen[1].url == "http://127.0.0.1:1/moved"
+        assert seen[1].headers.contains("PRIVATE-TOKEN: glpat-test")
+    }
+}
+
+test "a remote http request is refused before anything is sent" {
+    provide { Script.Memory, Client.Scripted } {
+        assert sent(guarded("GET", "http://api.example.com/v1")).contains("plain http")
+        assert Script.seen().len() == 0
+    }
+}
+
+test "a loop of redirects ends with an error" {
+    let answers: Vec<Answer> = []
+    for _i in 0..8u64 { answers.push(Answer { status: 302, location: "/again" }) }
+    provide { Script.Memory, Client.Scripted } {
+        Script.load(answers)
+        assert sent(guarded("GET", "http://127.0.0.1:1/start")).contains("too many times")
+    }
+}
+
+test "a delete is sent as a delete" {
+    provide { Script.Memory, Client.Scripted } {
+        assert sent(guarded("DELETE", "http://127.0.0.1:1/milestones/3")) == ""
+        assert Script.seen()[0].method == "DELETE"
+    }
+}
+
+// Nothing listens on port 1, so this checks the shim without leaving the computer.
+test "the system client reports a server it cannot reach" {
+    provide { ws.http.Client.System } {
+        assert sent(Request { method: "GET", url: "http://127.0.0.1:1/", timeout_ms: 2000 }) != ""
+    }
+}

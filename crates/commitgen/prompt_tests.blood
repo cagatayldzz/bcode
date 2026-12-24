@@ -1,0 +1,88 @@
+namespace ws.commitgen
+
+test "the default prompt asks for one conventional line without scope" {
+    let prompt = system_prompt(Config {}, "")
+    assert prompt.contains("Conventional Commits")
+    assert prompt.contains("one single line")
+    assert prompt.contains("Do not put a scope")
+    assert prompt.contains("in English")
+    assert !prompt.contains("GitMoji")
+    assert !prompt.contains("Additional instructions")
+}
+
+test "settings change the prompt" {
+    let config = Config { one_line: false, description: true, why: true, emoji: true, omit_scope: false, language: "tr" }
+    let prompt = system_prompt(config, "  Keep it short.  ")
+    assert prompt.contains("empty line and a short body")
+    assert prompt.contains("what changed")
+    assert prompt.contains("why the change was made")
+    assert prompt.contains("GitMoji")
+    assert !prompt.contains("Do not put a scope")
+    assert prompt.contains("in Türkçe")
+    assert prompt.ends_with("Keep it short.")
+}
+
+test "a small diff stays in one part" {
+    let diff = "diff --git a/a b/a\n+one\ndiff --git a/b b/b\n+two\n"
+    let parts = split_diff(diff, 1000)
+    assert parts.len() == 1 && parts[0] == diff
+}
+
+/// A text of `count` copies of `x`.
+fn filler(count: u64) -> str {
+    let text = ""
+    for _i in 0..count { text.push("x") }
+    text
+}
+
+test "a large diff is split between files never inside one" {
+    let diff = ""
+    for name in ["a", "b", "c"] { diff.push("diff --git a/$name b/$name\n+${filler(400)}\n") }
+    let parts = split_diff(diff, 150)
+    assert parts.len() == 3
+    assert parts[0].starts_with("diff --git a/a")
+    assert parts[1].starts_with("diff --git a/b")
+    assert parts[2].starts_with("diff --git a/c")
+}
+
+test "a file larger than the limit is truncated and marked" {
+    let diff = "diff --git a/big b/big\n"
+    for index in 0..500u64 { diff.push("+line number $index\n") }
+    let parts = split_diff(diff, 200)
+    assert parts.len() == 1
+    assert parts[0].ends_with("[diff truncated]\n")
+    assert estimate_tokens(parts[0]) <= 200
+}
+
+test "an empty diff has no parts" {
+    assert split_diff("  \n", 100).len() == 0
+}
+
+test "the first line is the summary and the rest the description" {
+    let message = parse_message("feat: add search\n\nIt finds files.\nIt is fast.\n", false)
+    assert message.summary == "feat: add search"
+    assert message.description == "It finds files.\nIt is fast."
+}
+
+test "one line mode drops the description" {
+    let message = parse_message("feat: add search\n\nextra", true)
+    assert message.summary == "feat: add search" && message.description == ""
+}
+
+test "fences and quotes around the answer are removed" {
+    assert parse_message("```\nfix: a crash\n```", true).summary == "fix: a crash"
+    assert parse_message("\"fix: a crash\"", true).summary == "fix: a crash"
+}
+
+test "shortening keeps the start of each file and marks the cut" {
+    let diff = "diff --git a/a b/a\n1\n2\n3\n4\ndiff --git a/b b/b\n1\n"
+    assert shorten_files(diff, 3) == "diff --git a/a b/a\n1\n2\n[2 more lines left out]\ndiff --git a/b b/b\n1\n"
+}
+
+// Without a generated message the commit is named after its files, never after anything the user typed.
+test "the fallback message names the changed files" {
+    let one = "diff --git a/src/a.rs b/src/a.rs\n+x\n"
+    assert fallback_message(one).summary == "chore: update src/a.rs"
+    let two = fallback_message("${one}diff --git a/b.md b/b.md\n+y\n")
+    assert two.summary == "chore: update 2 files" && two.description == "- src/a.rs\n- b.md"
+}

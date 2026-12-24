@@ -1,0 +1,88 @@
+namespace ws.keychain
+
+/// The C entry points of `native/shim.c`.
+pub shareable extern service Native {
+    fn get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "ws_keychain_get";
+    fn set(service: [u8], account: [u8], secret: [u8]) -> i32 = "ws_keychain_set";
+    fn delete(service: [u8], account: [u8]) -> i32 = "ws_keychain_delete";
+    fn message(status: i32, mut out: [u8]) -> i64 = "ws_keychain_message";
+}
+
+/// The largest secret the shim stores.
+const MAX_SECRET_BYTES: u64 = 65536
+
+/// Why a secret could not be saved.
+pub struct Refused { message: str }
+
+/// Where keys and tokens are kept; no file ever holds them. Tests and runs that must not touch the
+/// Keychain provide `ws.keychain.Store.Memory`.
+pub shareable service ws.keychain.Store {
+    /// The secret saved under `key`, if there is one.
+    fn get(key: str) -> Option<str>
+    /// Saves or replaces the secret.
+    fn set(key: str, secret: str) fails { Refused }
+    /// Forgets the secret.
+    fn delete(key: str)
+}
+
+/// Whether the text holds a control character, which a stored token never does.
+fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) == 127 { return true }
+    }
+    false
+}
+
+/// The macOS Keychain, under the product's name as the service.
+pub layer ws.keychain.Store.System: ws.keychain.Store needs { ws.keychain.Native } {
+    fn get(key: str) -> Option<str> {
+        read_item(key)
+    }
+    fn set(key: str, secret: str) fails { Refused } {
+        write_item(key, secret)?
+    }
+    fn delete(key: str) {
+        // Nothing can be done about an item that stays.
+        let _status = ws.keychain.Native.delete(std.bytes.of_str(ws.product.NAME).view_of(), std.bytes.of_str(key).view_of())
+    }
+}
+
+/// Reads one item of the product's service.
+fn read_item(key: str) -> Option<str> needs { ws.keychain.Native } {
+    let buffer: Vec<u8> = []
+    for _i in 0..MAX_SECRET_BYTES { buffer.push(0u8) }
+    let length = ws.keychain.Native.get(std.bytes.of_str(ws.product.NAME).view_of(), std.bytes.of_str(key).view_of(), mut buffer)
+    if length <= 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buffer.view_of()[0..length.to_u64()]))
+}
+
+/// Writes one item of the product's service.
+fn write_item(key: str, secret: str) needs { ws.keychain.Native } fails { Refused } {
+    if has_control(secret) { fail Refused { message: "The token contains characters that cannot be stored." } }
+    if secret.len() > MAX_SECRET_BYTES { fail Refused { message: "The value is too long for one Keychain item." } }
+    let status = ws.keychain.Native.set(std.bytes.of_str(ws.product.NAME).view_of(), std.bytes.of_str(key).view_of(), std.bytes.of_str(secret).view_of())
+    if status == 0 { return }
+    let text: Vec<u8> = []
+    for _i in 0..512u64 { text.push(0u8) }
+    let length = ws.keychain.Native.message(status, mut text)
+    let used = if length > 0 { length.to_u64() } else { 0 }
+    fail Refused { message: "Could not save the token in the Keychain: ${std.text.from_utf8_lossy(text.view_of()[0..used])}" }
+}
+
+/// What the in-memory store holds.
+struct Items { items: Map<str, str> }
+
+/// Secrets in memory, gone when the program ends.
+pub layer ws.keychain.Store.Memory: ws.keychain.Store {
+    let state: std.sync.Shared<std.sync.Mutex<Items>> = std.sync.Shared.new_mutex<Items>(Items { items: Map.new() })
+
+    fn get(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state) { mut s => s.items.lookup(key) }
+    }
+    fn set(key: str, secret: str) fails { Refused } {
+        std.sync.Shared.with_mutex(state) { mut s => s.items.insert(key.clone(), secret.clone()) }
+    }
+    fn delete(key: str) {
+        std.sync.Shared.with_mutex(state) { mut s => let _removed = s.items.remove(key) }
+    }
+}
