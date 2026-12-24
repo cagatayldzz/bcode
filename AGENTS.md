@@ -24,5 +24,6 @@ file: no shell, AppleScript or SQL inside a Blood string.
 
 # Port
 
-bCode is a 1:1 port of [gcode](https://github.com/cagatayldzz/gcode) at commit `a70a1cc`; work is tracked in issue #41. It is
+bCode is a 1:1 port of [gcode `v0.104.0`](https://github.com/cagatayldzz/gcode/tree/v0.104.0); later gcode changes are out of scope.
+The inventory is `docs/parity.md`; mark its rows as work lands. Work is tracked in issue #41. It is
 experimental and separate from gCode: never read-write gCode's data directory or Keychain entries.

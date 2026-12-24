@@ -10,4 +10,6 @@ blood test
 blood run ws.desktop.main
 ```
 
+The reference is gCode `v0.104.0`; see [parity](docs/parity.md).
+
 [Toolchain](docs/toolchain.md) · [Layout](docs/layout.md)
