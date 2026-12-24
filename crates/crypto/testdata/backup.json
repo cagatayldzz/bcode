@@ -1,0 +1,20 @@
+{
+  "manifest": {
+    "app_version": "0.104.0",
+    "created": 1760000000,
+    "format_version": 1,
+    "notes": [],
+    "profiles": [],
+    "secrets_included": true,
+    "sections": [
+      {
+        "name": "secrets",
+        "sha256": "87987f2682f78f5f81cdc05958157f3546c3a271c035491359795961b2504cda",
+        "size": 1273
+      }
+    ]
+  },
+  "sections": {
+    "secrets": "{\"format\":\"envelope\",\"password\":\"{\\n  \\\"data\\\": \\\"PM6DD3q3OBkaBMU+JZ6SlBI3SmJhdkCuXOw+zOTE8zomuuSyEOkfVVYQ8fEDm8IKZxOu8eXgP3YC1XNGptHIkUtTTgJV49ZsTiAgdesiyrc=\\\",\\n  \\\"encrypted\\\": {\\n    \\\"kdf\\\": \\\"argon2id\\\",\\n    \\\"lanes\\\": 1,\\n    \\\"memory\\\": 65536,\\n    \\\"nonce\\\": \\\"h/eR3kPRgQwve46HsIi61SbtVMSOZ/hB\\\",\\n    \\\"passes\\\": 3,\\n    \\\"salt\\\": \\\"nD8hGolElj0eqtz7cDm0OQ==\\\"\\n  },\\n  \\\"version\\\": 2\\n}\",\"recovery\":\"{\\n  \\\"data\\\": \\\"o/bjst2BAJHdBlmA7ODwelrKz0FoDoRuZMO+gxjQO3rAsczg3QKzkNlHnU1n5uFtlE0cZQnofHu2QyNG1KoxyE/fr4D301BOaLwgL3ilduk=\\\",\\n  \\\"encrypted\\\": {\\n    \\\"kdf\\\": \\\"argon2id\\\",\\n    \\\"lanes\\\": 1,\\n    \\\"memory\\\": 65536,\\n    \\\"nonce\\\": \\\"wYQCUGUD8NE7l/Js71dHnKvBrWEQK41j\\\",\\n    \\\"passes\\\": 3,\\n    \\\"salt\\\": \\\"nyxddFmoKohexpKHfS/PlA==\\\"\\n  },\\n  \\\"version\\\": 2\\n}\",\"sealed\":\"{\\n  \\\"data\\\": \\\"oRJSH9ANATjFZ0SsAa2gNvEYYF7uw8kdBURLxEcNQNCNBvms+cFTM3poH86sSVVBhMptIYHrb2pbNKGqQ6sj1eUTJPePdA0i1LLfJK4Jn2Kr4abI+VT8rb1ilkvb7TXL7exnkkD6JLtiEI/SksG0rVnKNjOtzlAQSEv/so8WJZHhpIXqTadc/0X2T9UDKwTV735e9k/g4hIcJhCq5e1BVb3C9FmvjByf9Q==\\\",\\n  \\\"encrypted\\\": {\\n    \\\"kdf\\\": \\\"argon2id\\\",\\n    \\\"lanes\\\": 1,\\n    \\\"memory\\\": 65536,\\n    \\\"nonce\\\": \\\"uwGZdn503eQiDwYgRsW6aKFDRcNE9wab\\\",\\n    \\\"passes\\\": 3,\\n    \\\"salt\\\": \\\"Tv2+JNUT2LhiE+XQz89XdA==\\\"\\n  },\\n  \\\"version\\\": 2\\n}\"}"
+  }
+}

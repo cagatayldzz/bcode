@@ -24,8 +24,9 @@ Linux and Windows would need another HTTPS and Keychain backend. They are not pa
 
 ## Compatibility
 
-`crates/crypto/crypto_tests.blood` opens a sealed export written by gcode's own `secrets_vault.rs` and verifies the
-signature of the public `v0.104.0` release, and refuses a changed password, setting or checksum list.
+`crates/crypto/crypto_tests.blood` opens a backup written by gcode's own backup code, with its password and with its
+recovery key, verifies the signature of the public `v0.104.0` release, and refuses a changed password, setting or
+checksum list. Reading the rest of the archive (manifest, hashes, other sections) is storage work (#9).
 
 ## FFI rules
 

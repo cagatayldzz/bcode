@@ -34,24 +34,64 @@ fn open_vault(file: VaultFile, password: str) -> Option<str> needs { ws.crypto.N
     .Some(std.text.from_utf8(plain)?)
 }
 
-/// Reads the sealed export that gcode's own vault code wrote.
-fn fixture() -> VaultFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    std.json.decode<VaultFile>(std.sys.Fs.read_text("crates/crypto/testdata/vault.json")?)?
+/// The recovery key gcode printed for the fixture backup, as a person would write it down.
+const RECOVERY_KEY: str = "7F99U-6A2Y4-WZ2DT-KMBGS"
+
+/// The password of the fixture backup.
+const PASSWORD: str = "mavi-zurafa-fixture-72-kalem"
+
+/// The one section of the fixture backup that is encrypted.
+@derive(std.Json)
+struct BackupSections { secrets: str }
+
+/// A backup file as gcode writes it; the manifest is not needed here.
+@derive(std.Json)
+struct BackupFile { sections: BackupSections }
+
+/// The secrets section of a backup with a recovery key: a data key in two sealed slots, and the
+/// bundle sealed under that key. Each value is a sealed export of its own.
+@derive(std.Json)
+struct Envelope { format: str, sealed: str, password: str, recovery: str }
+
+/// Reads the secrets section of the backup that gcode's own backup code wrote.
+fn fixture() -> Envelope needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let file = std.json.decode<BackupFile>(std.sys.Fs.read_text("crates/crypto/testdata/backup.json")?)?
+    std.json.decode<Envelope>(file.sections.secrets)?
 }
 
-test "a sealed export made by gcode opens with its password" {
+/// Opens one sealed slot.
+fn open_slot(text: str, password: str) -> Option<str> needs { ws.crypto.Native } fails { std.Malformed, std.json.Bad } {
+    open_vault(std.json.decode<VaultFile>(text)?, password)?
+}
+
+test "a backup made by gcode opens with its password" {
     provide { std.sys.Host, ws.crypto.Native } {
-        let plain = open_vault(fixture()?, "fixture-password-123")?
-        assert plain == .Some("{\"note\":\"made-up fixture, not a real secret\",\"text\":\"ğüşİıöç\"}")
+        let envelope = fixture()?
+        assert envelope.format == "envelope"
+        let .Some(data_key) = open_slot(envelope.password, PASSWORD)? else { std.test.fail_msg("password slot"); return }
+        let .Some(bundle) = open_slot(envelope.sealed, data_key)? else { std.test.fail_msg("sealed bundle"); return }
+        assert std.text.split(bundle, "FIXTURE_TOKEN").len() == 2
+    }
+}
+
+test "the recovery key opens the same data key" {
+    provide { std.sys.Host, ws.crypto.Native } {
+        let envelope = fixture()?
+        // gcode drops the dashes of a written-down key before using it.
+        let typed = std.text.join(std.text.split(RECOVERY_KEY, "-"), "")
+        let by_recovery = open_slot(envelope.recovery, typed)?
+        assert by_recovery is .Some(_)
+        assert by_recovery == open_slot(envelope.password, PASSWORD)?
     }
 }
 
 test "a wrong password or an edited setting is refused" {
     provide { std.sys.Host, ws.crypto.Native } {
-        assert open_vault(fixture()?, "fixture-password-124")? is .None
-        let edited = fixture()?
+        let slot = fixture()?.password
+        assert open_slot(slot, "mavi-zurafa-fixture-73-kalem")? is .None
+        let edited = std.json.decode<VaultFile>(slot)?
         edited.encrypted.passes = 2
-        assert open_vault(edited, "fixture-password-123")? is .None
+        assert open_vault(edited, PASSWORD)? is .None
     }
 }
 
