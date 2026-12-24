@@ -264,7 +264,7 @@ Features of later gcode issues (such as pinned threads or pasting an image into 
 ## Known gcode bugs
 
 These cagatayldzz/gcode issues were filed against code that is newer than the tag, and may apply to it. They are not verified on
-`v0.104.0`. Proposed rule: check each while porting its area and write the correct behavior instead of copying the bug.
+`v0.104.0`. Decision: check each while porting its area and write the correct behavior instead of copying the bug.
 
 - 261: the process time limit is not enforced when a helper keeps the pipes open (#7)
 - 262, 263, 264: branch name in submodules, stale History, line counts in a subfolder (#10)
@@ -277,3 +277,107 @@ These cagatayldzz/gcode issues were filed against code that is newer than the ta
 
 gcode `v0.104.0` is published under Apache-2.0; it moved to MIT afterwards. bcode is MIT, which relies on the code's copyright holder
 allowing it. Third-party files (for example `syntax/julia.scm`) keep their own notices.
+
+
+## Shortcuts (macOS keys)
+
+| Command | Keys | Done |
+|---|---|---|
+| Go to File | `cmd-p` | no |
+| Search in Project | `cmd-shift-f` | no |
+| Search in Project | `cmd-shift-f` | no |
+| Save File | `cmd-s` | no |
+| Toggle Split Editor | `cmd-\` | no |
+| New Thread | `cmd-shift-o` | no |
+| Maximize Panel | `cmd-alt-e` | no |
+| Expand Editor Group | `cmd-alt-enter` | no |
+| Toggle Terminal Dock | `cmd-alt-j` | no |
+| Next Problem | `alt-f8` | no |
+| Previous Problem | `shift-alt-f8` | no |
+| Format Selection | `cmd-k cmd-f` | no |
+| Format Document | `shift-alt-f` | no |
+| Quick Fix | `ctrl-.` | no |
+| Add Line Comment | `cmd-k cmd-c` | no |
+| Remove Line Comment | `cmd-k cmd-u` | no |
+| Toggle Line Comment | `cmd-/` | no |
+| Toggle Block Comment | `shift-alt-a` | no |
+| Move Line Up | `alt-up` | no |
+| Move Line Down | `alt-down` | no |
+| Copy Line Up | `shift-alt-up` | no |
+| Copy Line Down | `shift-alt-down` | no |
+| Delete Line | `cmd-shift-k` | no |
+| Outline | `cmd-shift-o` | no |
+| Go to Line | `ctrl-g` | no |
+| Find All References | `shift-f12` | no |
+| Debug Current File with Node | `f5` | no |
+| Find in File | `cmd-f` | no |
+| Replace in File | `cmd-alt-f` | no |
+| Add Next Occurrence | `cmd-d` | no |
+| Close Tab | `cmd-w` | no |
+| New Terminal | `cmd-t` | no |
+| Toggle Side Panel | `cmd-b` | no |
+| Toggle Side Panel | `cmd-alt-b` | no |
+| Toggle Terminal | `cmd-j` | no |
+| Toggle Terminal | `ctrl-`` | no |
+| GitHub: Review Pull Request | `cmd-alt-4` | no |
+| View: Files Pane | `cmd-shift-e` | no |
+| View: Files Pane | `cmd-alt-2` | no |
+| View: Changes Pane | `cmd-alt-3` | no |
+| View: Terminal Pane | `cmd-alt-5` | no |
+| View: Simulator Pane | `cmd-alt-6` | no |
+| Backup: Back Up Now | `cmd-shift-alt-b` | no |
+| Split Terminal Right | `cmd-d` | no |
+| Split Terminal Down | `cmd-shift-d` | no |
+| View Repository on Host | `cmd-shift-g` | no |
+| View: Toggle Zen Mode | `cmd-alt-z` | no |
+| Settings | `cmd-,` | no |
+| Command Palette | `cmd-shift-p` | no |
+| Quit | `cmd-q` | no |
+| ToggleTerminal | `ctrl-`` | no |
+| ShowChangesPane | `ctrl-shift-g` | no |
+
+## Files written (issue #9 unless noted)
+
+From the tag's `docs/persistence.md`; bcode uses its own data directory.
+
+```text
+~/Library/Application Support/gCode/          (override with GCODE_DATA_DIR)
+├── profiles.json            list of profiles, the one used last
+├── commit.json              commit message generation settings (mode 0600; the API key is in the Keychain, the file holds a reference)
+├── activity.log             only when `ws_activity::start` is called; the bug button's panel reads the log from memory instead
+├── logs/crash-<date>-<time>-<pid>.log   one report per crash (a panic), the newest 20 stay; see Crash reports
+├── launching                a launch in progress (the number of launches in a row that did not finish); see Safe start
+├── update-failed            the version an update installed that did not start (the previous app was put back); see updates.md
+├── secrets.json             names, categories, descriptions and file names of the secrets (contents are in the Keychain); shared by all profiles
+├── secret-files/<NAME>/<file>   private copies (mode 0600) of stored files, made when a terminal or the command line tool needs them
+├── environments.json        named sets of plain variables per project (see Environment profiles), shared by all profiles
+├── templates.json           saved project templates (folders to copy), shared by all profiles
+├── ssh_profiles.json        saved SSH connections (host, user, port, key file path; never a secret), shared by all profiles
+├── keybindings.json         the keys the user changed, shared by all profiles (see Keyboard shortcuts)
+├── notifications.json       the last 100 failures shown as notifications, shared by all profiles (see Notification history)
+├── window.json              window placement, shared by all profiles
+├── recent.json              files edited and projects opened last (with their profile), shared by all profiles; feeds the Dock menu
+├── index/<hash>.idx         per-project file index (binary; a cache)
+├── models.json                the models the installed assistants last reported, shown at once at the next start
+├── drafts/<id>.json         messages for new conversations that were not sent yet (mode 0600), each until it is sent, emptied or deleted
+├── relays/<id>/             the running assistant of a conversation (see Conversations); mode 0700
+├── edits/                   which conversation has which file, and who waits for it (see Conversations)
+├── attachments/<time>-<name>   copies of the pictures and videos attached in a message box, so that a sent message still shows them after the original is gone
+├── thumbnails/<hash>/<name>.png   still pictures of attached videos, made once by Quick Look (macOS)
+├── restore-points/<id>/     what a restore replaced, so it can be undone (see Backup archive)
+├── backup_state.json        when the last backup was made, its size and place, whether it has a password (never the password)
+├── backup_settings.json     the destination, schedule, retention and options of automatic backups (see backup.md)
+├── extensions.json          the extensions switched on (see Extensions); shared by all profiles
+├── projects.json            ┐
+├── accounts.json            ├─ the "default" profile keeps these directly here
+├── preferences.json         │
+├── trust.json               ┘  trusted projects and credential grants (mode 0600)
+├── editor-recovery/         private unsaved editor snapshots for the default profile
+├── local-history/           versions that saving replaced, default profile (see Local history)
+└── profiles/<id>/           another profile: its own projects.json, accounts.json, preferences.json, editor-recovery/
+```
+
+## Tests
+
+[parity-tests.md](parity-tests.md) lists all tests of the tag. A test is marked `[x]` when ported, or struck through with the
+reason when replaced or dropped.
