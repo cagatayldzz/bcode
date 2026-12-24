@@ -1,0 +1,110 @@
+namespace ws.devices
+
+// What is sent to the touch program, with a stand-in for it, and how its raw pictures are read.
+
+/// The device the tests name.
+const TOUCH_ID: str = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+
+test "touches share one session and an error is told" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let axe = Axe.with_program(link_fixture(dir.path(), "axe.sh", "axe.sh")?)
+        defer axe.close()
+        axe.down(TOUCH_ID, 1, 2)?
+        axe.up(TOUCH_ID, 3, 4)?
+        let refusal = try { axe.down(TOUCH_ID, 13, 2)?; "" } catch { Failed { message } => message.clone() }
+        assert refusal.ends_with("refused")
+        let sent = std.sys.Fs.read_text(dir.join("commands")?)?
+        assert sent == "touch -x 1 -y 2 --down\ntouch -x 3 -y 4 --up\ntouch -x 13 -y 2 --down\n"
+    }
+}
+
+test "a finger follows in order and is lifted when it goes away" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let size = Size { width: 100, height: 200 }
+        let device = Device.ios(Simctl.new(), TOUCH_ID, "", size, 3.0)
+        defer device.close()
+        device.use_touch(Axe.with_program(link_fixture(dir.path(), "axe.sh", "axe.sh")?))
+        let finger = Finger.new()
+        finger.touch(.Down, Place { across: 0.1, down: 0.1 }, size)
+        for step in 2..=9 {
+            let step_number: u32 = step.to_u32()
+            finger.touch(.Move, Place { across: step_number.to_f32() / 10.0, down: 0.1 }, size)
+        }
+        // The finger goes away while still down.
+        assert finger.release(mut device) is .None
+        let lines = std.text.lines(std.sys.Fs.read_text(dir.join("commands")?)?)
+        assert lines.len() == 3
+        assert lines[0] == "touch -x 10 -y 20 --down"
+        assert lines[1] == "touch -x 90 -y 20 --down"
+        assert lines[2] == "touch -x 90 -y 20 --up"
+    }
+}
+
+test "a raw picture loses the padding of its rows" {
+    // An iPhone 15: 393 by 852 points at three pixels a point.
+    let geometry = Geometry.of(393, 852, 3.0)
+    assert geometry.width == 589 && geometry.height == 1278 && geometry.stride() == 2368
+    let small = Geometry { width: 1, height: 2 }
+    let picture = std.bytes.Bytes.new()
+    for i in 0..small.bytes() {
+        let byte: u8 = if i < 4 { 1 } else if i >= 64 && i < 68 { 2 } else { 0 }
+        picture.push_byte(byte)
+    }
+    let plain = small.unpad(picture.view_of())
+    assert plain.len() == 8
+    for i in 0..8 {
+        let expected: u8 = if i < 4 { 1 } else { 2 }
+        assert plain[i] == expected
+    }
+}
+
+test "a large android screen is made smaller in the same shape" {
+    let config = "hw.lcd.density=420\nhw.lcd.height=2400\nhw.lcd.width = 1080\n"
+    assert smaller_screen(config) == .Some(Screen { width: 720, height: 1600, density: 280 })
+    assert smaller_screen("hw.lcd.width=720\nhw.lcd.height=1280\nhw.lcd.density=320\n") is .None
+}
+
+/// Plays the emulator's console: greets, then answers each line and keeps what it heard.
+fn play_console(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let caller = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move caller)
+    std.sys.Net.send(caller, std.bytes.of_str("Android Console: type 'help'\r\nOK\r\n").view_of())?
+    let heard = ""
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Net.recv(caller, mut chunk)? == 0 { break }
+        let said = std.text.from_utf8_lossy(chunk.view_of())
+        heard.push(said)
+        let answer = if said.starts_with("bad") { "KO: unknown command\r\n" } else { "OK\r\n" }
+        std.sys.Net.send(caller, std.bytes.of_str(answer).view_of())?
+    }
+    heard
+}
+
+/// Talks to the console as the app does and answers what a refused command said.
+fn talk(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let console = Console.connect(port, "word")?
+    defer console.close()
+    console.run("event mouse 1 2 0 1")?
+    try { console.run("bad")?; "" } catch { Failed { message } => message.clone() }
+}
+
+test "the emulator console is admitted once and says why it refuses" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let any_port = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+        let listener = std.sys.Net.listen(any_port, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let emulator = fork { try { play_console(listener)? } catch { std.sys.IoError { .. } => "" } }
+            let refusal = try { talk(port)? } catch { Failed { message } => message.clone() }
+            let heard = emulator.join_ok()
+            assert refusal == "unknown command"
+            assert heard == "auth word\nevent mouse 1 2 0 1\nbad\n"
+        }
+    }
+}

@@ -1,0 +1,355 @@
+namespace ws.devices
+
+// The part of an Android emulator the window shows and controls itself. The emulator runs without a
+// window of its own; its screen is read and touched through `adb`, with arguments fixed here.
+
+/// How long a virtual device may take to start.
+const BOOT_NS: u64 = 240000000000
+
+/// How long one question to `adb` may take.
+const ASK_NS: u64 = 20000000000
+
+/// The most bytes one answer of `adb` may have; a screenshot is the largest.
+const ADB_LIMIT: u64 = 67108864
+
+/// What the emulator is started without: a window, sound, the boot animation and cameras. None of
+/// them shows in the app's panel, and each costs time or power.
+const SLIM_ARGUMENTS: [str; 10] = [
+    "-no-window", "-no-audio", "-no-boot-anim", "-camera-back", "none", "-camera-front", "none",
+    "-gpu", "host", "-no-metrics",
+]
+
+/// The widest screen an emulator started here gets. A phone's full screen takes twice as long to
+/// picture and shows no more in the panel.
+const WIDTH: u32 = 720
+
+/// The snapshot that quick start loads and saves for the smaller screen, so that the one Android
+/// Studio uses is left alone.
+const SNAPSHOT: str = "panel"
+
+/// The Android SDK programs of this machine.
+pub struct Android {
+    adb: str
+    emulator: str
+    /// Where the virtual devices are defined; empty when that is unknown.
+    avd_home: str
+}
+
+/// The SDK under `ANDROID_HOME`, `ANDROID_SDK_ROOT` or the folder Android Studio uses; a failure
+/// says what is missing.
+pub fn Android.find() -> Android needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let root = variable("ANDROID_HOME")
+    if root.len() == 0 { root = variable("ANDROID_SDK_ROOT") }
+    if root.len() == 0 {
+        let home = variable("HOME")
+        if home.len() == 0 { fail refused("The Android SDK was not found.") }
+        root = std.path.join(home, "Library/Android/sdk")
+    }
+    let android = Android.at(std.path.join(root, "platform-tools/adb"), std.path.join(root, "emulator/emulator"), avd_home())
+    if !present(android.adb) || !present(android.emulator) {
+        fail refused("The Android SDK is not complete. Set up the Android Emulator from the device list.")
+    }
+    android
+}
+
+/// The tools at these places, with the virtual devices defined in `avd_home`.
+pub fn Android.at(adb: str, emulator: str, avd_home: str) -> Android {
+    Android { adb: adb.clone(), emulator: emulator.clone(), avd_home: avd_home.clone() }
+}
+
+/// Another handle to the same tools.
+fn Android.copied(android: Android) -> Android {
+    Android.at(android.adb, android.emulator, android.avd_home)
+}
+
+/// Where the virtual devices are defined, honouring Android's override variable.
+fn avd_home() -> str needs { std.sys.Env } {
+    let set = variable("ANDROID_AVD_HOME")
+    if set.len() > 0 { return set }
+    let home = variable("HOME")
+    if home.len() == 0 { return "" }
+    std.path.join(home, ".android/avd")
+}
+
+/// Runs `adb`, stopping it when asked to, and answers what it wrote. It is called many times a second
+/// for pictures, so only a slow or impossible run is written to the activity log.
+fn Android.adb_within(android: Android, arguments: Vec<str>, cancel: std.tasks.CancelSource) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let all: Vec<str> = []
+    for argument in arguments { all.push(argument.clone()) }
+    let invocation = ws.process.Invocation {
+        program: android.adb.clone(),
+        arguments: move all,
+        timeout_ns: ASK_NS,
+        limit: ADB_LIMIT,
+        label: "adb",
+        routine: true,
+        binary: true,
+    }
+    let output = try { launch(invocation, cancel)? } catch {
+        Failed { message } => fail refused("adb failed: $message")
+    }
+    if !output.success {
+        let detail = std.text.trim(output.stderr)
+        fail refused("adb failed: $detail")
+    }
+    output
+}
+
+/// Runs `adb` and answers what it wrote.
+fn Android.adb_run(android: Android, arguments: Vec<str>) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    android.adb_within(arguments, never)?
+}
+
+/// Runs `adb` and answers its text.
+fn Android.adb_text(android: Android, arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = android.adb_run(arguments)?
+    std.text.trim(output.stdout).clone()
+}
+
+/// Runs a command of the emulator's console: over the open connection, and through `adb` where that
+/// cannot be made.
+fn Android.console(android: Android, mut link: ConsoleLink, serial: str, command: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, ws.activity.Log } fails { Failed } {
+    if console_port(serial) is .Some(port) {
+        let held = link.take()
+        if move held is .Some(console) {
+            if console.port() == port { link.held.push_linear(move console) } else { console.close() }
+        }
+        if link.held.len_linear() == 0 {
+            let home = variable("HOME")
+            let token = if home.len() == 0 { "" } else { read_text(std.path.join(home, ".emulator_console_auth_token")) ?? "" }
+            let _connected: bool = try {
+                let console = Console.connect(port, std.text.trim(token))?
+                link.held.push_linear(move console)
+                true
+            } catch { Failed { .. } => false }
+        }
+        if link.take() is .Some(console) {
+            let problem: Option<str> = try {
+                console.run(command)?
+                .None
+            } catch { Failed { message } => .Some(message.clone()) }
+            // A connection that failed is made again next time.
+            if problem is .Some(message) {
+                console.close()
+                fail refused(message)
+            }
+            link.held.push_linear(move console)
+            return
+        }
+    }
+    let words: Vec<str> = ["-s", serial.clone(), "emu"]
+    for word in std.text.split(command, " ") { words.push(word.clone()) }
+    let _ = android.adb_run(words)?
+}
+
+/// The port of the console of the emulator with this serial.
+fn console_port(serial: str) -> Option<u16> {
+    let number = try { std.text.strip_prefix(serial, "emulator-")? } catch { std.NotFound { .. } => return .None }
+    try { .Some(std.num.parse_u16(number)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Runs a command on one device and answers its text.
+fn Android.shell(android: Android, serial: str, arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let words: Vec<str> = ["-s", serial.clone(), "shell"]
+    for argument in arguments { words.push(argument.clone()) }
+    android.adb_text(words)?
+}
+
+/// The serials of the emulators `adb` knows.
+fn Android.emulators(android: Android) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    let listing = try { android.adb_text(["devices"])? } catch { Failed { .. } => "" }
+    let found: Vec<str> = []
+    for line in std.text.lines(listing) {
+        let parts = std.text.split(line, "\t")
+        if parts.len() > 1 && parts[0].starts_with("emulator-") { found.push(parts[0].clone()) }
+    }
+    found
+}
+
+/// The virtual device an emulator runs.
+fn Android.name_of(android: Android, serial: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    try {
+        let answer = android.adb_text(["-s", serial.clone(), "emu", "avd", "name"])?
+        let lines = std.text.lines(answer)
+        if lines.len() == 0 { .None } else { .Some(std.text.trim(lines[0]).clone()) }
+    } catch { Failed { .. } => .None }
+}
+
+/// The serial of the running emulator of a virtual device.
+fn Android.serial_of(android: Android, name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    for serial in android.emulators() {
+        if android.name_of(serial) is .Some(found) && found == name { return .Some(serial.clone()) }
+    }
+    .None
+}
+
+/// Whether Android has finished starting.
+fn Android.booted(android: Android, serial: str, cancel: std.tasks.CancelSource) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    try {
+        let output = android.adb_within(["-s", serial.clone(), "shell", "getprop", "sys.boot_completed"], cancel)?
+        std.text.trim(output.stdout) == "1"
+    } catch { Failed { .. } => false }
+}
+
+/// Makes sure the virtual device runs and has booted, and answers its serial. An emulator that is
+/// already running is used as it is.
+pub fn Android.start(android: Android, name: str, cancel: std.tasks.CancelSource, progress: (str) -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.devices.Emulators } fails { Failed } {
+    let arguments: Vec<str> = []
+    for argument in SLIM_ARGUMENTS { arguments.push(argument.clone()) }
+    for argument in screen_arguments(android.avd_home, name) { arguments.push(argument.clone()) }
+    // Nobody sees an emulator without a window, so one that does not come up is ended.
+    let boot = Boot { arguments: move arguments, limit_ns: BOOT_NS, stop_when_late: true }
+    let .Some(serial) = android.boot(name, boot, cancel, progress)? else { fail refused("The Android SDK has no adb.") }
+    serial
+}
+
+/// A picture of the screen, as a PNG. The emulator's own console writes it on this computer, which is
+/// several times faster than having the device capture and send its screen.
+pub fn Android.frame(android: Android, mut link: ConsoleLink, serial: str, scratch: str) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, ws.activity.Log } fails { Failed } {
+    let folder = std.path.join(scratch, serial)
+    try { std.sys.Fs.make_dir_all(folder)? } catch {
+        std.sys.IoError { kind, path } => fail refused("Could not take a picture of the screen: ${std.sys.io(kind, path)}")
+    }
+    try { android.console(mut link, serial, "screenrecord screenshot $folder")? } catch {
+        Failed { message } => fail refused("Could not take a picture of the screen: $message")
+    }
+    // The console names the file after the time, so what is in the folder is the picture.
+    let picture: Vec<u8> = []
+    let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        let _read: bool = try { picture = std.sys.Fs.read(path)?; true } catch { std.sys.IoError { .. } => false }
+        discard(path)
+    }
+    if picture.len() == 0 { fail refused("The device gave no picture. It may have been turned off.") }
+    picture
+}
+
+/// Saves a picture of the screen, as a PNG, to `target`.
+pub fn Android.save_screenshot(android: Android, serial: str, target: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let output = android.adb_run(["-s", serial.clone(), "exec-out", "screencap", "-p"])?
+    try { std.sys.Fs.write(target, output.bytes.clone())? } catch {
+        std.sys.IoError { kind, path } => fail refused("Could not save the screenshot: ${std.sys.io(kind, path)}")
+    }
+}
+
+/// Puts the finger down on a point, moves it there or lifts it, in pixels. The console counts from
+/// the upright screen, so a turned device is touched by its own command.
+pub fn Android.touch(android: Android, mut link: ConsoleLink, serial: str, stroke: Stroke, x: u32, y: u32, turned: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, ws.activity.Log } fails { Failed } {
+    if turned {
+        let action = match stroke {
+            .Down => "DOWN"
+            .Move => "MOVE"
+            .Up => "UP"
+        }
+        let _ = android.shell(serial, ["input", "motionevent", action, "$x", "$y"])?
+        return
+    }
+    // Through the emulator's console, which is many times faster than asking the device to make a
+    // touch.
+    let state = if stroke == .Up { "0" } else { "1" }
+    android.console(mut link, serial, "event mouse $x $y 0 $state")?
+}
+
+/// Presses a key by Android's name for it, such as `KEYCODE_HOME`.
+pub fn Android.key(android: Android, serial: str, key: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let _ = android.shell(serial, ["input", "keyevent", key.clone()])?
+}
+
+/// Turns the device a quarter.
+pub fn Android.rotate(android: Android, serial: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let _ = android.adb_run(["-s", serial.clone(), "emu", "rotate"])?
+}
+
+/// The look the device has now.
+pub fn Android.appearance(android: Android, serial: str) -> Appearance needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let answer = android.shell(serial, ["cmd", "uimode", "night"])?
+    if answer.ends_with("yes") { .Dark } else { .Light }
+}
+
+/// Gives the device a look.
+pub fn Android.set_appearance(android: Android, serial: str, look: Appearance) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let night = if look == .Dark { "yes" } else { "no" }
+    let _ = android.shell(serial, ["cmd", "uimode", "night", night])?
+}
+
+/// Gives the device a size of text.
+pub fn Android.set_text_size(android: Android, serial: str, size: TextSize) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let scale = match size {
+        .Small => "0.85"
+        .Default => "1.0"
+        .Large => "1.15"
+        .ExtraLarge => "1.3"
+    }
+    let _ = android.shell(serial, ["settings", "put", "system", "font_scale", scale])?
+}
+
+/// Turns the device off and waits until it is gone.
+pub fn Android.shutdown(android: Android, serial: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    android.stop(serial, never)?
+}
+
+/// What gives the emulator a smaller screen of the same shape and size in dots, from the virtual
+/// device's settings. Nothing is written to the device: the screen is its own again when it is
+/// started elsewhere.
+fn screen_arguments(avd_home: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let config = if avd_home.len() == 0 { "" } else { read_text(std.path.join(avd_home, "$name.avd/config.ini")) ?? "" }
+    // A snapshot of its own in every case: the one the device is quick started from elsewhere is
+    // neither loaded nor replaced.
+    let arguments: Vec<str> = ["-snapshot", SNAPSHOT]
+    if smaller_screen(config) is .Some(screen) {
+        arguments.push("-skin")
+        arguments.push("${screen.width}x${screen.height}")
+        arguments.push("-prop")
+        arguments.push("qemu.sf.lcd_density=${screen.density}")
+    }
+    arguments
+}
+
+/// A screen to start a virtual device with.
+@derive(Copy, std.Eq, std.Show)
+pub struct Screen { pub width: u32, pub height: u32, pub density: u32 }
+
+/// The number a virtual device's settings give for `key`.
+fn setting(config: str, key: str) -> Option<u32> {
+    for line in std.text.lines(config) {
+        let parts = std.text.split(line, "=")
+        if parts.len() < 2 || std.text.trim(parts[0]) != key { continue }
+        return try { .Some(std.num.parse_u32(std.text.trim(parts[1]))?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+    }
+    .None
+}
+
+/// The screen to start a virtual device with: its own shape, at most `WIDTH` wide. `.None` for one
+/// that is that small already, or whose settings do not say.
+pub fn smaller_screen(config: str) -> Option<Screen> {
+    let .Some(width) = setting(config, "hw.lcd.width") else { return .None }
+    let .Some(height) = setting(config, "hw.lcd.height") else { return .None }
+    let .Some(density) = setting(config, "hw.lcd.density") else { return .None }
+    if width <= WIDTH || height < width { return .None }
+    let tall = height.to_u64() * WIDTH.to_u64() / width.to_u64()
+    let dots = density.to_u64() * WIDTH.to_u64() / width.to_u64()
+    // The emulator wants an even height.
+    .Some(Screen { width: WIDTH, height: (tall - tall % 2).to_u32(), density: dots.to_u32() })
+}
+
+/// A name of a virtual device as the SDK writes them; anything else could be read as an option.
+fn check_name(name: str) fails { Failed } {
+    let good = name.len() > 0 && !name.starts_with("-")
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !letter && c != 95 && c != 45 && c != 46 { good = false }
+    }
+    if !good { fail refused("This is not the name of a virtual device.") }
+}

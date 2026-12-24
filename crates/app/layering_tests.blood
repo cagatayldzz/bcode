@@ -1,10 +1,10 @@
 namespace ws.app
 
 /// The workspace packages a manifest may name. A new package gets a row here and in `may_depend`.
-const PACKAGES: [str; 17] = ["crates/activity", "crates/syntax", "crates/index", "crates/crypto", "crates/process", "crates/version", "crates/product", "crates/app", "apps/desktop", "tools/genproduct", "crates/git", "crates/language", "crates/terminal", "crates/storage", "crates/http", "crates/keychain", "crates/commitgen"]
+const PACKAGES: [str; 19] = ["crates/activity", "crates/syntax", "crates/index", "crates/crypto", "crates/process", "crates/version", "crates/product", "crates/app", "apps/desktop", "tools/genproduct", "crates/git", "crates/language", "crates/terminal", "crates/storage", "crates/http", "crates/keychain", "crates/commitgen", "crates/devices", "crates/disk"]
 
 /// The packages that may declare native code. Each is reviewed by the rules in `docs/decisions/crypto.md`.
-const FFI_PACKAGES: [str; 6] = ["crates/crypto", "crates/syntax", "crates/index", "crates/terminal", "crates/http", "crates/keychain"]
+const FFI_PACKAGES: [str; 7] = ["crates/crypto", "crates/syntax", "crates/index", "crates/terminal", "crates/http", "crates/keychain", "crates/disk"]
 
 /// Whether `folder` is one of `FFI_PACKAGES`.
 fn may_use_ffi(folder: str) -> bool {
@@ -30,6 +30,8 @@ fn may_depend(folder: str, dep: str) -> bool {
         "crates/terminal" => dep == "ws.activity" || dep == "ws.process" || dep == "ws.product"
         "crates/version" => false
         "crates/storage" => dep == "ws.activity" || dep == "ws.crypto" || dep == "ws.product"
+        "crates/devices" => dep == "ws.activity" || dep == "ws.process"
+        "crates/disk" => dep == "ws.activity" || dep == "ws.git" || dep == "ws.process"
         "crates/product" => false
         "crates/app" => dep == "ws.product"
         "apps/desktop" => dep == "ws.app"

@@ -1,0 +1,203 @@
+namespace ws.devices
+
+// Touches for an iOS simulator. `simctl` cannot send them, so they go through AXe
+// (https://github.com/cameroncooke/AXe), a program of its own that the user installs; without it the
+// screen is only shown. AXe takes one input command at a time, so one `serve` session stays open for
+// a device and the touches wait their turn in it.
+
+/// How long one command may take to be answered, the start of a session included.
+const REPLY_NS: u64 = 20000000000
+
+/// A running `axe serve` for one device.
+linear struct AxeSession {
+    id: str
+    child: std.sys.IoChild
+    /// What the program wrote that was not yet read as a line.
+    pending: str = ""
+}
+
+/// Stops the program.
+fn AxeSession.close(move session: AxeSession) needs { std.sys.Process } {
+    let AxeSession { child, .. } = move session
+    child.abort()
+}
+
+/// The next line of the program's answers.
+fn AxeSession.line(mut session: AxeSession) -> Option<str> needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        let lines = std.text.split(session.pending, "\n")
+        if lines.len() > 1 {
+            let first = lines[0].clone()
+            let rest = session.pending[(first.len() + 1)..session.pending.len()].clone()
+            session.pending = rest
+            return .Some(first)
+        }
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= REPLY_NS { return .None }
+        let chunk = std.bytes.Bytes.new()
+        let got: u64 = try { session.child.read_stdout_within(mut chunk, REPLY_NS - elapsed)? } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0 { return .None }
+        session.pending.push(std.text.from_utf8_lossy(chunk.view_of()))
+    }
+}
+
+/// Sends one command and reads its answer.
+fn AxeSession.ask(mut session: AxeSession, command: str) -> str needs { std.sys.Clock } fails { Failed } {
+    let line = std.bytes.of_str("$command\n")
+    try { session.child.write_all(line.view_of())? } catch {
+        std.sys.IoError { kind, path } => fail refused("AXe stopped: ${std.sys.io(kind, path)}")
+    }
+    let .Some(answer) = session.line() else { fail refused("AXe did not answer.") }
+    answer
+}
+
+/// Starts a session and waits until it says it is ready.
+fn AxeSession.start(program: str, id: str) -> AxeSession needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    let command = std.sys.command(program)
+    for argument in ["serve", "--udid", id.clone()] { std.sys.arg(mut command, argument) }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, path } => fail refused("Could not start AXe: ${std.sys.io(kind, path)}")
+    }
+    let session = AxeSession { id: id.clone(), child: move child }
+    if session.line() is .None {
+        session.close()
+        fail refused("AXe did not get ready. Is the simulator running?")
+    }
+    session
+}
+
+/// The AXe program of this machine, with its open session.
+pub linear struct Axe {
+    program: str
+    /// The open session, at most one, so that two touches never run at once.
+    session: Vec<AxeSession>
+}
+
+/// AXe run as `program`; tests give a stand-in.
+pub fn Axe.with_program(program: str) -> Axe {
+    Axe { program: program.clone(), session: std.Vec.new_linear<AxeSession>() }
+}
+
+/// AXe where Homebrew or the shell's `PATH` has it; `.None` while it is not installed.
+pub fn Axe.find() -> Option<Axe> needs { std.sys.Env, std.sys.Fs } {
+    // An app started from the Dock does not inherit the shell's PATH, so the usual install folders
+    // are looked at as well.
+    let path = variable("PATH")
+    let folders = std.text.split(path, ":")
+    folders.push("/opt/homebrew/bin")
+    folders.push("/usr/local/bin")
+    for folder in folders {
+        if folder.len() == 0 { continue }
+        let program = std.path.join(folder, "axe")
+        if present(program) { return .Some(Axe.with_program(program)) }
+    }
+    .None
+}
+
+/// Stops the session.
+pub fn Axe.close(move axe: Axe) needs { std.sys.Process } {
+    let Axe { session, .. } = move axe
+    session.drain_with { move open => open.close() }
+}
+
+/// Where the program is.
+pub fn Axe.program(axe: Axe) -> str { axe.program.clone() }
+
+/// The size of a device's screen in points and the pixels in a point.
+@derive(Copy, std.Eq)
+pub struct ScreenSize { pub width: u32, pub height: u32, pub scale: f32 }
+
+/// A screen length a device can plausibly have.
+fn screen_length(screen: std.json.Value, name: str) -> Option<u32> {
+    let .Some(value) = screen.get_view(name) else { return .None }
+    let .Some(length) = value.as_u64() else { return .None }
+    if length < 1 || length > 4000 { return .None }
+    .Some(length.to_u32())
+}
+
+/// The screen in AXe's answer about a device's displays.
+fn screen_of(answer: std.json.Value) -> Option<ScreenSize> {
+    let .Some(data) = answer.get_view("data") else { return .None }
+    let .Some(result) = data.get_view("result") else { return .None }
+    let .Some(screen) = result.get_view("activeScreen") else { return .None }
+    let .Some(width) = screen_length(screen, "width") else { return .None }
+    let .Some(height) = screen_length(screen, "height") else { return .None }
+    let .Some(value) = screen.get_view("scale") else { return .None }
+    let .Some(scale) = value.as_f64() else { return .None }
+    if scale < 1.0 || scale > 4.0 { return .None }
+    .Some(ScreenSize { width, height, scale: scale.to_f32() })
+}
+
+/// The size of the device's screen.
+pub fn Axe.screen(axe: Axe, id: str) -> Option<ScreenSize> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    try {
+        check_id(id)?
+        let invocation = ws.process.Invocation { program: axe.program.clone(), arguments: ["--output", "json", "displays", "--udid", id.clone()], timeout_ns: REPLY_NS }
+        let output = launch(invocation, never)?
+        screen_of(parsed(output.stdout, "Could not read the screen")?)
+    } catch { Failed { .. } => .None }
+}
+
+/// The open session, taken out of the list.
+fn Axe.take(mut axe: Axe) -> Option<AxeSession> {
+    try { .Some(axe.session.pop_linear()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// What one answer line of a session says: fine, or why not.
+fn reply(line: str) fails { Failed } {
+    let answer = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => fail refused(line) }
+    if answer.get_view("didError") is .Some(failed) {
+        if failed.as_bool() is .Some(value) && !value { return }
+    }
+    if answer.get_view("error") is .Some(error) {
+        if error.as_str() is .Some(text) { fail refused(text) }
+    }
+    fail refused(line)
+}
+
+/// Runs one command on a device, in the open session; a session that broke is replaced at the next
+/// command.
+fn Axe.run(mut axe: Axe, id: str, command: str, doing: str) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    check_id(id)?
+    if axe.take() is .Some(open) {
+        if open.id == id { axe.session.push_linear(move open) } else { open.close() }
+    }
+    if axe.session.len_linear() == 0 {
+        try {
+            let started = AxeSession.start(axe.program, id)?
+            axe.session.push_linear(move started)
+        } catch { Failed { message } => fail refused("$doing: $message") }
+    }
+    if axe.take() is .Some(session) {
+        let line: Option<str> = .None
+        let problem = ""
+        try { line = .Some(session.ask(command)?) } catch { Failed { message } => problem = message.clone() }
+        let .Some(answer) = line else {
+            session.close()
+            fail refused("$doing: $problem")
+        }
+        axe.session.push_linear(move session)
+        try { reply(answer)? } catch { Failed { message } => fail refused("$doing: $message") }
+    }
+}
+
+/// Puts a finger on a point, in the device's points; a finger that is down already moves there.
+pub fn Axe.down(mut axe: Axe, id: str, x: u32, y: u32) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    axe.run(id, "touch -x $x -y $y --down", "Could not touch the device")?
+}
+
+/// Lifts the finger at a point.
+pub fn Axe.up(mut axe: Axe, id: str, x: u32, y: u32) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    axe.run(id, "touch -x $x -y $y --up", "Could not touch the device")?
+}
+
+/// Presses the home button.
+pub fn Axe.home(mut axe: Axe, id: str) needs { std.sys.Process, std.sys.Clock } fails { Failed } {
+    axe.run(id, "button home", "Could not press Home")?
+}

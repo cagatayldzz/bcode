@@ -1,0 +1,291 @@
+namespace ws.devices
+
+// One device the window shows, iOS or Android, behind the same calls. Positions are given as a place
+// in its picture, from 0 to 1 across and down, with the size of that picture.
+
+/// What the id of an Android virtual device starts with, to tell it from the UDID of an iOS
+/// simulator.
+pub const ANDROID_PREFIX: str = "android:"
+
+/// What is answered to a touch that cannot be sent.
+const NO_TOUCH: str = "Install AXe to touch the simulator."
+
+/// A picture of a screen.
+pub enum Picture {
+    Jpeg(Vec<u8>)
+    Png(Vec<u8>)
+    /// Raw pixels, four bytes each, of the live stream; `number` changes when the picture does.
+    Bgra { number: u64, width: u32, height: u32, pixels: Vec<u8> }
+}
+
+/// Where a finger is in a picture: across and down, each from 0 to 1.
+@derive(Copy, std.Eq)
+pub struct Place { pub across: f32, pub down: f32 }
+
+/// The size of a picture in its own pixels.
+@derive(Copy, std.Eq)
+pub struct Size { pub width: u32, pub height: u32 }
+
+/// What a finger does at one moment.
+@derive(Copy, std.Eq, std.Show)
+pub enum Stroke { Down, Move, Up }
+
+/// Which of the two kinds a device is, with the tool that reaches it.
+enum Kind {
+    Ios { tool: Simctl, id: str }
+    Android { tool: Android, serial: str }
+}
+
+/// A running device and the tools that reach it. `close` lets go of them.
+pub linear struct Device {
+    kind: Kind
+    /// Where `device_menu.applescript` lies.
+    menu_script: str
+    /// The size of an iOS screen in points, and the pixels in a point.
+    points: Size
+    scale: f32
+    /// What sends touches to an iOS device; empty while it is not installed.
+    axe: Vec<Axe>
+    /// The live picture the touch program gives; without it screenshots are taken one by one, which
+    /// is much slower.
+    stream: Vec<Stream>
+    /// The console of an Android emulator.
+    link: ConsoleLink
+}
+
+/// A device without a touch program or a stream.
+fn Device.bare(move kind: Kind, menu_script: str, points: Size, scale: f32) -> Device {
+    Device {
+        kind: move kind,
+        menu_script: menu_script.clone(),
+        points,
+        scale,
+        axe: std.Vec.new_linear<Axe>(),
+        stream: std.Vec.new_linear<Stream>(),
+        link: ConsoleLink.new(),
+    }
+}
+
+/// A simulator that is already up, with its screen's size and, when given, its touch program.
+pub fn Device.ios(tool: Simctl, id: str, menu_script: str, points: Size, scale: f32) -> Device {
+    Device.bare(.Ios { tool: Simctl.with_program(tool.program), id: id.clone() }, menu_script, points, scale)
+}
+
+/// Gives an iOS device its touch program.
+pub fn Device.use_touch(mut device: Device, move axe: Axe) needs { std.sys.Process } {
+    if device.take_axe() is .Some(old) { old.close() }
+    device.axe.push_linear(move axe)
+}
+
+/// The touch program, taken out of the device.
+fn Device.take_axe(mut device: Device) -> Option<Axe> {
+    try { .Some(device.axe.pop_linear()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// The stream, taken out of the device.
+fn Device.take_stream(mut device: Device) -> Option<Stream> {
+    try { .Some(device.stream.pop_linear()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Starts the device `id` names and waits until its screen can be taken. The owner of a simulator
+/// then calls `slim` in the background, while the screen already shows.
+pub fn Device.open(id: str, menu_script: str, cancel: std.tasks.CancelSource, progress: (str) -> ()) -> Device needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.devices.Emulators } fails { Failed } {
+    if id.starts_with(ANDROID_PREFIX) {
+        let name = id[ANDROID_PREFIX.len()..id.len()].clone()
+        let tool = Android.find()?
+        let serial = tool.start(name, cancel, progress)?
+        return Device.bare(.Android { tool: tool.copied(), serial }, menu_script, Size { width: 0, height: 0 }, 1.0)
+    }
+    let tool = Simctl.new()
+    tool.boot(id, cancel, progress)?
+    let usual: f32 = 3.0
+    let scale = try { tool.scale(id)? } catch { Failed { .. } => usual }
+    let device = Device.ios(tool, id, menu_script, Size { width: 0, height: 0 }, scale)
+    device.find_touch()
+    device
+}
+
+/// Lets go of the touch program, the stream and the console. The device keeps running.
+pub fn Device.close(move device: Device) needs { std.sys.Process, std.sys.Net } {
+    let Device { axe, stream, link, .. } = move device
+    axe.drain_with { move open => open.close() }
+    stream.drain_with { move open => open.close() }
+    link.close()
+}
+
+/// Whether it is an Android device.
+pub fn Device.is_android(device: Device) -> bool {
+    match device.kind {
+        .Android { .. } => true
+        .Ios { .. } => false
+    }
+}
+
+/// Whether touches can be sent to it.
+pub fn Device.touchable(device: Device) -> bool {
+    device.is_android() || device.axe.len_linear() > 0
+}
+
+/// Stops the services a simulator does not need; nothing for Android.
+pub fn Device.slim(device: Device) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { tool, id } => tool.slim(id)?
+        .Android { .. } => {}
+    }
+}
+
+/// Looks for the touch program, at the start and again after it was installed.
+pub fn Device.find_touch(mut device: Device) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } {
+    let id = match device.kind {
+        .Ios { id, .. } => id.clone()
+        .Android { .. } => return
+    }
+    if device.take_axe() is .Some(old) { old.close() }
+    let .Some(axe) = Axe.find() else { return }
+    // The program tells the size of the screen, which the places of touches and the live picture are
+    // counted by.
+    if axe.screen(id) is .Some(screen) {
+        device.points = Size { width: screen.width, height: screen.height }
+        device.scale = screen.scale
+        if device.take_stream() is .Some(old) { old.close() }
+        if Stream.start(axe.program(), id, Geometry.of(screen.width, screen.height, screen.scale)) is .Some(stream) {
+            device.stream.push_linear(move stream)
+        }
+    }
+    device.axe.push_linear(move axe)
+}
+
+/// The newest picture of the live stream, if it gave one.
+fn Device.streamed(mut device: Device) -> Option<Picture> {
+    let .Some(stream) = device.take_stream() else { return .None }
+    stream.pump()
+    let picture: Option<Picture> = .None
+    if stream.latest_number() is .Some(number) {
+        let shape = stream.geometry()
+        picture = .Some(.Bgra { number, width: shape.width, height: shape.height, pixels: stream.latest_pixels() })
+    }
+    device.stream.push_linear(move stream)
+    picture
+}
+
+/// A picture of the screen.
+pub fn Device.frame(mut device: Device, scratch: str) -> Picture needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, ws.activity.Log } fails { Failed } {
+    if device.streamed() is .Some(picture) { return picture }
+    match device.kind {
+        .Ios { tool, id } => .Jpeg(tool.frame(id, scratch)?)
+        .Android { tool, serial } => .Png(tool.frame(mut device.link, serial, scratch)?)
+    }
+}
+
+/// The point of a screen of `size` that a place is.
+fn point_of(at: Place, size: Size) -> Size {
+    let across = std.num.clamp(at.across, 0.0, 1.0)
+    let down = std.num.clamp(at.down, 0.0, 1.0)
+    Size { width: (across * size.width.to_f32() + 0.5).to_u32(), height: (down * size.height.to_f32() + 0.5).to_u32() }
+}
+
+/// Puts a finger down on a place, moves it there or lifts it, so that the device follows the pointer
+/// while it is held.
+pub fn Device.touch(mut device: Device, stroke: Stroke, at: Place, size: Size) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { id, .. } => {
+            let point = point_of(at, device.points)
+            let .Some(axe) = device.take_axe() else { fail refused(NO_TOUCH) }
+            let problem: Option<str> = try {
+                if stroke == .Up { axe.up(id, point.width, point.height)? } else { axe.down(id, point.width, point.height)? }
+                .None
+            } catch { Failed { message } => .Some(message.clone()) }
+            device.axe.push_linear(move axe)
+            if problem is .Some(message) { fail refused(message) }
+        }
+        .Android { tool, serial } => {
+            let point = point_of(at, size)
+            tool.touch(mut device.link, serial, stroke, point.width, point.height, size.width > size.height)?
+        }
+    }
+}
+
+/// Goes to the home screen.
+pub fn Device.home(mut device: Device) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { id, .. } => {
+            // Without the touch program the simulator's own menu is used, which shows its
+            // application.
+            let .Some(axe) = device.take_axe() else {
+                press(device.menu_script, .Home)?
+                return
+            }
+            let problem: Option<str> = try {
+                axe.home(id)?
+                .None
+            } catch { Failed { message } => .Some(message.clone()) }
+            device.axe.push_linear(move axe)
+            if problem is .Some(message) { fail refused(message) }
+        }
+        .Android { tool, serial } => tool.key(serial, "KEYCODE_HOME")?
+    }
+}
+
+/// Presses one of Android's navigation keys; an iOS device has none.
+pub fn Device.android_key(device: Device, key: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Android { tool, serial } => tool.key(serial, key)?
+        .Ios { .. } => {}
+    }
+}
+
+/// Turns the device a quarter.
+pub fn Device.rotate(device: Device) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { .. } => press(device.menu_script, .RotateLeft)?
+        .Android { tool, serial } => tool.rotate(serial)?
+    }
+}
+
+/// The look the device has now.
+pub fn Device.appearance(device: Device) -> Appearance needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { tool, id } => tool.appearance(id)?
+        .Android { tool, serial } => tool.appearance(serial)?
+    }
+}
+
+/// Gives the device a look.
+pub fn Device.set_appearance(device: Device, look: Appearance) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { tool, id } => tool.set_appearance(id, look)?
+        .Android { tool, serial } => tool.set_appearance(serial, look)?
+    }
+}
+
+/// The size of text the device has now; the default where it cannot be read.
+pub fn Device.text_size(device: Device) -> TextSize needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { tool, id } => tool.text_size(id)?
+        .Android { .. } => .Default
+    }
+}
+
+/// Gives the device a size of text.
+pub fn Device.set_text_size(device: Device, size: TextSize) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { tool, id } => tool.set_text_size(id, size)?
+        .Android { tool, serial } => tool.set_text_size(serial, size)?
+    }
+}
+
+/// Saves a picture of the screen as a PNG.
+pub fn Device.save_screenshot(device: Device, target: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { tool, id } => tool.save_screenshot(id, target)?
+        .Android { tool, serial } => tool.save_screenshot(serial, target)?
+    }
+}
+
+/// Turns the device off.
+pub fn Device.shutdown(device: Device) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    match device.kind {
+        .Ios { tool, id } => tool.shutdown(id)?
+        .Android { tool, serial } => tool.shutdown(serial)?
+    }
+}

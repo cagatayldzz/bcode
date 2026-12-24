@@ -1,0 +1,7 @@
+/// `ws.devices`: the screens and controls of iOS simulators and Android emulators.
+Package {
+    name: "ws.devices"
+    version: "0.1.0"
+    deps: [Dep { name: "ws.activity" }, Dep { name: "ws.process" }]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler]
+}

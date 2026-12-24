@@ -1,0 +1,45 @@
+namespace ws.devices
+
+/// What a stopped operation reports.
+pub const CANCELLED: str = ws.process.CANCELLED
+
+/// Why something on a device failed, as a sentence for the user.
+pub struct Failed { pub message: str }
+
+/// The failure carrying `message`.
+fn refused(message: str) -> Failed { Failed { message: message.clone() } }
+
+/// What a tool that ran to its end left behind, or a failure that says why it did not run.
+fn launch(invocation: ws.process.Invocation, cancel: std.tasks.CancelSource) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    try { ws.process.run_cancellable(invocation, cancel)? } catch {
+        ws.process.Failure.NotStarted { reason } => fail refused(reason)
+        ws.process.Failure.TimedOut { limit_ns } => {
+            let seconds = limit_ns / 1000000000
+            fail refused("It did not answer within $seconds seconds.")
+        }
+        ws.process.Failure.Cancelled => fail refused(CANCELLED)
+    }
+}
+
+/// A variable of the environment, empty when it is not set.
+fn variable(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+/// Whether something is at `path`; a path that cannot be looked at counts as absent.
+fn present(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The text of the file at `path`, or `.None` when it cannot be read.
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Removes a file that was only needed for a moment; one that is already gone is not a problem.
+fn discard(path: str) needs { std.sys.Fs } {
+    let _gone: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}

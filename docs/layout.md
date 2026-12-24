@@ -10,6 +10,8 @@ crates/index        ws.index: project file index and watcher, fuzzy ranking, sea
 crates/git          ws.git: repository reads through the git program (status, diff, history, graph, search)
 crates/language     ws.language: language server client, workspace edits, formatters
 crates/terminal     ws.terminal: shell sessions (PTY, emulation), key and mouse encoding, project scripts
+crates/devices      ws.devices: iOS simulators and Android emulators (pictures, touches, look, power)
+crates/disk         ws.disk: disk usage of projects and cleaning of generated folders
 crates/version      ws.version: release version comparison
 crates/crypto       ws.crypto: Argon2id, XChaCha20-Poly1305, Ed25519 (vendored C, FFI)
 crates/storage      ws.storage: what is kept on disk (profiles, projects, preferences, trust, recovery)

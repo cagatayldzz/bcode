@@ -1,0 +1,96 @@
+namespace ws.devices
+
+// Starting and stopping Android virtual devices, against stand-ins for the emulator and `adb`.
+
+/// An SDK folder with the given stand-ins.
+fn sdk(folder: str, emulator: str) -> Android needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed, std.sys.IoError } {
+    let program = link_fixture(folder, emulator, "emulator")?
+    let adb = link_fixture(folder, "adb-devices.sh", "adb")?
+    Android.at(adb, program, std.path.join(folder, "avd"))
+}
+
+/// A start with a short time limit.
+fn short_boot() -> Boot { Boot { arguments: [], limit_ns: 20000000000, stop_when_late: true } }
+
+/// Ignores the stages of a start.
+fn quiet(step: str) {}
+
+test "a failed start tells the emulators reason" {
+    provide { ws.activity.Log.Null, ws.devices.Emulators.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let android = sdk(dir.path(), "emulator-fails.sh")?
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        let error = try { let _ = android.boot("Broken", short_boot(), never) { step => quiet(step) }?; "" } catch {
+            Failed { message } => message.clone()
+        }
+        assert std.text.contains(error, "The disk image is missing.")
+        assert !std.text.contains(error, "INFO")
+    }
+}
+
+test "a running device is used and not started again" {
+    provide { ws.activity.Log.Null, ws.devices.Emulators.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let android = sdk(dir.path(), "emulator-waits.sh")?
+        std.sys.write_text(dir.join("name")?, "Running\n")?
+        let steps: Vec<str> = []
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        let serial = android.boot("Running", short_boot(), never) { step => steps.push(step.clone()) }?
+        assert serial == .Some("emulator-5554")
+        assert !present(dir.join("emulator.started")?)
+        assert std.text.contains(steps[0], "already running")
+    }
+}
+
+/// An emulator that only holds its lock is on its way up: `adb` does not know it yet.
+test "a device that holds its lock is running" {
+    provide { ws.activity.Log.Null, ws.devices.Emulators.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let android = sdk(dir.path(), "emulator-waits.sh")?
+        let avd = dir.join("avd/Locked.avd")?
+        std.sys.Fs.make_dir_all(avd)?
+        let lock = std.path.join(avd, "hardware-qemu.ini.lock")
+        std.sys.write_text(lock, "${std.sys.Process.pid()}")?
+        assert android.is_running("Locked")
+        // A lock left by a process that is gone says nothing.
+        std.sys.write_text(lock, "999999999")?
+        assert !android.is_running("Locked")
+    }
+}
+
+test "a cancelled start ends the emulator it launched" {
+    provide { ws.activity.Log.Null, ws.devices.Emulators.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let android = sdk(dir.path(), "emulator-waits.sh")?
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let error = try { let _ = android.boot("Cancelled", short_boot(), cancel) { _step => cancel.cancel() }?; "" } catch {
+            Failed { message } => message.clone()
+        }
+        assert error == CANCELLED
+        assert !android.is_running("Cancelled")
+    }
+}
+
+test "stopping waits until the device is gone" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let android = sdk(dir.path(), "emulator-waits.sh")?
+        std.sys.write_text(dir.join("name")?, "Stopped\n")?
+        let running = android.running_names()
+        assert running.len() == 1 && running[0] == "Stopped"
+        let never = std.tasks.CancelSource.new()
+        defer never.close()
+        android.stop_named("Stopped", never)?
+        assert android.running_names().len() == 0
+        let again = try { android.stop_named("Stopped", never)?; true } catch { Failed { .. } => false }
+        assert !again
+    }
+}

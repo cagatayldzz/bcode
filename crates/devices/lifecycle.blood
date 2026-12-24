@@ -1,0 +1,276 @@
+namespace ws.devices
+
+// Starting and stopping Android virtual devices: a device that runs already is used as it is, a start
+// reports how far it is and why it failed, only an emulator started here is ever ended by a start
+// that is given up, and nothing about the device is written.
+
+/// How long a device may take to turn off.
+const STOP_NS: u64 = 60000000000
+
+/// How often a starting or stopping device is looked at.
+const BOOT_POLL_NS: u64 = 500000000
+
+/// The most lines of the emulator's messages that are told as the reason of a failure.
+const REASON_LINES: u64 = 3
+
+/// How much of the end of the emulator's messages is read for that reason.
+const REASON_BYTES: u64 = 16384
+
+/// How one start goes.
+pub struct Boot {
+    /// The arguments after `-avd <name>`.
+    pub arguments: Vec<str>
+    /// How long the device may take to be ready.
+    pub limit_ns: u64
+    /// Whether an emulator started here is ended when it is not ready in time.
+    pub stop_when_late: bool
+}
+
+/// Whether the virtual device runs or is on its way up, also when it was started elsewhere.
+pub fn Android.is_running(android: Android, name: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.devices.Emulators } {
+    launched_here(name) || android.serial_of(name) is .Some(_) || android.locked(name)
+}
+
+/// Whether an emulator started here still runs; one that ended is taken off the list.
+fn launched_here(name: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.devices.Emulators } {
+    let .Some(launched) = ws.devices.Emulators.launched(name) else { return false }
+    if alive(launched.process) { return true }
+    forget_launched(name, launched.process, launched.log)
+    false
+}
+
+/// Takes an emulator that ended off the list, with its messages.
+fn forget_launched(name: str, process: u32, log: str) needs { std.sys.Fs, ws.devices.Emulators } {
+    if ws.devices.Emulators.forget(name, process) { discard(log) }
+}
+
+/// The names of the virtual devices whose emulators answer.
+pub fn Android.running_names(android: Android) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    let names: Vec<str> = []
+    for serial in android.emulators() {
+        if android.name_of(serial) is .Some(name) { names.push(name) }
+    }
+    names
+}
+
+/// The number written among other characters in a lock file.
+fn digits_of(text: str) -> Option<u32> {
+    let digits = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 { digits.push_byte(c) }
+    }
+    try { .Some(std.num.parse_u32(std.text.from_utf8_lossy(digits.view_of()))?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Whether an emulator holds the device's lock: one that was just started is not known to `adb` yet,
+/// but has written it. A lock left behind by an emulator that crashed names a process that is gone.
+fn Android.locked(android: Android, name: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } {
+    if android.avd_home.len() == 0 { return false }
+    let lock = std.path.join(android.avd_home, "$name.avd/hardware-qemu.ini.lock")
+    let text = read_text(lock) ?? read_text(std.path.join(lock, "pid")) ?? ""
+    if digits_of(text) is .Some(process) { alive(process) } else { false }
+}
+
+/// Whether a process with this id runs. One that ended and was not collected yet does not.
+fn alive(process: u32) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    let invocation = ws.process.Invocation { program: "ps", arguments: ["-o", "stat=", "-p", "$process"], timeout_ns: ASK_NS, routine: true, label: "Look for a process" }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    try {
+        let output = launch(invocation, never)?
+        let state = std.text.trim(output.stdout)
+        output.success && state.len > 0 && !std.text.starts_with(state, "Z")
+    } catch { Failed { .. } => false }
+}
+
+/// The lines of the emulator's messages that say what went wrong: its errors, or else its last words.
+fn reason_in(log: str) -> str needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(log)? } catch { std.sys.IoError { .. } => [] }
+    // Only the end matters, and a long run writes a lot.
+    let from = if bytes.len() > REASON_BYTES { bytes.len() - REASON_BYTES } else { 0 }
+    let text = std.text.from_utf8_lossy(bytes.view_of()[from..bytes.len()])
+    let lines: Vec<str> = []
+    let errors: Vec<str> = []
+    for line in std.text.lines(text) {
+        let said = std.text.trim(line)
+        if said.len == 0 { continue }
+        lines.push(said.clone())
+        for mark in ["ERROR", "FATAL", "PANIC", "error:"] {
+            if std.text.contains(said, mark) {
+                errors.push(said.clone())
+                break
+            }
+        }
+    }
+    let told = if errors.len() == 0 { move lines } else { move errors }
+    let first = if told.len() > REASON_LINES { told.len() - REASON_LINES } else { 0 }
+    let last: Vec<str> = []
+    for i in first..told.len() { last.push(told[i].clone()) }
+    std.text.join(last, " ")
+}
+
+/// Launches the emulator of a device. Its messages go to a file, so that a failure can say why.
+fn launch_emulator(program: str, name: str, arguments: Vec<str>) -> (std.sys.IoChild, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, ws.devices.Emulators } fails { Failed } {
+    let folder = variable("TMPDIR")
+    let log = std.path.join(if folder.len() == 0 { "/tmp" } else { folder }, "emulator-$name-${std.sys.Process.pid()}.log")
+    try { std.sys.write_text(log, "")? } catch {
+        std.sys.IoError { kind, path } => fail refused("Could not start Android Emulator: ${std.sys.io(kind, path)}")
+    }
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, "-avd")
+    std.sys.arg(mut command, name)
+    for argument in arguments { std.sys.arg(mut command, argument) }
+    // Both channels append, so neither writes over the other. Its own session lets it outlive a
+    // caller that lets go of it.
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: true },
+        stderr: .File { path: log.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, path } => fail refused("Could not start Android Emulator: ${std.sys.io(kind, path)}")
+    }
+    ws.devices.Emulators.remember(name, child.pid(), log)
+    (move child, log)
+}
+
+/// Launches the emulator of a device that is not running yet. Answers the launched process, if any,
+/// and the file with its messages.
+fn Android.launch_unless_running(android: Android, name: str, arguments: Vec<str>, progress: (str) -> ()) -> (Vec<std.sys.IoChild>, str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.devices.Emulators } fails { Failed } {
+    if android.is_running(name) {
+        progress("The device is already running. Waiting for it…")
+        return (std.Vec.new_linear<std.sys.IoChild>(), "")
+    }
+    progress("Starting the emulator…")
+    let (child, log) = launch_emulator(android.emulator, name, arguments)?
+    let started = std.Vec.new_linear<std.sys.IoChild>()
+    started.push_linear(move child)
+    (move started, log)
+}
+
+/// How an emulator that was started here ended.
+struct Ended { success: bool, reason: str }
+
+/// How it ended, once it has.
+fn ended(mut child: std.sys.IoChild, name: str, log: str) -> Option<Ended> needs { std.sys.Fs, ws.devices.Emulators } {
+    let exit: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+    let .Some(status) = exit else { return .None }
+    let said = reason_in(log)
+    forget_launched(name, child.pid(), log)
+    let success = match status { .Code { code } => code == 0, _ => false }
+    let how = match status { .Code { code } => "exit code $code", _ => "a signal" }
+    .Some(Ended { success, reason: if said.len() > 0 { said } else { "It ended with $how. Check the virtual device." } })
+}
+
+/// Leaves it running.
+fn keep(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => {}
+        // Only Windows can refuse; the program is then ended instead of left behind.
+        .Err(refusal) => {
+            let std.sys.IoDetachError { child, .. } = move refusal
+            child.abort()
+        }
+    }
+}
+
+/// Ends it.
+fn end(move child: std.sys.IoChild, name: str, log: str) needs { std.sys.Process, std.sys.Fs, ws.devices.Emulators } {
+    let process = child.pid()
+    child.abort()
+    forget_launched(name, process, log)
+}
+
+/// Makes sure the device runs and has booted, and answers its serial; `.None` where there is no `adb`
+/// to ask. `progress` is told each new stage.
+pub fn Android.boot(android: Android, name: str, boot: Boot, cancel: std.tasks.CancelSource, progress: (str) -> ()) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.devices.Emulators } fails { Failed } {
+    check_name(name)?
+    if cancel.is_cancelled() { fail refused(CANCELLED) }
+    let has_adb = present(android.adb)
+    // At most one entry: the emulator this start launched.
+    let (started, log) = android.launch_unless_running(name, boot.arguments, progress)?
+    let problem: Option<str> = .None
+    let serial: Option<str> = .None
+    let timer = std.time.Timer.start()
+    let booting = false
+    // Older SDK layouts without `adb` still report a failure that happens at once.
+    if !has_adb { std.sys.Clock.sleep(std.time.nanos(200000000)) }
+    loop {
+        if has_adb {
+            if android.serial_of(name) is .Some(found) {
+                if !booting {
+                    progress("Android is booting…")
+                    booting = true
+                }
+                if android.booted(found, cancel) {
+                    serial = .Some(found.clone())
+                    break
+                }
+            }
+        }
+        if take_child(mut started) is .Some(child) {
+            if ended(mut child, name, log) is .Some(done) {
+                if has_adb || !done.success { problem = .Some("Android Emulator closed before it had started. ${done.reason}") }
+                keep(move child)
+                break
+            }
+            started.push_linear(move child)
+        }
+        if !has_adb { break }
+        if cancel.is_cancelled() {
+            // Only what this start launched is ended; a device that ran before stays.
+            if take_child(mut started) is .Some(child) { end(move child, name, log) }
+            problem = .Some(CANCELLED.clone())
+            break
+        }
+        if timer.elapsed_ns() >= boot.limit_ns {
+            let reason = if started.len_linear() > 0 { reason_in(log) } else { "" }
+            if boot.stop_when_late {
+                if take_child(mut started) is .Some(child) { end(move child, name, log) }
+            }
+            problem = .Some(std.text.trim("The virtual device did not start in time. $reason").clone())
+            break
+        }
+        std.sys.Clock.sleep(std.time.nanos(BOOT_POLL_NS))
+    }
+    // Whatever was not ended above keeps running.
+    started.drain_with { move child => keep(move child) }
+    if problem is .Some(message) { fail refused(message) }
+    serial
+}
+
+/// The emulator this start launched, taken out of its list.
+fn take_child(mut started: Vec<std.sys.IoChild>) -> Option<std.sys.IoChild> {
+    try { .Some(started.pop_linear()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Turns the emulator with this serial off and waits until it is gone.
+pub fn Android.stop(android: Android, serial: str, cancel: std.tasks.CancelSource) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let name = android.name_of(serial) ?? ""
+    let _ = android.adb_within(["-s", serial.clone(), "emu", "kill"], cancel)?
+    let timer = std.time.Timer.start()
+    // It saves its state before it goes, so the answer to `kill` is not the end of it.
+    loop {
+        let listed = false
+        for running in android.emulators() {
+            if running == serial { listed = true }
+        }
+        if !listed && (name.len() == 0 || !android.locked(name)) { return }
+        if cancel.is_cancelled() { fail refused(CANCELLED) }
+        if timer.elapsed_ns() >= STOP_NS { fail refused("The virtual device did not turn off in time.") }
+        std.sys.Clock.sleep(std.time.nanos(BOOT_POLL_NS))
+    }
+}
+
+/// Turns the virtual device with this name off.
+pub fn Android.stop_named(android: Android, name: str, cancel: std.tasks.CancelSource) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let .Some(serial) = android.serial_of(name) else { fail refused("This device is not running, or does not answer yet.") }
+    android.stop(serial, cancel)?
+}

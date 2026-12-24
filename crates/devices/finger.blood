@@ -1,0 +1,73 @@
+namespace ws.devices
+
+// The finger on a device's screen. A touch takes the device a moment, so the strokes wait their turn
+// in the order they were made; of the moves that gathered in the meantime only the newest is sent,
+// which keeps the device under the pointer instead of trailing further and further behind it.
+
+/// How often a lift that failed is tried again: a finger left down would hold the screen until the
+/// next touch.
+const LIFTS: u64 = 3
+
+/// One stroke: what the finger does, where, and the size of the picture the place was taken from.
+@derive(Copy)
+struct Made { stroke: Stroke, at: Place, size: Size }
+
+/// The finger of one device. Its owner queues with `touch`, sends with `send` from a background task
+/// and lifts with `release` when the finger goes away.
+pub struct Finger {
+    waiting: Vec<Made>
+    /// Where the finger is, while it is down on the device.
+    down: Option<Made> = .None
+    /// Whether this press already reported a failure.
+    told: bool = false
+}
+
+/// A finger that is up.
+pub fn Finger.new() -> Finger { Finger { waiting: [] } }
+
+/// Puts the finger down, moves it or lifts it, without waiting for the device.
+pub fn Finger.touch(mut finger: Finger, stroke: Stroke, at: Place, size: Size) {
+    let made = Made { stroke, at, size }
+    let count = finger.waiting.len()
+    // A move that a later move has overtaken is left out; a lift or a press is never skipped.
+    if stroke == .Move && count > 0 && finger.waiting[count - 1].stroke == .Move {
+        finger.waiting[count - 1] = made
+        return
+    }
+    finger.waiting.push(made)
+}
+
+/// Sends what waits, one after the other. Answers why a touch did not arrive, once for each press.
+pub fn Finger.send(mut finger: Finger, mut device: Device) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, ws.activity.Log } {
+    let report: Option<str> = .None
+    let waiting = std.mem.take(mut finger.waiting)
+    for made in waiting {
+        if made.stroke == .Down { finger.told = false }
+        finger.down = if made.stroke == .Up { .None } else { .Some(made) }
+        let tries = if made.stroke == .Up { LIFTS } else { 1 }
+        let problem: Option<str> = .None
+        for _ in 0..tries {
+            problem = try {
+                device.touch(made.stroke, made.at, made.size)?
+                .None
+            } catch { Failed { message } => .Some(message.clone()) }
+            if problem is .None { break }
+        }
+        if problem is .Some(message) && !finger.told {
+            finger.told = true
+            report = .Some(message.clone())
+        }
+    }
+    report
+}
+
+/// Sends what waits and lifts a finger that is still down.
+pub fn Finger.release(mut finger: Finger, mut device: Device) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, ws.activity.Log } {
+    let report = finger.send(mut device)
+    if finger.down is .Some(last) {
+        finger.touch(.Up, last.at, last.size)
+        let lifted = finger.send(mut device)
+        if report is .None { report = lifted }
+    }
+    report
+}

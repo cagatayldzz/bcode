@@ -204,32 +204,32 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/devices/tests/lifecycle.rs` (#21)
 
-- [ ] a_failed_start_tells_the_emulators_reason
-- [ ] a_running_device_is_used_and_not_started_again
-- [ ] a_device_that_holds_its_lock_is_running
-- [ ] a_cancelled_start_ends_the_emulator_it_launched
-- [ ] stopping_waits_until_the_device_is_gone
+- [x] a_failed_start_tells_the_emulators_reason
+- [x] a_running_device_is_used_and_not_started_again
+- [x] a_device_that_holds_its_lock_is_running
+- [x] a_cancelled_start_ends_the_emulator_it_launched
+- [x] stopping_waits_until_the_device_is_gone
 
 ## `crates/devices/tests/simctl.rs` (#21)
 
-- [ ] a_frame_is_the_bytes_the_tool_wrote_and_leaves_no_file
-- [ ] look_and_text_size_are_read_and_set
-- [ ] an_id_that_is_not_a_device_is_refused
+- [x] a_frame_is_the_bytes_the_tool_wrote_and_leaves_no_file
+- [x] look_and_text_size_are_read_and_set
+- [x] an_id_that_is_not_a_device_is_refused
 
 ## `crates/devices/tests/touch.rs` (#21)
 
-- [ ] touches_share_one_session_and_an_error_is_told
-- [ ] a_finger_follows_in_order_and_is_lifted_when_it_goes_away
-- [ ] a_raw_picture_loses_the_padding_of_its_rows
-- [ ] a_large_android_screen_is_made_smaller_in_the_same_shape
-- [ ] the_emulator_console_is_admitted_once_and_says_why_it_refuses
+- [x] touches_share_one_session_and_an_error_is_told
+- [x] a_finger_follows_in_order_and_is_lifted_when_it_goes_away
+- [x] a_raw_picture_loses_the_padding_of_its_rows
+- [x] a_large_android_screen_is_made_smaller_in_the_same_shape
+- [x] the_emulator_console_is_admitted_once_and_says_why_it_refuses
 
 ## `crates/disk/tests/cleaning.rs` (#21)
 
-- [ ] scan_finds_only_ignored_generated_folders
-- [ ] clean_removes_generated_folders_and_refuses_others
-- [ ] folders_without_git_offer_nothing_and_hidden_ones_are_not_projects
-- [ ] xcode_build_folders_are_found_next_to_their_project
+- [x] scan_finds_only_ignored_generated_folders
+- [x] clean_removes_generated_folders_and_refuses_others
+- [x] folders_without_git_offer_nothing_and_hidden_ones_are_not_projects
+- [x] xcode_build_folders_are_found_next_to_their_project
 
 ## `crates/extensions/tests/capabilities.rs` (#34)
 

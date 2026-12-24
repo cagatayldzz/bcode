@@ -1,0 +1,10 @@
+/// `ws.disk`: the disk usage of project folders and the cleaning of generated folders.
+Package {
+    name: "ws.disk"
+    version: "0.1.0"
+    deps: [Dep { name: "ws.activity" }, Dep { name: "ws.git" }, Dep { name: "ws.process" }]
+    // No native symbol of its own: this only lets the caller provide `std.os.Libc`, which tells how
+    // many blocks a file takes.
+    ffi: Ffi { symbols: [] }
+    test_caps: [.Clock, .Env, .Fs, .Process]
+}

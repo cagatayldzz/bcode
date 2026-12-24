@@ -1,0 +1,72 @@
+namespace ws.devices
+
+// The simulator controls, against a stand-in for `xcrun simctl` that records what it was asked.
+
+/// The device the tests name.
+const DEVICE_ID: str = "B2251B5D-9F9A-4F8D-B892-BE37AAD9AC2A"
+
+/// Links a fixture of this package into `folder` under `name`, so that what it writes beside itself
+/// lands in the test's own folder.
+fn link_fixture(folder: str, fixture: str, name: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed, std.sys.IoError } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let here = std.text.trim(launch(ws.process.Invocation { program: "pwd" }, never)?.stdout).clone()
+    let link = std.path.join(folder, name)
+    std.sys.Fs.symlink("$here/crates/devices/fixtures/$fixture", link)?
+    link
+}
+
+/// The lines the stand-in logged.
+fn logged(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for line in std.text.lines(read_text(std.path.join(folder, "log")) ?? "") { lines.push(line.clone()) }
+    lines
+}
+
+test "a frame is the bytes the tool wrote and leaves no file" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let tool = Simctl.with_program(link_fixture(dir.path(), "xcrun", "xcrun")?)
+        let bytes = tool.frame(DEVICE_ID, dir.path())?
+        assert bytes.view_of() == std.bytes.of_str("picture").view_of()
+        assert !present(dir.join("$DEVICE_ID.jpg")?)
+        assert logged(dir.path())[0].starts_with("simctl io $DEVICE_ID screenshot --type=jpeg ")
+    }
+}
+
+test "look and text size are read and set" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let tool = Simctl.with_program(link_fixture(dir.path(), "xcrun", "xcrun")?)
+        assert tool.appearance(DEVICE_ID)? == .Dark
+        assert tool.text_size(DEVICE_ID)? == .ExtraLarge
+        let dark: Appearance = .Dark
+        tool.set_appearance(DEVICE_ID, dark.other())?
+        tool.set_text_size(DEVICE_ID, .Default)?
+        tool.shutdown(DEVICE_ID)?
+        let lines = logged(dir.path())
+        let expected: Vec<str> = [
+            "simctl ui $DEVICE_ID appearance",
+            "simctl ui $DEVICE_ID content_size",
+            "simctl ui $DEVICE_ID appearance light",
+            "simctl ui $DEVICE_ID content_size medium",
+            "simctl shutdown $DEVICE_ID",
+        ]
+        assert lines.len() == expected.len()
+        for i in 0..lines.len() { assert lines[i] == expected[i] }
+    }
+}
+
+test "an id that is not a device is refused" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let tool = Simctl.with_program(link_fixture(dir.path(), "xcrun", "xcrun")?)
+        let framed = try { let _ = tool.frame("../etc", dir.path())?; true } catch { Failed { .. } => false }
+        let stopped = try { tool.shutdown("a; rm")?; true } catch { Failed { .. } => false }
+        assert !framed && !stopped
+        assert logged(dir.path()).len() == 0
+    }
+}

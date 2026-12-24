@@ -1,0 +1,129 @@
+namespace ws.devices
+
+// A connection to the console of a running emulator, kept open: a command takes a moment, where
+// starting `adb` for each takes many times that.
+
+/// How long the console may take to answer.
+const CONSOLE_NS: u64 = 5000000000
+
+/// How long one look for more of an answer waits.
+const CONSOLE_POLL_NS: u64 = 1000000
+
+/// An open and admitted console.
+pub linear struct Console {
+    port: u16
+    socket: std.os.Fd
+    /// What arrived and was not yet read as a line.
+    pending: str = ""
+}
+
+/// The sentence for a connection that broke.
+fn broken(kind: std.sys.IoKind, path: str) -> Failed {
+    refused("${std.sys.io(kind, path)}")
+}
+
+/// Connects to the console listening on `port` of this computer and gives it `token`, the word the
+/// emulator keeps in `~/.emulator_console_auth_token` to tell its own user from others.
+pub fn Console.connect(port: u16, token: str) -> Console needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let address = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let socket = try { std.sys.Net.connect(address, .None)? } catch {
+        std.sys.IoError { kind, path } => fail broken(kind, path)
+    }
+    let console = Console { port, socket: move socket }
+    // The greeting ends like an answer does.
+    let problem: Option<str> = try {
+        console.admit(token)?
+        .None
+    } catch { Failed { message } => .Some(message.clone()) }
+    if problem is .Some(message) {
+        console.close()
+        fail refused(message)
+    }
+    console
+}
+
+/// Reads the greeting and gives the token.
+fn Console.admit(mut console: Console, token: str) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    try { std.sys.Net.set_nonblocking(console.socket, true)? } catch {
+        std.sys.IoError { kind, path } => fail broken(kind, path)
+    }
+    console.answer()?
+    if token.len() > 0 { console.run("auth $token")? }
+}
+
+/// The port it is connected to.
+pub fn Console.port(console: Console) -> u16 { console.port }
+
+/// Closes the connection.
+pub fn Console.close(move console: Console) needs { std.sys.Net } {
+    let Console { socket, .. } = move console
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// Sends one command and waits for it to be done.
+pub fn Console.run(mut console: Console, command: str) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let line = std.bytes.of_str("$command\n")
+    // A command is a few dozen bytes, which the socket takes whole.
+    try { std.sys.Net.send(console.socket, line.view_of())? } catch {
+        std.sys.IoError { kind, path } => fail broken(kind, path)
+    }
+    console.answer()?
+}
+
+/// The next whole line that arrived, without its end.
+fn Console.take_line(mut console: Console) -> Option<str> {
+    let lines = std.text.split(console.pending, "\n")
+    if lines.len() < 2 { return .None }
+    let first = lines[0].clone()
+    let rest = console.pending[(first.len() + 1)..console.pending.len()].clone()
+    console.pending = rest
+    .Some(std.text.trim(first).clone())
+}
+
+/// Reads lines up to the one that closes an answer: `OK`, or `KO` with the reason.
+fn Console.answer(mut console: Console) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let timer = std.time.Timer.start()
+    loop {
+        while console.take_line() is .Some(said) {
+            if said == "OK" { return }
+            if said.starts_with("KO") {
+                let reason = std.text.strip_prefix(said, "KO") ?? ""
+                let told = std.text.strip_prefix(reason, ":") ?? reason
+                fail refused(std.text.trim(told).clone())
+            }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let got: Option<u64> = try { .Some(std.sys.Net.recv(console.socket, mut chunk)?) } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => .None
+                _ => fail broken(kind, path)
+            }
+        }
+        if got is .Some(count) {
+            if count == 0 { fail refused("The emulator closed its console.") }
+            console.pending.push(std.text.from_utf8_lossy(chunk.view_of()))
+        } else {
+            if timer.elapsed_ns() >= CONSOLE_NS { fail refused("The emulator did not answer.") }
+            std.sys.Clock.sleep(std.time.nanos(CONSOLE_POLL_NS))
+        }
+    }
+}
+
+/// The console of the emulator that was used last, kept open for the next command.
+pub linear struct ConsoleLink {
+    held: Vec<Console>
+}
+
+/// A link with no console open yet.
+pub fn ConsoleLink.new() -> ConsoleLink { ConsoleLink { held: std.Vec.new_linear<Console>() } }
+
+/// Closes the console, if one is open.
+pub fn ConsoleLink.close(move link: ConsoleLink) needs { std.sys.Net } {
+    let ConsoleLink { held } = move link
+    held.drain_with { move console => console.close() }
+}
+
+/// The open console, taken out of the link.
+fn ConsoleLink.take(mut link: ConsoleLink) -> Option<Console> {
+    try { .Some(link.held.pop_linear()?) } catch { std.NotFound { .. } => .None }
+}

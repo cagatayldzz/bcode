@@ -1,0 +1,388 @@
+namespace ws.devices
+
+// An iOS simulator goes through Apple's `simctl`, with arguments fixed here; a device is only named
+// by its UDID.
+
+/// The services `Simctl.slim` stops.
+const SLIM_SERVICES: [str; 33] = [
+    "com.apple.assistant_cdmd", "com.apple.assistant_service", "com.apple.assistantd", "com.apple.feedbackd",
+    "com.apple.geoanalyticsd", "com.apple.hybridsearchd", "com.apple.intelligencecontextd",
+    "com.apple.intelligenceflowd", "com.apple.intelligenceplatformd", "com.apple.intelligencetasksd",
+    "com.apple.knowledgeconstructiond", "com.apple.mediaanalysisd", "com.apple.mediaanalysisd.service",
+    "com.apple.nanonewscd", "com.apple.newsd", "com.apple.parsec-fbf", "com.apple.parsecd",
+    "com.apple.photoanalysisd", "com.apple.proactiveeventtrackerd", "com.apple.searchd",
+    "com.apple.searchtoold", "com.apple.siriactionsd", "com.apple.siriinferenced",
+    "com.apple.siriknowledged", "com.apple.sirittsd", "com.apple.spotlightknowledged",
+    "com.apple.spotlightknowledged.updater", "com.apple.suggestd", "com.apple.tipsd",
+    "com.apple.translationd", "com.apple.triald", "com.apple.voicebankingd", "com.apple.weatherd",
+]
+
+/// How long a quick question to a simulator may take.
+const SHORT_NS: u64 = 20000000000
+
+/// How long booting, waiting for a boot and shutting down may take.
+const LONG_NS: u64 = 180000000000
+
+/// The light or dark look of a device.
+@derive(Copy, std.Eq, std.Show)
+pub enum Appearance { Light, Dark }
+
+/// The word `simctl` uses.
+fn Appearance.word(look: Appearance) -> str {
+    match look {
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+/// The other look.
+pub fn Appearance.other(look: Appearance) -> Appearance {
+    match look {
+        .Light => .Dark
+        .Dark => .Light
+    }
+}
+
+/// The size of the text on a device, as the four choices of the device menu.
+@derive(Copy, std.Eq, std.Show)
+pub enum TextSize { Small, Default, Large, ExtraLarge }
+
+/// Every size, from the smallest.
+pub fn text_sizes() -> [TextSize; 4] {
+    [.Small, .Default, .Large, .ExtraLarge]
+}
+
+/// The word `simctl` uses.
+fn TextSize.word(size: TextSize) -> str {
+    match size {
+        .Small => "small"
+        .Default => "medium"
+        .Large => "large"
+        .ExtraLarge => "extra-large"
+    }
+}
+
+/// The size a `simctl` word names; `.None` for the accessibility sizes, which the menu does not offer.
+pub fn text_size_from_word(word: str) -> Option<TextSize> {
+    for size in text_sizes() {
+        if size.word() == std.text.trim(word) { return .Some(size) }
+    }
+    .None
+}
+
+/// The name shown in the menu.
+pub fn TextSize.label(size: TextSize) -> str {
+    match size {
+        .Small => "Small"
+        .Default => "Default"
+        .Large => "Large"
+        .ExtraLarge => "Extra large"
+    }
+}
+
+/// The simulator tool: the program that is run as `<program> simctl …`. Tests give a stand-in.
+pub struct Simctl {
+    program: str
+}
+
+/// Xcode's own tool, found through `xcrun`.
+pub fn Simctl.new() -> Simctl { Simctl { program: "xcrun" } }
+
+/// A tool run as `program simctl …`.
+pub fn Simctl.with_program(program: str) -> Simctl { Simctl { program: program.clone() } }
+
+/// Runs one `simctl` command and answers what it printed. A command that fails or is too slow is
+/// described after `doing`.
+fn Simctl.run(tool: Simctl, arguments: Vec<str>, limit_ns: u64, doing: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    tool.run_until(arguments, limit_ns, doing, never)?
+}
+
+/// Like `run`, and stops the command when asked to.
+fn Simctl.run_until(tool: Simctl, arguments: Vec<str>, limit_ns: u64, doing: str, cancel: std.tasks.CancelSource) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let all: Vec<str> = ["simctl"]
+    for argument in arguments { all.push(argument.clone()) }
+    let invocation = ws.process.Invocation { program: tool.program.clone(), arguments: move all, timeout_ns: limit_ns }
+    let output = try { launch(invocation, cancel)? } catch {
+        Failed { message } => fail refused("$doing: $message")
+    }
+    if !output.success {
+        let detail = std.text.trim(output.stderr)
+        fail refused("$doing: $detail")
+    }
+    output.stdout.clone()
+}
+
+/// Boots the device if it is not running and waits until it is ready, so that its screen can be
+/// taken. `progress` is told each new stage. A start that is given up turns the device off again only
+/// when this start turned it on.
+pub fn Simctl.boot(tool: Simctl, id: str, cancel: std.tasks.CancelSource, progress: (str) -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let was_running = tool.booted(id)
+    let problem: Option<str> = try {
+        tool.start_and_wait(id, was_running, cancel, progress)?
+        .None
+    } catch {
+        Failed { message } => .Some(message.clone())
+    }
+    if cancel.is_cancelled() {
+        if !was_running {
+            let _off: bool = try { tool.shutdown(id)?; true } catch { Failed { .. } => false }
+        }
+        fail refused(CANCELLED)
+    }
+    if problem is .Some(message) { fail refused(message) }
+}
+
+/// The two steps of a start.
+fn Simctl.start_and_wait(tool: Simctl, id: str, was_running: bool, cancel: std.tasks.CancelSource, progress: (str) -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if !was_running {
+        progress("Starting the simulator…")
+        // A device that is already running answers the boot with an error; the wait below says
+        // whether it is up.
+        try { let _ = tool.run_until(["boot", id.clone()], LONG_NS, "Could not start the device", cancel)? } catch {
+            Failed { message } => {
+                if !std.text.contains(message, "current state: Booted") { fail refused(message) }
+            }
+        }
+    }
+    progress("Waiting for iOS to finish starting…")
+    let _ = tool.run_until(["bootstatus", id.clone()], LONG_NS, "Could not wait for the device to start", cancel)?
+}
+
+/// A picture of the device's screen, as the bytes of a JPEG. It is written to a file of its own and
+/// read back, because `simctl` does not write a picture to a pipe. This is called many times a
+/// second, so it does not write to the activity log.
+pub fn Simctl.frame(tool: Simctl, id: str, scratch: str) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let file = std.path.join(scratch, "$id.jpg")
+    let invocation = ws.process.Invocation {
+        program: tool.program.clone(),
+        arguments: ["simctl", "io", id.clone(), "screenshot", "--type=jpeg", file.clone()],
+        timeout_ns: SHORT_NS,
+        routine: true,
+        label: "Picture of the simulator",
+    }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let output = try { launch(invocation, never)? } catch {
+        Failed { message } => fail refused("Could not take a picture of the screen: $message")
+    }
+    if !output.success { fail refused("Could not take a picture of the screen. The device may have been turned off.") }
+    let bytes = try { std.sys.Fs.read(file)? } catch {
+        std.sys.IoError { kind, path } => fail refused("Could not read the picture of the screen: ${std.sys.io(kind, path)}")
+    }
+    discard(file)
+    bytes
+}
+
+/// Saves a picture of the screen, as a PNG, to `target`.
+pub fn Simctl.save_screenshot(tool: Simctl, id: str, target: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let _ = tool.run(["io", id.clone(), "screenshot", "--type=png", target.clone()], SHORT_NS, "Could not save the screenshot")?
+}
+
+/// The look the device has now.
+pub fn Simctl.appearance(tool: Simctl, id: str) -> Appearance needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let answer = tool.run(["ui", id.clone(), "appearance"], SHORT_NS, "Could not read the look of the device")?
+    if std.text.trim(answer) == "dark" { .Dark } else { .Light }
+}
+
+/// Gives the device a look.
+pub fn Simctl.set_appearance(tool: Simctl, id: str, look: Appearance) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let _ = tool.run(["ui", id.clone(), "appearance", look.word()], SHORT_NS, "Could not change the look of the device")?
+}
+
+/// The size of text the device has now; the default when it is one of the accessibility sizes.
+pub fn Simctl.text_size(tool: Simctl, id: str) -> TextSize needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let answer = tool.run(["ui", id.clone(), "content_size"], SHORT_NS, "Could not read the text size of the device")?
+    text_size_from_word(answer) ?? .Default
+}
+
+/// Gives the device a size of text.
+pub fn Simctl.set_text_size(tool: Simctl, id: str, size: TextSize) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let _ = tool.run(["ui", id.clone(), "content_size", size.word()], SHORT_NS, "Could not change the text size of the device")?
+}
+
+/// Stops the background services a development device does not need (search, Siri, photo analysis,
+/// news and the like), so that it takes less of the computer. It lasts until the device is turned
+/// off. A service this system does not have is passed over. It takes a while, so it is run from a
+/// background task while the screen already shows.
+pub fn Simctl.slim(tool: Simctl, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    for service in SLIM_SERVICES {
+        let _stopped: bool = try {
+            let _ = tool.run(["spawn", id.clone(), "launchctl", "bootout", "system/$service"], SHORT_NS, "Could not stop a service")?
+            true
+        } catch { Failed { .. } => false }
+    }
+}
+
+/// Whether the device is running already.
+pub fn Simctl.booted(tool: Simctl, id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    try {
+        let listing = tool.run(["list", "devices", "booted"], SHORT_NS, "Could not list the devices")?
+        std.text.contains(listing, id)
+    } catch { Failed { .. } => false }
+}
+
+/// A JSON document, or a failure that says what could not be read.
+fn parsed(text: str, doing: str) -> std.json.Value fails { Failed } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail refused("$doing: it is not readable")
+    }
+}
+
+/// The text member `key` of a JSON object, empty when there is none.
+fn member_text(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(found) {
+        if found.as_str() is .Some(text) { return text }
+    }
+    ""
+}
+
+/// The kind (device type identifier) of the device with this id in `simctl list -j`.
+fn kind_of(listing: std.json.Value, id: str) -> str {
+    if listing.get_view("devices") is .Some(runtimes) {
+        match runtimes {
+            .Object { keys: _, values } => {
+                for i in 0..values.len() {
+                    match values[i] {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if member_text(items[j], "udid") == id { return member_text(items[j], "deviceTypeIdentifier") }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// The folder of the description of a kind of device.
+fn bundle_of(listing: std.json.Value, kind: str) -> str {
+    if listing.get_view("devicetypes") is .Some(types) {
+        match types {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if member_text(items[i], "identifier") == kind { return member_text(items[i], "bundlePath") }
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// The scale of the built-in screen, wherever the device's description keeps it.
+fn screen_scale(value: std.json.Value) -> Option<f32> {
+    match value {
+        .Object { keys, values } => {
+            for name in ["ArtworkDeviceScaleFactor", "main-screen-scale"] {
+                for i in 0..keys.len() {
+                    if keys[i] == name && values[i].as_f64() is .Some(scale) { return .Some(scale.to_f32()) }
+                }
+            }
+            for i in 0..values.len() {
+                if screen_scale(values[i]) is .Some(scale) { return .Some(scale) }
+            }
+            .None
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if screen_scale(items[i]) is .Some(scale) { return .Some(scale) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// The pixels of the device's screen that make one point, which is what touches are given in.
+pub fn Simctl.scale(tool: Simctl, id: str) -> f32 needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    let answer = tool.run(["list", "-j"], SHORT_NS, "Could not read the devices")?
+    let listing = parsed(answer, "Could not read the devices")?
+    let kind = kind_of(listing, id)
+    if kind.len() == 0 { fail refused("The device is not listed.") }
+    let bundle = bundle_of(listing, kind)
+    if bundle.len() == 0 { fail refused("The kind of the device is not listed.") }
+    let file = "$bundle/Contents/Resources/capabilities.plist"
+    let invocation = ws.process.Invocation { program: "plutil", arguments: ["-convert", "json", "-o", "-", file], timeout_ns: SHORT_NS }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let output = launch(invocation, never)?
+    let capabilities = parsed(output.stdout, "Could not read the screen")?
+    let .Some(scale) = screen_scale(capabilities) else { fail refused("The device does not say how its screen is scaled.") }
+    scale
+}
+
+/// Turns the device off.
+pub fn Simctl.shutdown(tool: Simctl, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    check_id(id)?
+    try { let _ = tool.run(["shutdown", id.clone()], LONG_NS, "Could not turn the device off")? } catch {
+        // A device that is already off is what was asked for: `simctl` answers that with an error
+        // that says nothing more.
+        Failed { message } => {
+            if !std.text.contains(message, "current state: Shutdown") { fail refused(message) }
+        }
+    }
+}
+
+/// A hardware control of the device that Simulator offers in its Device menu.
+@derive(Copy, std.Eq)
+pub enum Hardware {
+    /// The home button.
+    Home
+    /// A quarter turn of the device to the left.
+    RotateLeft
+}
+
+/// The name of the menu item.
+fn Hardware.item(hardware: Hardware) -> str {
+    match hardware {
+        .Home => "Home"
+        .RotateLeft => "Rotate Left"
+    }
+}
+
+/// Presses a hardware control of the device Simulator shows in front. `simctl` has no command for
+/// these, so the menu item is chosen through the system's scripting, which asks the user once to let
+/// the app control the computer. `menu_script` is where `device_menu.applescript` of this package
+/// lies.
+pub fn press(menu_script: str, hardware: Hardware) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let invocation = ws.process.Invocation { program: "osascript", arguments: [menu_script.clone(), hardware.item()], timeout_ns: LONG_NS }
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let output = try { launch(invocation, never)? } catch {
+        Failed { message } => fail refused("Could not use the device's button: $message")
+    }
+    if output.success { return }
+    let detail = std.text.trim(output.stderr)
+    // The most common failure is the permission to control the computer, which is given in System
+    // Settings.
+    if std.text.contains(detail, "not allowed") || std.text.contains(detail, "-1719") || std.text.contains(detail, "-25211") {
+        fail refused("Allow this app to control the computer in System Settings, under Privacy & Security, Accessibility, then try again.")
+    }
+    fail refused("Could not use the device's button: $detail")
+}
+
+/// A UDID is letters, digits and dashes: nothing else is passed on to the tool.
+fn check_id(id: str) fails { Failed } {
+    let good = id.len() > 0
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        if !hex && c != 45 { good = false }
+    }
+    if !good { fail refused("This is not the id of a device.") }
+}

@@ -1,0 +1,217 @@
+/// Disk usage of project folders and cleaning of the folders a build generates again (`target`,
+/// `node_modules`, `dist`…). A folder counts as removable only when its name and a file next to it
+/// (`Cargo.toml` for `target`) say what it is, and Git ignores it, so a tracked folder that happens
+/// to be called `build` is never offered or deleted.
+namespace ws.disk
+
+/// A kind of generated folder: its name, what to call it, and the files of which one must sit next
+/// to it. A marker written as `*.ext` is any entry with that extension (an Xcode project is a folder
+/// named `App.xcodeproj`).
+struct Rule {
+    name: str
+    kind: str
+    /// Empty when the name alone is enough.
+    markers: Vec<str>
+}
+
+/// The generated folders that are recognized.
+fn rules() -> Vec<Rule> {
+    [
+        Rule { name: "target", kind: "Rust build", markers: ["Cargo.toml"] },
+        Rule { name: "node_modules", kind: "Node modules", markers: ["package.json"] },
+        Rule { name: ".next", kind: "Build cache", markers: ["package.json"] },
+        Rule { name: ".nuxt", kind: "Build cache", markers: ["package.json"] },
+        Rule { name: ".svelte-kit", kind: "Build cache", markers: ["package.json"] },
+        Rule { name: ".turbo", kind: "Build cache", markers: ["package.json"] },
+        Rule { name: ".parcel-cache", kind: "Build cache", markers: ["package.json"] },
+        Rule { name: ".gradle", kind: "Gradle cache", markers: ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"] },
+        Rule { name: "Pods", kind: "CocoaPods", markers: ["Podfile"] },
+        Rule { name: ".dart_tool", kind: "Dart cache", markers: ["pubspec.yaml"] },
+        Rule { name: "build", kind: "Build output", markers: ["package.json", "build.gradle", "build.gradle.kts", "pubspec.yaml", "CMakeLists.txt"] },
+        // Xcode builds into `build/derived…` (DerivedData); XcodeGen's `project.yml` or an Xcode
+        // project marks the iOS and macOS projects.
+        Rule { name: "build", kind: "Xcode build", markers: ["project.yml", "*.xcodeproj", "*.xcworkspace", "Package.swift"] },
+        Rule { name: "DerivedData", kind: "Xcode build", markers: [] },
+        Rule { name: "dist", kind: "Build output", markers: ["package.json"] },
+        Rule { name: "coverage", kind: "Test coverage", markers: ["package.json"] },
+        Rule { name: "__pycache__", kind: "Python cache", markers: [] },
+        Rule { name: ".wrangler", kind: "Wrangler cache", markers: [] },
+    ]
+}
+
+/// A generated folder inside a project.
+pub struct Artifact {
+    pub path: str
+    /// What it is, for example "Rust build".
+    pub kind: str
+    /// The space it takes on disk.
+    pub bytes: u64
+}
+
+/// The space a project takes and the part of it that can be generated again.
+pub struct Usage {
+    pub root: str
+    /// Everything in the project, generated folders included.
+    pub total: u64 = 0
+    pub artifacts: Vec<Artifact> = []
+}
+
+/// The space the generated folders take.
+pub fn Usage.reclaimable(usage: Usage) -> u64 {
+    let total: u64 = 0
+    for artifact in usage.artifacts { total += artifact.bytes }
+    total
+}
+
+/// What a cleaning did.
+pub struct CleanReport {
+    /// The space of the folders that were removed.
+    pub freed: u64 = 0
+    /// The folders that were removed.
+    pub removed: u64 = 0
+    /// The folders that were kept, each with the reason.
+    pub failed: Vec<str> = []
+}
+
+/// What `directory` holds; nothing when it cannot be read.
+fn entries(directory: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(directory)? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// The visible folders directly inside `parent`, the projects of a projects folder, sorted by name.
+pub fn project_folders(parent: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for entry in entries(parent) {
+        if entry.kind == .Dir && !entry.name.starts_with(".") { folders.push(std.path.join(parent, entry.name)) }
+    }
+    folders.sort()
+    folders
+}
+
+/// The space a file takes on disk, from the blocks it occupies; a link counts as itself.
+fn disk_bytes(path: str) -> u64 needs { std.os.Libc } {
+    try {
+        let blocks = std.sys.stat_blocks(std.os.lstat(path)?)
+        std.num.max(blocks, 0).to_u64() * 512
+    } catch { std.os.Errno { .. } => 0 }
+}
+
+/// The space of everything below `directory`. Links are counted as links, never followed.
+fn folder_bytes(directory: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let total: u64 = 0
+    for entry in entries(directory) {
+        let path = std.path.join(directory, entry.name)
+        if entry.kind == .Dir { total += folder_bytes(path) } else { total += disk_bytes(path) }
+    }
+    total
+}
+
+/// Whether `parent` holds the marker: a file of that name, or for `*.ext` any entry with that
+/// extension.
+fn has_marker(parent: str, marker: str) -> bool needs { std.sys.Fs } {
+    if marker.starts_with("*.") {
+        let ending = marker[1..marker.len()].clone()
+        for entry in entries(parent) {
+            if entry.name.len() > ending.len() && entry.name.ends_with(ending) { return true }
+        }
+        return false
+    }
+    for entry in entries(parent) {
+        if entry.name == marker && entry.kind != .Dir { return true }
+    }
+    false
+}
+
+/// The kind of generated folder `path` is by its name and the files next to it.
+fn kind_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let parts = std.text.split(path, "/")
+    if parts.len() == 0 { return .None }
+    let name = parts[parts.len() - 1].clone()
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => return .None }
+    for rule in rules() {
+        if rule.name != name { continue }
+        if rule.markers.len() == 0 { return .Some(rule.kind.clone()) }
+        for marker in rule.markers {
+            if has_marker(parent, marker) { return .Some(rule.kind.clone()) }
+        }
+    }
+    .None
+}
+
+/// Whether Git ignores `path`; nothing is ignored outside a repository.
+fn is_ignored(ignore: Option<ws.git.IgnoreRules>, path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    if ignore is .Some(found) { found.is_ignored(path) } else { false }
+}
+
+/// Walks `directory`, adding what it holds to the total and collecting the generated folders on the
+/// way.
+fn walk(directory: str, ignore: Option<ws.git.IgnoreRules>, mut usage: Usage) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, ws.activity.Log } {
+    for entry in entries(directory) {
+        let path = std.path.join(directory, entry.name)
+        if entry.kind != .Dir {
+            usage.total += disk_bytes(path)
+            continue
+        }
+        // A generated folder is measured as a whole and not searched; the Git folder is only
+        // counted.
+        if kind_of(path) is .Some(kind) && is_ignored(ignore, path) {
+            let bytes = folder_bytes(path)
+            usage.total += bytes
+            usage.artifacts.push(Artifact { path: path.clone(), kind: kind.clone(), bytes })
+        } else if entry.name == ".git" {
+            usage.total += folder_bytes(path)
+        } else {
+            walk(path, ignore, mut usage)
+        }
+    }
+}
+
+/// Measures a project. Outside a Git repository nothing is offered for cleaning, because nothing can
+/// say it is generated.
+pub fn scan(root: str) -> Usage needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, ws.activity.Log, ws.git.Session } {
+    let ignore = ws.git.IgnoreRules.open(root)
+    let usage = Usage { root: root.clone() }
+    walk(root, ignore, mut usage)
+    usage.artifacts.sort_by { a, b => b.bytes.cmp(a.bytes) }
+    usage
+}
+
+/// Whether `path` is a folder of its own, neither a link nor something that is gone.
+fn is_plain(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// The place `path` really is, or empty when it cannot be told.
+fn resolved(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "" }
+}
+
+/// Removes the generated folders `paths` of the project `root`. Each one is checked again, so a path
+/// that is outside the project, is a link, is not a known generated folder or is not ignored by Git
+/// stays where it is.
+pub fn clean(root: str, paths: Vec<str>) -> CleanReport needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, ws.activity.Log, ws.git.Session } {
+    let report = CleanReport {}
+    let ignore = ws.git.IgnoreRules.open(root)
+    let real_root = resolved(root)
+    if real_root.len() == 0 {
+        report.failed.push("$root: the project folder is missing")
+        return report
+    }
+    for path in paths {
+        let label = if path.starts_with("$root/") { path[(root.len() + 1)..path.len()].clone() } else { path.clone() }
+        let inside = resolved(path).starts_with("$real_root/")
+        if !is_plain(path) || !inside || kind_of(path) is .None || !is_ignored(ignore, path) {
+            report.failed.push("$label: not a generated folder")
+            continue
+        }
+        let bytes = folder_bytes(path)
+        try {
+            std.sys.Fs.remove_tree(path)?
+            report.freed += bytes
+            report.removed += 1
+        } catch {
+            std.sys.IoError { kind, path: place } => report.failed.push("$label: ${std.sys.io(kind, place)}")
+        }
+    }
+    report
+}

@@ -1,0 +1,77 @@
+namespace ws.devices
+
+/// An emulator this program launched: its process and the file its messages go to.
+pub struct Launched {
+    pub process: u32
+    pub log: str
+}
+
+/// The emulators this program started, by device name, so that a second start never makes a second
+/// one.
+pub shareable service ws.devices.Emulators {
+    /// Notes that an emulator of `name` was launched.
+    fn remember(name: str, process: u32, log: str)
+    /// The emulator launched for `name`, if it was not forgotten.
+    fn launched(name: str) -> Option<Launched>
+    /// Takes `name` off the list when it is still the emulator with this process.
+    fn forget(name: str, process: u32) -> bool
+}
+
+/// The list kept in memory, one entry per name in each of the three columns.
+struct Started {
+    names: Vec<str>
+    processes: Vec<u32>
+    logs: Vec<str>
+}
+
+/// Where `name` is in the list.
+fn Started.position(s: Started, name: str) -> Option<u64> {
+    for i in 0..s.names.len() {
+        if s.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds or replaces the emulator of `name`.
+fn Started.put(mut s: Started, name: str, process: u32, log: str) {
+    if s.position(name) is .Some(at) {
+        s.processes[at] = process
+        s.logs[at] = log.clone()
+        return
+    }
+    s.names.push(name.clone())
+    s.processes.push(process)
+    s.logs.push(log.clone())
+}
+
+/// The entry of `name`.
+fn Started.entry(s: Started, name: str) -> Option<Launched> {
+    let .Some(at) = s.position(name) else { return .None }
+    .Some(Launched { process: s.processes[at], log: s.logs[at].clone() })
+}
+
+/// Removes the entry of `name` when its process matches.
+fn Started.drop_entry(mut s: Started, name: str, process: u32) -> bool {
+    let .Some(at) = s.position(name) else { return false }
+    if s.processes[at] != process { return false }
+    let _name = try std.Vec.remove(mut s.names, at)
+    let _process = try std.Vec.remove(mut s.processes, at)
+    let _log = try std.Vec.remove(mut s.logs, at)
+    true
+}
+
+/// The list of the running program.
+pub layer ws.devices.Emulators.Memory: ws.devices.Emulators {
+    let state: std.sync.Shared<std.sync.Mutex<Started>> =
+        std.sync.Shared.new_mutex<Started>(Started { names: [], processes: [], logs: [] })
+
+    fn remember(name: str, process: u32, log: str) {
+        std.sync.Shared.with_mutex(state) { mut s => s.put(name, process, log) }
+    }
+    fn launched(name: str) -> Option<Launched> {
+        std.sync.Shared.with_mutex(state) { mut s => s.entry(name) }
+    }
+    fn forget(name: str, process: u32) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.drop_entry(name, process) }
+    }
+}
