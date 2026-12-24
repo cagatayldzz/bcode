@@ -7,6 +7,7 @@ crates/product      ws.product: the product's name, generated from product.toml
 tools/genproduct    ws.genproduct: writes crates/product/generated.blood
 product.toml        the one place the product's name is written
 spikes/ui           throwaway UI prototype (#3); outside the workspace
+spikes/editor       built-in editor benchmark (#4); outside the workspace
 ```
 
 Dependencies point one way: `apps` -> `ws.app` -> libraries. Libraries never depend on the interface.
