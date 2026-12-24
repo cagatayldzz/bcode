@@ -1,0 +1,19 @@
+namespace ws.product
+
+/// The value of `key = "value"` in the text of `product.toml`, or an empty string when the key is absent.
+pub fn value(toml: str, key: str) -> str {
+    for line in std.text.split(toml, "\n") {
+        let parts = std.text.split(line, "\"")
+        if parts.len() >= 3 && parts[0].trim() == "$key =" { return parts[1].clone() }
+    }
+    ""
+}
+
+/// The source of `generated.blood` for the given text of `product.toml`.
+pub fn render(toml: str) -> str {
+    let header = "// Generated from product.toml by `blood run ws.genproduct.main`. Do not edit.\nnamespace ws.product\n"
+    let name = "\n/// The name people see.\npub const NAME: str = \"${value(toml, "name")}\"\n"
+    let prefix = "\n/// The prefix of the environment variables the app reads.\npub const ENV_PREFIX: str = \"${value(toml, "env_prefix")}\"\n"
+    let bundle = "\n/// The macOS bundle identifier.\npub const BUNDLE_ID: str = \"${value(toml, "bundle_id")}\"\n"
+    "$header$name$prefix$bundle"
+}

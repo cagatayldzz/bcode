@@ -1,0 +1,6 @@
+namespace ws.desktop
+
+/// Thin entry point: application logic lives in `crates/*`.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    ws.app.run()?
+}

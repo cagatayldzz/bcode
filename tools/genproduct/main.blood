@@ -1,0 +1,7 @@
+namespace ws.genproduct
+
+/// Rewrites `crates/product/generated.blood` from `product.toml`. Run from the repository root.
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let toml = std.sys.Fs.read_text("product.toml")?
+    std.sys.write_text("crates/product/generated.blood", ws.product.render(toml))?
+}

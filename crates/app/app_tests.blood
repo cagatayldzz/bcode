@@ -1,0 +1,5 @@
+namespace ws.app
+
+test "the banner names the product" {
+    assert banner() == "${ws.product.NAME} (experimental)"
+}

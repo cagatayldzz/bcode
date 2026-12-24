@@ -1,0 +1,6 @@
+Package {
+    name: "ws.genproduct"
+    version: "0.1.0"
+    entry: "ws.genproduct.main"
+    deps: [Dep { name: "ws.product" }]
+}

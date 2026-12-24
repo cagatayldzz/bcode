@@ -1,0 +1,39 @@
+namespace ws.app
+
+/// The workspace packages a manifest may name. A new package gets a row here and in `may_depend`.
+const PACKAGES: [str; 4] = ["crates/product", "crates/app", "apps/desktop", "tools/genproduct"]
+
+/// The workspace packages each package is allowed to depend on: apps -> app -> libraries, never the other way.
+fn may_depend(folder: str, dep: str) -> bool {
+    match folder {
+        "crates/product" => false
+        "crates/app" => dep == "ws.product"
+        "apps/desktop" => dep == "ws.app"
+        "tools/genproduct" => dep == "ws.product"
+        _ => false
+    }
+}
+
+test "dependencies point from the applications down to the libraries" {
+    provide { std.sys.Host } {
+        for folder in PACKAGES {
+            let manifest = std.sys.Fs.read_text("$folder/package.blood")?
+            let parts = std.text.split(manifest, "Dep {")
+            for i in 1..parts.len() {
+                let dep = std.text.split(parts[i], "\"")[1].clone()
+                if !may_depend(folder, dep) { std.test.fail_msg("$folder must not depend on $dep") }
+            }
+        }
+    }
+}
+
+test "every package of the workspace has a dependency rule" {
+    provide { std.sys.Host } {
+        let found: u64 = 0
+        for root in ["crates", "apps", "tools"] {
+            found += std.sys.Fs.list(root)?.len()
+        }
+        // A new package fails here until it has a row in `PACKAGES` and `may_depend`.
+        assert found == PACKAGES.len()
+    }
+}

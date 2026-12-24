@@ -1,0 +1,14 @@
+namespace ws.product
+
+test "reads one key and ignores comments" {
+    let toml = "# name = \"no\"\nname = \"Sample\"\n"
+    assert value(toml, "name") == "Sample"
+    assert value(toml, "missing") == ""
+}
+
+test "the generated file matches product.toml" {
+    provide { std.sys.Host } {
+        let toml = std.sys.Fs.read_text("product.toml")?
+        assert std.sys.Fs.read_text("crates/product/generated.blood")? == render(toml)
+    }
+}

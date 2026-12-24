@@ -1,0 +1,11 @@
+// Generated from product.toml by `blood run ws.genproduct.main`. Do not edit.
+namespace ws.product
+
+/// The name people see.
+pub const NAME: str = "bCode"
+
+/// The prefix of the environment variables the app reads.
+pub const ENV_PREFIX: str = "BCODE"
+
+/// The macOS bundle identifier.
+pub const BUNDLE_ID: str = "com.cagatayldzz.bcode"

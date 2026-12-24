@@ -1,0 +1,8 @@
+# The one place the product's name is written. Run `blood run ws.genproduct.main` after changing it.
+
+# The name people see: the app bundle, its executable, the data folder, the Keychain service, the user agent.
+name = "bCode"
+# The prefix of the environment variables the app reads (`<prefix>_DATA_DIR`, ...).
+env_prefix = "BCODE"
+# The macOS bundle identifier.
+bundle_id = "com.cagatayldzz.bcode"

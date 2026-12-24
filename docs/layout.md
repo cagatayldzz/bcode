@@ -1,0 +1,20 @@
+# Layout
+
+```text
+apps/desktop        the executable (ws.desktop): calls ws.app.run(), nothing else
+crates/app          ws.app: startup
+crates/product      ws.product: the product's name, generated from product.toml
+tools/genproduct    ws.genproduct: writes crates/product/generated.blood
+product.toml        the one place the product's name is written
+```
+
+Dependencies point one way: `apps` -> `ws.app` -> libraries. Libraries never depend on the interface.
+`crates/app/layering_tests.blood` enforces this.
+
+## Names
+
+Blood has no imports and public names are shared by all packages, so:
+
+- A package and its namespace have the same name, `ws.<folder>`; the product's name is never part of it.
+- Code calls another package by its full path, such as `ws.product.NAME`.
+- A new package gets a row in `PACKAGES` and `may_depend` in `crates/app/layering_tests.blood`.

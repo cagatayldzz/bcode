@@ -1,0 +1,9 @@
+namespace ws.app
+
+/// The line the application prints until the first window exists (issue #3).
+pub fn banner() -> str { "${ws.product.NAME} (experimental)" }
+
+/// Starts the application. The desktop executable calls this and nothing else.
+pub fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${banner()}\n")?
+}
