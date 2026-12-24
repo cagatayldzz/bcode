@@ -1,0 +1,75 @@
+namespace ws.git
+
+// Every stash of a repository, whoever made it: what it holds, applying it while keeping it, and
+// dropping it. A stash is named by its commit id, so an outdated list can never hit another entry.
+
+/// The longest stash diff that is shown, in bytes.
+pub const LARGEST_STASH_PATCH: u64 = 262144
+
+/// One entry of the stash.
+pub struct StashEntry {
+    /// The commit that holds it.
+    pub id: str
+    /// Git's name for its current place, `stash@{0}` for the newest.
+    pub selector: str
+    pub subject: str
+    /// When it was made, in seconds since 1970.
+    pub time: i64
+}
+
+/// The stash entries of an opened repository, newest first.
+fn Repo.stash_entries(repo: Repo) -> Vec<StashEntry> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let listing = repo.change(["stash", "list", "--format=%H%x09%gd%x09%ct%x09%gs"])?
+    let entries: Vec<StashEntry> = []
+    for line in std.text.lines(listing) {
+        let fields = std.text.split(line, "\t")
+        if fields.len() < 4 { continue }
+        let time: i64 = try { std.num.parse_i64(fields[2])? } catch { _ => continue }
+        // The subject is the rest of the line, tabs included.
+        let subject = std.text.join(fields.slice(3, fields.len()), "\t")
+        entries.push(StashEntry { id: fields[0].clone(), selector: fields[1].clone(), subject, time })
+    }
+    entries
+}
+
+/// The stash entries, newest first.
+pub fn stashes(path: str) -> Vec<StashEntry> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    open(path)?.stash_entries()?
+}
+
+/// The entry with this id as it stands now.
+fn Repo.stash_with(repo: Repo, id: str) -> StashEntry needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    for entry in repo.stash_entries()? {
+        if entry.id == id { return entry.clone() }
+    }
+    fail refused("That stash is no longer there. Open the list again.")
+}
+
+/// What a stash would change, untracked files included, as a patch cut at `LARGEST_STASH_PATCH`.
+pub fn stash_patch(path: str, id: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let entry = repo.stash_with(id)?
+    let patch = repo.change(["stash", "show", "--patch", "--stat", "--include-untracked", "--no-color", "--no-ext-diff", "--no-textconv", entry.id.clone()])?
+    if patch.len() <= LARGEST_STASH_PATCH { return patch }
+    let cut = patch[0..patch.floor_char_boundary(LARGEST_STASH_PATCH)].clone()
+    cut.push("\n… the rest is not shown.\n")
+    cut
+}
+
+/// Puts a stash's changes into the working tree and keeps the entry, so nothing can be lost. Git
+/// itself refuses to overwrite local changes, and conflicts are left marked in the files.
+pub fn apply_stash(path: str, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let entry = repo.stash_with(id)?
+    repo.require_idle()?
+    try { let _ = repo.change(["stash", "apply", entry.id.clone()])? } catch {
+        Failed { message } => fail refused("The stash is kept. Review the working tree before trying again. $message")
+    }
+}
+
+/// Removes a stash entry for good.
+pub fn drop_stash(path: str, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let entry = repo.stash_with(id)?
+    let _ = repo.change(["stash", "drop", entry.selector.clone()])?
+}

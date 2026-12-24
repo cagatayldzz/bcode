@@ -1,0 +1,201 @@
+namespace ws.git
+
+// Operations with a remote, and the address of it.
+
+/// The folder name `git clone` would pick for `url`: `https://github.com/a/project.git` gives
+/// `project`.
+pub fn repository_name(url: str) -> Option<str> {
+    let trimmed = std.text.trim(url)
+    while trimmed.ends_with("/") { trimmed = trimmed[0..(trimmed.len() - 1)].clone() }
+    let slashes = std.text.split(trimmed, "/")
+    let colons = std.text.split(slashes[slashes.len() - 1], ":")
+    let last = colons[colons.len() - 1].clone()
+    let name = if last.ends_with(".git") { last[0..(last.len() - 4)].clone() } else { last }
+    if name.len() == 0 { .None } else { .Some(name) }
+}
+
+/// Clones `url` into `parent/<repository name>` with the `git` program, so the user's own SSH keys
+/// and credential helpers apply, reporting git's progress. Gives the new folder.
+pub fn clone_repository(url: str, parent: str, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let address = std.text.trim(url)
+    let .Some(name) = repository_name(address) else { fail refused("Enter a repository URL.") }
+    let path = std.path.join(parent, name)
+    let taken = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail refused("Could not look at $path.") }
+    if taken { fail refused("$path already exists.") }
+    let run = run_git(parent, ["clone", "--", address, name], credentials, cancel, on_progress)?
+    if !run.success { fail refused(last_line(run.output)) }
+    path
+}
+
+/// Pushes the current branch; one without an upstream is published to `origin`.
+fn push_current(path: str, login: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let run = run_git(path, ["push"], login, cancel, on_progress)?
+    if !run.success && run.output.contains("no upstream branch") {
+        run = run_git(path, ["push", "--set-upstream", "origin", "HEAD"], login, cancel, on_progress)?
+    }
+    finish(run, "git push failed.")?
+}
+
+/// Pushes the current branch with the `git` program, so the user's own credentials apply.
+/// `on_progress` gets git's progress lines while it runs. With `credentials` they are tried first,
+/// and the user's own login after a refusal.
+pub fn push(path: str, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    with_login(path, credentials) { login => try push_current(path, login, cancel, on_progress) }?
+}
+
+/// Pushes one local branch to `origin` and makes that its upstream, whether or not the folder shows
+/// it. Nothing is checked out.
+pub fn push_branch(path: str, branch: str, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    // The full name keeps a branch called like an option or a tag from being read as one.
+    let refspec = "refs/heads/$branch:refs/heads/$branch"
+    with_login(path, credentials) { login => try { finish(run_git(path, ["push", "--set-upstream", "origin", refspec.clone()], login, cancel, on_progress)?, "git push failed.")? } }?
+}
+
+/// Whether `origin`, as last fetched, has the work of `branch` in `base` or in its default branch:
+/// by a merge, or by a squash or rebase, after which merging the branch again would bring nothing.
+pub fn merged_on_remote(path: str, branch: str, base: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return false }
+        let .Some(tip) = repo.branch_commit(branch)? else { return false }
+        for name in ["refs/remotes/origin/$base", "refs/remotes/origin/HEAD"] {
+            let .Some(target) = repo.resolve("$name^{commit}")? else { continue }
+            if target == tip || repo.descends(target, tip)? { return true }
+            // A squash leaves no trace in the history, so the content is compared instead.
+            let merged = repo.merge_trees(target, tip)?
+            if merged.conflicts.len() == 0 && merged.tree == repo.tree_of(target)? { return true }
+        }
+        false
+    } catch { Failed { .. } => false }
+}
+
+/// Fetches the remote of the current branch and drops the references to branches removed there
+/// (`git fetch --prune`). No local branch is deleted and the working tree does not change.
+pub fn fetch(path: str, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    with_login(path, credentials) { login => try { finish(run_git(path, ["fetch", "--prune"], login, cancel, on_progress)?, "git fetch failed.")? } }?
+}
+
+/// One run of `git pull`, telling apart the pull that stopped with conflicts.
+fn pull_once(path: str, arguments: Vec<str>, login: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let run = run_git(path, arguments, login, cancel, on_progress)?
+    // The state of the repository says what stopped.
+    if !run.success {
+        let state = open(path)?.operation()
+        if state == .Merge { fail refused("The pull has merge conflicts. Resolve them to finish the merge, or abort it.") }
+        if state == .Rebase { fail refused("The pull stopped during rebase. Resolve and stage the conflicts, then continue or abort the rebase.") }
+    }
+    finish(run, "git pull failed.")?
+}
+
+/// Brings in the remote's new commits with `git pull`, pruning removed remote branches. The user's
+/// `pull.rebase` setting is honored; without one the pull merges. A merge that conflicts stays in
+/// progress for the conflict resolver, and the failure says so.
+pub fn pull(path: str, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    let arguments: Vec<str> = ["pull", "--prune"]
+    if repo.config("pull.rebase")?.is_none() {
+        arguments.push("--no-rebase")
+        arguments.push("--no-edit")
+    }
+    with_login(path, credentials) { login => try pull_once(path, arguments, login, cancel, on_progress) }?
+}
+
+/// Moves the checked-out `base` forward to what was last fetched from `origin`, and says which
+/// files that changed. Git refuses rather than overwrite an uncommitted change. Another branch
+/// being checked out is no failure: there is nothing in the folder to move then.
+pub fn fast_forward(path: str, base: str) -> MovedWork needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let here = if checked_out_branch(path) is .Some(head) { head == base } else { false }
+    if !here { return MovedWork { files: [], kept: [] } }
+    let repo = open(path)?
+    repo.require_idle()?
+    let upstream = "refs/remotes/origin/$base"
+    // Read before the move, since afterwards both names show the same files.
+    let files = repo.changed_files(repo.tree_of("HEAD")?, repo.tree_of(upstream)?)?
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let run = run_git(path, ["merge", "--ff-only", upstream], .None, never) { _line => }?
+    let _ = finish(run, "git merge failed.")?
+    MovedWork { files: move files, kept: [] }
+}
+
+/// Pulls over uncommitted changes: they are stashed first and put back after the pull. If putting
+/// them back conflicts, or the pull fails, they stay in the branch's stash and the failure says so.
+pub fn pull_over_local_changes(path: str, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let branch = open(path)?.shorthand()?
+    if branch.len() == 0 { fail refused("There is no branch to pull.") }
+    stash_changes(path, branch)?
+    let printed = ""
+    let pull_failure: Option<str> = .None
+    try { printed = pull(path, credentials, cancel, on_progress)? } catch {
+        Failed { message } => pull_failure = .Some(message.clone())
+    }
+    try { restore_stash(path, branch)? } catch {
+        Failed { message } => {
+            let before = pull_failure ?? "The pull finished, but your changes could not be put back."
+            fail refused("$before Your changes are kept in this branch's stash: $message")
+        }
+    }
+    // Restoring removes the entry; there is nothing more to drop.
+    if pull_failure is .Some(message) { fail refused(message) }
+    printed
+}
+
+/// Takes the last commit back, like `git reset --soft HEAD~1`, and returns the message it had, to
+/// put back in the commit box. Only the commit HEAD is on can be undone, not a merge or the first
+/// commit, and not one a remote branch already has: that would rewrite published history.
+pub fn undo_commit(path: str, id: str) -> Message needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    let .Some(tip) = repo.resolve("HEAD^{commit}")? else { fail refused("There is no commit to undo.") }
+    if tip != id { fail refused("Only the last commit of the branch can be undone.") }
+    let commit = repo.commit_of(tip)?
+    if commit.info.parents.len() == 0 { fail refused("The first commit of a repository cannot be undone.") }
+    if commit.info.parents.len() > 1 { fail refused("A merge commit cannot be undone here.") }
+    if repo.is_on_remote(tip)? { fail refused("This commit is already on the remote; undoing it would rewrite published history.") }
+    let _ = repo.change(["reset", "--soft", commit.info.parents[0].clone(), "--"])?
+    split_message(commit.message)
+}
+
+/// The name of the remote the current branch follows, else `origin`, else the first remote;
+/// `.None` without remotes.
+fn Repo.main_remote_name(repo: Repo) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let remotes = repo.remotes()?
+    if repo.head_ref()? is .Some(name) && without_prefix(name, "refs/heads/") is .Some(branch) {
+        if repo.config("branch.$branch.remote")? is .Some(followed) && followed != "." { return .Some(followed.clone()) }
+    }
+    if remotes.contains("origin") { return .Some("origin") }
+    if remotes.len() == 0 { .None } else { .Some(remotes[0].clone()) }
+}
+
+/// The URL of the remote the current branch follows, else `origin`, else the first remote.
+pub fn remote_url(path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        let .Some(name) = repo.main_remote_name()? else { return .None }
+        repo.config("remote.$name.url")?
+    } catch { Failed { .. } => .None }
+}
+
+/// Points the remote that `remote_url` reports at `url`, or adds `origin` when there is no remote
+/// yet. Branches keep following the same remote.
+pub fn set_remote_url(path: str, url: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let address = std.text.trim(url)
+    if address.len() == 0 || std.text.split_whitespace(address).len() > 1 {
+        fail refused("The remote address must not be empty or contain spaces.")
+    }
+    if address.starts_with("-") { fail refused("The remote address must not start with a dash.") }
+    let .Some(repo) = try_open(path)? else { fail refused("This folder is not a Git repository.") }
+    if repo.main_remote_name()? is .Some(name) {
+        let _ = repo.change(["remote", "set-url", name.clone(), address])?
+    } else {
+        let _ = repo.change(["remote", "add", "origin", address])?
+    }
+}
+
+/// How many remotes the repository has; none outside a repository.
+pub fn remote_count(path: str) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return 0 }
+        repo.remotes()?.len()
+    } catch { Failed { .. } => 0 }
+}

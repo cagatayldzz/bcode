@@ -1,0 +1,43 @@
+namespace ws.git
+
+// The rules a commit subject can be asked to follow.
+
+/// The types the Conventional Commits convention and its common extensions use.
+const TYPES: [str; 11] = ["feat", "fix", "build", "chore", "ci", "docs", "perf", "refactor", "revert", "style", "test"]
+
+/// Whether the text is one of `TYPES`.
+fn is_commit_type(kind: str) -> bool {
+    for known in TYPES { if known == kind { return true } }
+    false
+}
+
+/// Checks a subject line against Conventional Commits: `type(scope)!: description`. The failure
+/// says what to change. Subjects Git writes itself (merges, reverts, fixups) pass.
+pub fn check_conventional(subject: str) fails { Failed } {
+    for start in ["Merge ", "Revert \"", "fixup! ", "squash! ", "amend! "] {
+        if subject.starts_with(start) { return }
+    }
+    let shape = "Write the subject as type(scope): description, for example \"fix(editor): keep the cursor\"."
+    let cut: Option<u64> = try { .Some(subject.find(": ")?) } catch { _ => .None }
+    let .Some(at) = cut else { fail refused(shape) }
+    let head = subject[0..at].clone()
+    let description = subject[(at + 2)..subject.len()].clone()
+    if head.ends_with("!") { head = head[0..(head.len() - 1)].clone() }
+    let kind = head.clone()
+    let scope: Option<str> = .None
+    if head.contains("(") {
+        let parts = std.text.split(head, "(")
+        kind = parts[0].clone()
+        let rest = head[(kind.len() + 1)..head.len()].clone()
+        if !rest.ends_with(")") { fail refused(shape) }
+        scope = .Some(rest[0..(rest.len() - 1)].clone())
+    }
+    if !is_commit_type(kind) {
+        let all: Vec<str> = []
+        for known in TYPES { all.push(known.clone()) }
+        let list = std.text.join(all, ", ")
+        fail refused("\"$kind\" is not a Conventional Commits type. Use one of: $list.")
+    }
+    if scope is .Some(inside) && (std.text.trim(inside).len() == 0 || inside.contains("(") || inside.contains(")")) { fail refused(shape) }
+    if std.text.trim(description).len() == 0 { fail refused(shape) }
+}

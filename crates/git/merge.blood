@@ -1,0 +1,277 @@
+namespace ws.git
+
+// Starts, resolves, and finishes a merge in the repository's working tree.
+
+/// A conflicting path and its available index sides.
+pub struct MergeFile {
+    pub path: str
+    pub conflicts: u64
+    pub ours: bool
+    pub theirs: bool
+    pub can_choose_side: bool
+}
+
+/// The head identities and outstanding files of one merge in progress.
+pub struct MergeState {
+    head: str
+    incoming: str
+    pub current_branch: str
+    pub files: Vec<MergeFile>
+}
+
+/// Selects the current or incoming version of a conflicted file.
+@derive(Copy, Eq)
+pub enum MergeSide {
+    Current
+    Incoming
+}
+
+/// Whether starting a merge succeeded or left conflicts to resolve.
+pub enum MergeOutcome {
+    Finished
+    Conflicted { state: MergeState }
+}
+
+/// Runs a command at the top of the working tree, with names taken literally.
+fn Repo.merge_command(repo: Repo, arguments: Vec<str>) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let invocation = write_invocation(repo.root, arguments, repo.environment)
+    invocation.environment.push(ws.process.Variable { name: "GIT_LITERAL_PATHSPECS", value: "1" })
+    started(invocation)?
+}
+
+/// Keeps Git's words when a merge command fails.
+fn checked_merge(output: ws.process.Output) fails { Failed } {
+    if output.success { return }
+    // Local changes in the way: name the files and say what to do.
+    if overwritten_files_message(output.stderr) is .Some(refusal) { fail refused(refusal) }
+    fail refused(failure_text(output))
+}
+
+/// The unmerged entries of the index.
+fn Repo.unmerged(repo: Repo) -> Vec<Stage> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let stages: Vec<Stage> = []
+    for record in std.text.split(repo.read(["-C", repo.root.clone(), "ls-files", "--unmerged", "-z"])?, "\0") {
+        if parse_stage(record) is .Some(stage) { stages.push(stage.clone()) }
+    }
+    stages
+}
+
+/// How many conflict blocks the file at `path` still holds; 1 when it cannot be read or is large.
+fn marker_count(path: str) -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    try {
+        let found = std.sys.Fs.stat(path)?
+        if found.kind == .File && found.len <= 1048576 {
+            for line in std.text.lines(std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())) {
+                if line.starts_with("<<<<<<< ") { count += 1 }
+            }
+        }
+    } catch { std.sys.IoError { .. } => return 1 }
+    if count == 0 { 1 } else { count }
+}
+
+/// The unresolved paths and their sides, sorted by path.
+fn Repo.merge_files(repo: Repo) -> Vec<MergeFile> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let files: Vec<MergeFile> = []
+    for stage in repo.unmerged()? {
+        let at: Option<u64> = .None
+        for i in 0..files.len() { if files[i].path == stage.path { at = .Some(i) } }
+        if at is .None {
+            files.push(MergeFile { path: stage.path.clone(), conflicts: marker_count("${repo.root}/${stage.path}"), ours: false, theirs: false, can_choose_side: true })
+            at = .Some(files.len() - 1)
+        }
+        let i = at ?? 0
+        if stage.stage == 2 { files[i].ours = true }
+        if stage.stage == 3 { files[i].theirs = true }
+        // A submodule cannot be chosen like a file.
+        if stage.blob.mode == "160000" { files[i].can_choose_side = false }
+    }
+    files.sort_by { (a: MergeFile, b: MergeFile) -> std.Ordering => a.path.cmp(b.path) }
+    files
+}
+
+/// Reads Git's merge metadata and conflicts into the state the merge view shows.
+pub fn read_merge(path: str) -> MergeState needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    if repo.operation() != .Merge { fail refused("There is no merge in progress.") }
+    let .Some(incoming) = text_of("${repo.git_dir}/MERGE_HEAD") else { fail refused("Could not read the incoming commit.") }
+    let files = repo.merge_files()?
+    let current = repo.shorthand()?
+    let head = repo.commit_id("HEAD")?
+    MergeState { head, incoming: incoming.clone(), current_branch: current, files: move files }
+}
+
+/// Begins merging the chosen branch after confirming the current branch still matches.
+pub fn start_merge(path: str, branch: str, current_branch: str) -> MergeOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if branch.starts_with("-") || std.text.trim(branch).len() == 0 { fail refused("Select a branch to merge.") }
+    let repo = open(path)?
+    if repo.operation() != .Idle || repo.shorthand()? != current_branch {
+        fail refused("The repository or current branch changed. Refresh before merging.")
+    }
+    // Uncommitted changes are fine: git itself refuses when the merge would overwrite them.
+    let output = repo.merge_command(["merge", "--no-ff", "--no-edit", "--", branch.clone()])?
+    if output.success { return .Finished }
+    if repo.operation() == .Merge { return .Conflicted { state: read_merge(path)? } }
+    checked_merge(output)?
+    .Finished
+}
+
+/// Merges over uncommitted changes: they are set aside in the branch's stash first. A merge that
+/// finishes puts them back; with conflicts, or when the merge fails, they stay safe.
+pub fn start_merge_over_local_changes(path: str, branch: str, current_branch: str) -> MergeOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    stash_changes(path, current_branch)?
+    let finished = false
+    try {
+        let outcome = start_merge(path, branch, current_branch)?
+        match move outcome {
+            // The conflicts are resolved first; the changes wait in the stash meanwhile.
+            .Conflicted { state } => return .Conflicted { state: move state }
+            .Finished => finished = true
+        }
+    } catch {
+        Failed { message } => {
+            // A failed merge changes nothing, so the changes are put back at once.
+            try { restore_stash(path, current_branch)? } catch {
+                Failed { message: restore } => fail refused("$message Your changes are kept in this branch's stash: $restore")
+            }
+            fail refused(message)
+        }
+    }
+    try { restore_stash(path, current_branch)? } catch {
+        Failed { message } => fail refused("The merge finished, but your changes could not be put back. They are kept in this branch's stash: $message")
+    }
+    .Finished
+}
+
+/// Compares the endpoints so that an earlier dialog cannot act on a different merge.
+pub fn MergeState.same_merge(state: MergeState, other: MergeState) -> bool {
+    state.head == other.head && state.incoming == other.incoming && state.current_branch == other.current_branch
+}
+
+/// Reads the latest conflicts while checking that it is still the same merge.
+pub fn MergeState.refresh(state: MergeState, path: str) -> MergeState needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let current = read_merge(path)?
+    if !state.same_merge(current) { fail refused("The merge in this repository changed. Reopen the conflict resolver.") }
+    current
+}
+
+/// Stages the chosen side of a conflict, then reloads the remaining conflicts.
+pub fn MergeState.resolve(state: MergeState, path: str, file: str, side: MergeSide) -> MergeState needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let current = state.refresh(path)?
+    let exists: Option<bool> = .None
+    for item in current.files {
+        if item.path == file && item.can_choose_side { exists = .Some(if side == .Current { item.ours } else { item.theirs }) }
+    }
+    let .Some(present) = exists else { fail refused("This file no longer has a conflict that can be resolved by choosing a side.") }
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    if present {
+        let flag = if side == .Current { "--ours" } else { "--theirs" }
+        checked_merge(repo.merge_command(["checkout", flag.clone(), "--", file.clone()])?)?
+        checked_merge(repo.merge_command(["add", "--", file.clone()])?)?
+    } else {
+        checked_merge(repo.merge_command(["rm", "-f", "--", file.clone()])?)?
+    }
+    state.refresh(path)?
+}
+
+/// Restores the conflict of a file from the recorded merge sides.
+pub fn MergeState.undo(state: MergeState, path: str, file: str) -> MergeState needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let _current = state.refresh(path)?
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    let recorded = repo.merge_command(["ls-files", "--resolve-undo", "--", file.clone()])?
+    if recorded.stdout.len() == 0 { fail refused("Git no longer has a conflict resolution to undo for this file.") }
+    if !repo.merge_command(["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--", file.clone()])?.success {
+        fail refused("Save or set aside unstaged edits to this file before undoing its resolution.")
+    }
+    checked_merge(repo.merge_command(["checkout", "-m", "--", file.clone()])?)?
+    state.refresh(path)?
+}
+
+/// Continues or aborts only the merge this state stands for.
+pub fn MergeState.finish(state: MergeState, path: str, abort: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let current = state.refresh(path)?
+    if !abort && current.files.len() > 0 { fail refused("Resolve and stage every conflicted file before continuing.") }
+    let repo = open(path)?
+    let flag = if abort { "--abort" } else { "--continue" }
+    checked_merge(repo.merge_command(["merge", flag.clone()])?)?
+}
+
+/// What happened to a conflicted file on each side.
+@derive(Copy, Eq)
+pub enum ConflictKind {
+    /// Both sides changed it.
+    BothModified
+    /// Both sides added a file at this path.
+    AddedByBoth
+    /// This branch deleted it, the other changed it.
+    DeletedByUs
+    /// The other branch deleted it, this one changed it.
+    DeletedByThem
+    /// Both sides deleted it.
+    DeletedByBoth
+}
+
+/// The three versions of a conflicted file. A side that does not have the file is `.None`; for a
+/// file that is not text `binary` says so.
+pub struct ConflictVersions {
+    pub kind: ConflictKind
+    pub base: Option<str>
+    pub ours: Option<str>
+    pub theirs: Option<str>
+    pub binary: bool
+}
+
+/// Reads the base, ours and theirs versions of a conflicted file of the merge in progress.
+pub fn conflict_versions(path: str, file: str) -> ConflictVersions needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    let ids: Vec<str> = ["", "", ""]
+    let found = false
+    for stage in repo.unmerged()? {
+        if stage.path == file && stage.stage >= 1 && stage.stage <= 3 {
+            ids[stage.stage - 1] = stage.blob.id.clone()
+            found = true
+        }
+    }
+    if !found { fail refused("$file has no conflict in this merge.") }
+    let has_base = ids[0].len() > 0
+    let has_ours = ids[1].len() > 0
+    let has_theirs = ids[2].len() > 0
+    let kind: ConflictKind = if !has_base && has_ours && has_theirs {
+        .AddedByBoth
+    } else if has_base && !has_ours && has_theirs {
+        .DeletedByUs
+    } else if has_base && has_ours && !has_theirs {
+        .DeletedByThem
+    } else if !has_ours && !has_theirs {
+        .DeletedByBoth
+    } else {
+        .BothModified
+    }
+    let binary = false
+    let texts: Vec<Option<str>> = []
+    for id in ids {
+        let text: Option<str> = .None
+        if id.len() > 0 {
+            let bytes = repo.blob_bytes(id)?
+            if is_binary(bytes) {
+                binary = true
+            } else {
+                try { text = .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { std.Malformed { .. } => binary = true }
+            }
+        }
+        texts.push(text)
+    }
+    ConflictVersions { kind, base: texts[0].clone(), ours: texts[1].clone(), theirs: texts[2].clone(), binary }
+}
+
+/// How many conflict blocks a file still has. A marker that belongs to no complete block counts too,
+/// so a half-edited file is not mistaken for a resolved one.
+pub fn unresolved_conflicts(text: str) -> u64 {
+    let complete = conflict_regions(text).len()
+    let openings: u64 = 0
+    for line in std.text.lines(text) { if line.starts_with("<<<<<<<") { openings += 1 } }
+    std.num.max(complete, openings)
+}

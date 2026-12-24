@@ -1,0 +1,114 @@
+namespace ws.git
+
+// Work that waits on its branch, taken out of the folder that shows the base and brought back when
+// it is worked on again. Only files of the folder change: no branch, no index and no other change
+// in them.
+
+/// What moving work out of or into the folder did; the paths are relative to the repository.
+pub struct MovedWork {
+    /// The files that were changed.
+    pub files: Vec<str>
+    /// The files left as they are, since other edits overlap the work or are staged.
+    pub kept: Vec<str>
+}
+
+/// Takes the work of `branch` out of the folder. Nothing happens unless the folder shows `base`.
+pub fn set_work_aside(path: str, branch: str, base: str) -> MovedWork needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    move_work(path, branch, base, true)?
+}
+
+/// Puts the work of `branch` back into the folder, so that it can be worked on. Nothing happens
+/// unless the folder shows `base`.
+pub fn bring_work_back(path: str, branch: str, base: str) -> MovedWork needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    move_work(path, branch, base, false)?
+}
+
+/// The best common ancestor of two commits.
+fn Repo.merge_base(repo: Repo, a: str, b: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    first_line(repo.read(["merge-base", a.clone(), b.clone()])?)
+}
+
+/// The commit the work of a branch starts from: the newest one it shares with the local base or with
+/// that of `origin`, which is newer once conflicts with `origin` were resolved on the branch.
+fn Repo.start_of(repo: Repo, tip: str, head: str, base: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let local = repo.merge_base(head, tip)?
+    if repo.remote_tip(base)? is .Some(remote) {
+        let shared: Option<str> = try { .Some(repo.merge_base(remote, tip)?) } catch { Failed { .. } => .None }
+        if shared is .Some(found) && repo.descends(found, local)? { return found.clone() }
+    }
+    local
+}
+
+/// Changes each file of the work from the version with it to the one without (`aside`), or the other
+/// way round, keeping what else was changed in the folder.
+fn move_work(path: str, branch: str, base: str, aside: bool) -> MovedWork needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    let moved: Vec<str> = []
+    let kept: Vec<str> = []
+    if !repo.is_checked_out(base)? { return MovedWork { files: move moved, kept: move kept } }
+    repo.require_idle()?
+    let (head, tip) = repo.merge_sides(branch, base)?
+    let start = repo.tree_of(repo.start_of(tip, head, base)?)?
+    let work = repo.tree_of(tip)?
+    let head_tree = repo.tree_of(head)?
+    let files = repo.changed_files(start, work)?
+    let at_start = repo.tree_versions(start)?
+    let at_work = repo.tree_versions(work)?
+    let at_head = repo.tree_versions(head_tree)?
+
+    // What the folder holds now, read through Git's own filters into a copy of the index.
+    let scratch = Scratch.create_in(repo.git_dir, "aside")?
+    defer scratch.remove()
+    let folder = "${scratch.path}/folder"
+    let result = "${scratch.path}/result"
+    repo.copy_index("${repo.git_dir}/index", folder)?
+    let staged = repo.index_versions(folder)?
+    repo.add_from_folder(folder, files)?
+    let _ = repo.indexed(result, ["read-tree", head.clone()])?
+    let in_folder = repo.index_versions(folder)?
+
+    // Everything is decided before the first file is written.
+    let writes: Vec<str> = []
+    let versions: Vec<Option<Blob>> = []
+    for file in files {
+        let with_work = at_work.lookup(file)
+        let without = at_start.lookup(file)
+        let before = if aside { with_work.clone() } else { without.clone() }
+        let after = if aside { without.clone() } else { with_work.clone() }
+        let now = in_folder.lookup(file)
+        if now == after { continue }
+        // Staged changes are the user's own preparation of a commit.
+        if staged.lookup(file) != at_head.lookup(file) {
+            kept.push(file.clone())
+            continue
+        }
+        if now == before {
+            writes.push(file.clone())
+            versions.push(move after)
+            continue
+        }
+        let next: Option<Blob> = .None
+        if before is .Some(ancestor) && now is .Some(ours) && after is .Some(theirs) {
+            if repo.combined(ancestor, ours, theirs)? is .Some(id) {
+                let mode = if ours.mode == ancestor.mode { theirs.mode.clone() } else { ours.mode.clone() }
+                next = .Some(Blob { id: id.clone(), mode })
+            }
+        }
+        if next.is_none() {
+            kept.push(file.clone())
+        } else if next != now {
+            writes.push(file.clone())
+            versions.push(move next)
+        }
+    }
+    for i in 0..writes.len() {
+        let file = writes[i].clone()
+        if versions[i] is .Some(blob) {
+            let _ = repo.indexed(result, ["update-index", "--add", "--cacheinfo", "${blob.mode},${blob.id},$file"])?
+        }
+        repo.write_merged(result, file, versions[i].is_some())?
+        moved.push(file)
+    }
+    MovedWork { files: move moved, kept: move kept }
+}

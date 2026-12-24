@@ -252,35 +252,35 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/git/tests/branches.rs` (#11)
 
-- [ ] the_file_timeline_tracks_only_the_selected_literal_path
-- [ ] a_new_branch_is_created_and_checked_out
-- [ ] bad_and_duplicate_branch_names_are_refused
-- [ ] a_branch_in_a_repository_without_commits_renames_the_unborn_one
-- [ ] switching_moves_the_files_and_keeps_uncommitted_work
-- [ ] a_switch_that_would_overwrite_changes_is_refused_and_loses_nothing
-- [ ] switching_to_a_missing_branch_fails
-- [ ] the_diff_of_several_files_names_each_of_them
-- [ ] pushing_publishes_a_branch_that_has_no_upstream_yet
-- [ ] pushing_without_a_remote_reports_git_s_message
-- [ ] a_repository_without_a_remote_has_no_sync_status
-- [ ] a_repository_without_commits_has_nothing_to_publish
-- [ ] a_branch_not_yet_pushed_has_no_upstream_and_then_counts_commits_ahead
-- [ ] fetching_shows_new_remote_commits_as_behind_and_pulling_catches_up
-- [ ] fetching_a_release_tag_invalidates_history_without_moving_the_branch
-- [ ] a_push_reports_git_s_progress_while_it_runs
-- [ ] the_remote_url_and_the_last_commit_summary_are_read
+- [x] the_file_timeline_tracks_only_the_selected_literal_path
+- [x] a_new_branch_is_created_and_checked_out
+- [x] bad_and_duplicate_branch_names_are_refused
+- [x] a_branch_in_a_repository_without_commits_renames_the_unborn_one
+- [x] switching_moves_the_files_and_keeps_uncommitted_work
+- [x] a_switch_that_would_overwrite_changes_is_refused_and_loses_nothing
+- [x] switching_to_a_missing_branch_fails
+- [x] the_diff_of_several_files_names_each_of_them
+- [x] pushing_publishes_a_branch_that_has_no_upstream_yet
+- [x] pushing_without_a_remote_reports_git_s_message
+- [x] a_repository_without_a_remote_has_no_sync_status
+- [x] a_repository_without_commits_has_nothing_to_publish
+- [x] a_branch_not_yet_pushed_has_no_upstream_and_then_counts_commits_ahead
+- [x] fetching_shows_new_remote_commits_as_behind_and_pulling_catches_up
+- [x] fetching_a_release_tag_invalidates_history_without_moving_the_branch
+- [x] a_push_reports_git_s_progress_while_it_runs
+- [x] the_remote_url_and_the_last_commit_summary_are_read
 - [ ] credentials_reach_git_through_the_helper_and_stay_out_of_debug_output
 - [ ] a_refused_token_is_followed_by_the_users_own_login_and_the_message_says_both_failed
-- [ ] a_rejected_push_gives_the_reason_not_git_s_last_line
-- [ ] a_push_refused_for_workflow_files_says_which_permission_is_missing
-- [ ] the_quick_status_counts_changes_and_says_whether_a_push_is_waiting
-- [ ] a_repository_without_a_remote_never_waits_for_a_push
-- [ ] preview_versions_read_added_modified_and_deleted_files
-- [ ] the_working_tree_patch_includes_staged_unstaged_and_untracked_files
-- [ ] a_diff_of_many_files_matches_bracketed_paths_literally
-- [ ] a_new_branch_takes_the_changes_along_or_leaves_them_stashed
-- [ ] renamed_previews_read_the_original_path_and_binary_patches_track_edits
-- [ ] a_push_behind_the_remote_says_to_fetch_first_and_a_fetch_then_shows_the_commits
+- [x] a_rejected_push_gives_the_reason_not_git_s_last_line
+- [x] a_push_refused_for_workflow_files_says_which_permission_is_missing
+- [x] the_quick_status_counts_changes_and_says_whether_a_push_is_waiting
+- [x] a_repository_without_a_remote_never_waits_for_a_push
+- [x] preview_versions_read_added_modified_and_deleted_files
+- [x] the_working_tree_patch_includes_staged_unstaged_and_untracked_files
+- [x] a_diff_of_many_files_matches_bracketed_paths_literally
+- [x] a_new_branch_takes_the_changes_along_or_leaves_them_stashed
+- [x] renamed_previews_read_the_original_path_and_binary_patches_track_edits
+- [x] a_push_behind_the_remote_says_to_fetch_first_and_a_fetch_then_shows_the_commits
 
 ## `crates/git/tests/claims.rs` (#11)
 
@@ -503,13 +503,13 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/git/tests/staging.rs` (#11)
 
-- [ ] staging_one_hunk_can_be_committed_without_other_edits_to_the_same_file
-- [ ] unstaging_one_hunk_leaves_other_staged_hunks_and_the_worktree_untouched
-- [ ] an_edited_or_reindexed_diff_requires_a_fresh_selection
-- [ ] a_new_binary_file_can_be_staged_and_unstaged_before_the_first_commit
-- [ ] restaging_a_rename_updates_the_destination_when_the_source_is_already_out_of_the_index
-- [ ] changed_spans_tell_which_lines_each_hunk_changes_and_where_hunks_meet
-- [ ] several_hunks_can_be_staged_in_one_step
+- [x] staging_one_hunk_can_be_committed_without_other_edits_to_the_same_file
+- [x] unstaging_one_hunk_leaves_other_staged_hunks_and_the_worktree_untouched
+- [x] an_edited_or_reindexed_diff_requires_a_fresh_selection
+- [x] a_new_binary_file_can_be_staged_and_unstaged_before_the_first_commit
+- [x] restaging_a_rename_updates_the_destination_when_the_source_is_already_out_of_the_index
+- [x] changed_spans_tell_which_lines_each_hunk_changes_and_where_hunks_meet
+- [x] several_hunks_can_be_staged_in_one_step
 
 ## `crates/git/tests/stash_bisect_lfs.rs` (#11)
 

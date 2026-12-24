@@ -1,0 +1,207 @@
+namespace ws.git
+
+// Who changed what in a folder that several conversations share. The folder is looked at after each
+// step of a conversation, and what differs from the look before is that conversation's part. Parts
+// are put on its branch without the rest of the file.
+
+/// One change of one file: what it held before and after. `.None` is a file that is not there.
+@derive(Eq)
+pub struct Part {
+    /// Relative to the repository.
+    pub file: str
+    pub before: Option<Blob>
+    pub after: Option<Blob>
+}
+
+/// A copy of a version.
+fn copied_version(version: Option<Blob>) -> Option<Blob> {
+    if version is .Some(blob) { .Some(Blob { id: blob.id.clone(), mode: blob.mode.clone() }) } else { .None }
+}
+
+/// A folder as it was last seen. What each conversation changed is taken out of the difference as
+/// soon as it is known. `close` removes what it keeps on disk.
+pub struct FolderWatch {
+    repo: Repo
+    /// Holds an index of its own, which stays: only files that changed since the last look are read
+    /// again.
+    scratch: Scratch
+    seen: str
+    head: Option<str>
+}
+
+/// Starts with the folder as it is now: nothing in it belongs to anybody who claims later.
+pub fn FolderWatch.begin(path: str) -> FolderWatch needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    // Outside the repository, so that an app that is ended leaves nothing in it.
+    let scratch = Scratch.create()?
+    let index = "${scratch.path}/index"
+    let source = "${repo.git_dir}/index"
+    let present = try { std.sys.Fs.exists(source)? } catch { std.sys.IoError { .. } => false }
+    if present { repo.copy_index(source, index)? } else { let _ = repo.indexed(index, ["read-tree", "--empty"])? }
+    let watch = FolderWatch { repo: move repo, scratch: move scratch, seen: "", head: .None }
+    let (seen, head) = watch.look()?
+    watch.seen = seen
+    watch.head = head
+    watch
+}
+
+/// Removes the private index.
+pub fn FolderWatch.close(watch: FolderWatch) needs { std.sys.Fs } { watch.scratch.remove() }
+
+/// The top folder of the repository.
+pub fn FolderWatch.root(watch: FolderWatch) -> str { watch.repo.root.clone() }
+
+/// Writes what the folder holds as a tree and gives it with the current commit. The user's index is
+/// not touched.
+fn FolderWatch.look(watch: FolderWatch) -> (str, Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let index = "${watch.scratch.path}/index"
+    let _ = watch.repo.indexed(index, ["add", "--all"])?
+    let tree = watch.repo.write_tree(index)?
+    let head = watch.repo.resolve("HEAD")?
+    (tree, move head)
+}
+
+/// Counts these files (relative to the repository) as seen the way they are now, after the app
+/// itself changed them, so that no conversation is given that change.
+pub fn FolderWatch.forget(mut watch: FolderWatch, files: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let (now, _head) = watch.look()?
+    let new_files = watch.repo.tree_versions(now)?
+    let names: Vec<str> = []
+    let versions: Vec<Option<Blob>> = []
+    for file in files {
+        names.push(file.clone())
+        versions.push(new_files.lookup(file))
+    }
+    watch.seen = watch.repo.updated_tree(watch.seen, names, versions)?
+}
+
+/// The path of a file in the repository, also when it was named through a link; `.None` outside it.
+fn relative_to(root: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    if without_prefix(file, "$root/") is .Some(inside) { return .Some(inside.clone()) }
+    // The file itself may be gone or be a link, so only its folder is resolved.
+    let parts = std.text.split(file, "/")
+    let name = parts[parts.len() - 1].clone()
+    let folder = try { std.path.parent(file)? } catch { _ => return .None }
+    let place = "${canonical(folder)}/$name"
+    let top = canonical(root)
+    without_prefix(place, "$top/")
+}
+
+/// Takes what changed since the last look: in `file` (absolute) only, or everywhere when a command
+/// ran that names no file. What is left stays for whoever made it.
+pub fn FolderWatch.claim(mut watch: FolderWatch, file: Option<str>) -> Vec<Part> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let (now, head) = watch.look()?
+    let old = watch.seen.clone()
+    let landed: Option<str> = .None
+    if head != watch.head {
+        let on_top = false
+        if watch.head is .Some(before) && head is .Some(after) { on_top = watch.repo.descends(after, before)? }
+        // A switched branch changes files that nobody worked on.
+        if !on_top {
+            watch.seen = now.clone()
+            watch.head = head.clone()
+            return []
+        }
+        // Commits that arrived, by a merge or a pull, brought their files along.
+        if head is .Some(after) { landed = .Some(watch.repo.tree_of(after)?) }
+    }
+    let wanted: Option<Option<str>> = .None
+    if file is .Some(named) { wanted = .Some(relative_to(watch.repo.root, named)) }
+    let old_files = watch.repo.tree_versions(old)?
+    let new_files = watch.repo.tree_versions(now)?
+    let arrived_files: Map<str, Blob> = Map.new()
+    if landed is .Some(tree) { arrived_files = watch.repo.tree_versions(tree)? }
+    let claimed: Vec<Part> = []
+    let settled: Vec<str> = []
+    let settled_versions: Vec<Option<Blob>> = []
+    for name in watch.repo.changed_files(old, now)? {
+        let before = old_files.lookup(name)
+        let after = new_files.lookup(name)
+        let arrived = landed.is_some() && arrived_files.lookup(name) == after
+        // A submodule's content is not in this repository.
+        let nested = false
+        if before is .Some(blob) && blob.mode == "160000" { nested = true }
+        if after is .Some(blob) && blob.mode == "160000" { nested = true }
+        let mine = true
+        if wanted is .Some(only) { mine = if only is .Some(path) { path == name } else { false } }
+        if arrived || nested || mine {
+            settled.push(name.clone())
+            settled_versions.push(copied_version(after))
+        }
+        if !arrived && !nested && mine { claimed.push(Part { file: name.clone(), before: move before, after: move after }) }
+    }
+    watch.seen = if wanted.is_none() { now.clone() } else { watch.repo.updated_tree(old, settled, settled_versions)? }
+    watch.head = head.clone()
+    claimed
+}
+
+/// A tree with other versions of some files.
+fn Repo.updated_tree(repo: Repo, tree: str, files: Vec<str>, versions: Vec<Option<Blob>>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    if files.len() == 0 { return tree.clone() }
+    let scratch = Scratch.create()?
+    defer scratch.remove()
+    let index = "${scratch.path}/index"
+    let _ = repo.indexed(index, ["read-tree", tree.clone()])?
+    let input = std.bytes.Bytes.new()
+    for i in 0..files.len() {
+        // Mode 0 takes the path out of the index.
+        let entry = if versions[i] is .Some(blob) { "${blob.mode} ${blob.id}" } else { "0 ${std.text.repeat("0", tree.len())}" }
+        let file = files[i].clone()
+        input.push_str("$entry\t$file")
+        input.push_byte(0)
+    }
+    let output = repo.with_index(index, ["update-index", "-z", "--index-info"], std.text.from_utf8_lossy(input.view_of()))?
+    if !output.success { fail refused(command_failure(output)) }
+    repo.write_tree(index)?
+}
+
+/// One change made to another version of the file; `.None` when it cannot be told apart from what
+/// that version lacks.
+fn Repo.combine_part(repo: Repo, part: Part, now: Option<Blob>) -> Option<Option<Blob>> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    if now == part.before { return .Some(copied_version(part.after)) }
+    if now == part.after { return .Some(copied_version(now)) }
+    if part.before is .Some(before) && now is .Some(here) && part.after is .Some(after) {
+        if repo.combined(before, here, after)? is .Some(id) {
+            let mode = if before.mode == after.mode { here.mode.clone() } else { after.mode.clone() }
+            return .Some(.Some(Blob { id: id.clone(), mode }))
+        }
+    }
+    .None
+}
+
+/// Makes the changes to the files of `tree`, in their order. Gives the new tree and the files left
+/// as they were, because a change builds on lines the tree does not have.
+fn Repo.apply_parts(repo: Repo, tree: str, parts: Vec<Part>) -> (str, Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let names: Vec<str> = []
+    let versions: Vec<Option<Blob>> = []
+    let tangled: Vec<str> = []
+    let original: Map<str, Blob> = Map.new()
+    if parts.len() > 0 { original = repo.tree_versions(tree)? }
+    for part in parts {
+        if part.file.len() == 0 || tangled.contains(part.file) { continue }
+        let at: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == part.file { at = .Some(i) } }
+        let now = if at is .Some(i) { copied_version(versions[i]) } else { original.lookup(part.file) }
+        if repo.combine_part(part, now)? is .Some(version) {
+            if at is .Some(i) {
+                versions[i] = copied_version(version)
+            } else {
+                names.push(part.file.clone())
+                versions.push(copied_version(version))
+            }
+        } else {
+            tangled.push(part.file.clone())
+        }
+    }
+    let kept: Vec<str> = []
+    let kept_versions: Vec<Option<Blob>> = []
+    for i in 0..names.len() {
+        if tangled.contains(names[i]) { continue }
+        kept.push(names[i].clone())
+        kept_versions.push(copied_version(versions[i]))
+    }
+    let id = repo.updated_tree(tree, kept, kept_versions)?
+    tangled.sort()
+    (id, move tangled)
+}

@@ -1,0 +1,65 @@
+namespace ws.git
+
+// A repository whose HEAD names a branch that does not exist, and the one step that puts it right.
+
+/// What makes HEAD point at a commit again.
+@derive(Eq)
+pub enum HeadRepair {
+    /// The repository has no commits at all: an empty first one creates the branch.
+    FirstCommit
+    /// There are local branches, only not the one HEAD names.
+    Switch { branch: str }
+    /// Only the remote has branches: a local branch that follows one is made.
+    Track { branch: str }
+}
+
+/// The branch to go to: `main`, else `master`, else the first by name.
+fn preferred(tips: Vec<BranchTip>, remote: bool) -> Option<str> {
+    let best: Option<str> = .None
+    let best_key = ""
+    for tip in tips {
+        if tip.remote != remote { continue }
+        let parts = std.text.split(tip.name, "/")
+        let short = parts[parts.len() - 1].clone()
+        let rank = if short == "main" { "0" } else if short == "master" { "1" } else { "2" }
+        let key = "$rank${tip.name}"
+        if best.is_none() || key.cmp(best_key) == .Less {
+            best = .Some(tip.name.clone())
+            best_key = key
+        }
+    }
+    best
+}
+
+/// The step the repository needs; `.None` when HEAD is fine or there is no repository to read.
+pub fn head_repair(path: str) -> Option<HeadRepair> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        // Only a missing branch is repaired here.
+        if repo.resolve("HEAD")?.is_some() { return .None }
+        let .Some(name) = repo.head_ref()? else { return .None }
+        if repo.resolve(name)?.is_some() { return .None }
+        let tips = repo.branch_tips()?
+        if preferred(tips, false) is .Some(branch) { return .Some(.Switch { branch: branch.clone() }) }
+        if preferred(tips, true) is .Some(branch) { return .Some(.Track { branch: branch.clone() }) }
+        .Some(.FirstCommit)
+    } catch { Failed { .. } => .None }
+}
+
+/// Carries out `repair` with the `git` program, so that the user's identity, hooks and signing apply.
+pub fn repair_head(path: str, repair: HeadRepair) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    // The repository may have changed since the button was drawn.
+    let now = head_repair(path)
+    let same = if now is .Some(found) { found == repair } else { false }
+    if !same { fail refused("The repository has changed since it was read. Try again.") }
+    let repo = open(path)?
+    repo.require_idle()?
+    let arguments: Vec<str> = match repair {
+        // `--only` with no paths leaves whatever is staged out of the commit, and staged.
+        .FirstCommit => ["commit", "--allow-empty", "--only", "-m", "Initial commit"]
+        .Switch { branch } => ["switch", branch.clone()]
+        .Track { branch } => ["switch", "--track", branch.clone()]
+    }
+    let output = repo.act(arguments)?
+    if !output.success { fail refused(std.text.trim(output.stderr)) }
+}

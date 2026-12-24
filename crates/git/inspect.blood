@@ -46,10 +46,15 @@ pub struct Message { pub summary: str, pub description: str }
 /// The message of the last commit, to fill the commit box when amending.
 pub fn head_message(path: str) -> Option<Message> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
     let .Some(commit) = head_commit(path) else { return .None }
-    let cut: Option<u64> = try { .Some(commit.message.find("\n")?) } catch { _ => .None }
-    let summary = if cut is .Some(at) { commit.message[0..at].clone() } else { commit.message.clone() }
-    let rest = if cut is .Some(at) { commit.message[(at + 1)..commit.message.len()].clone() } else { "" }
-    .Some(Message { summary: std.text.trim(summary), description: std.text.trim(rest) })
+    .Some(split_message(commit.message))
+}
+
+/// A commit message as its summary and its description.
+fn split_message(message: str) -> Message {
+    let cut: Option<u64> = try { .Some(message.find("\n")?) } catch { _ => .None }
+    let summary = if cut is .Some(at) { message[0..at].clone() } else { message.clone() }
+    let rest = if cut is .Some(at) { message[(at + 1)..message.len()].clone() } else { "" }
+    Message { summary: std.text.trim(summary), description: std.text.trim(rest) }
 }
 
 /// People who made recent commits, the person committing excluded: the suggestions for a

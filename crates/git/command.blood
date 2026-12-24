@@ -1,0 +1,458 @@
+namespace ws.git
+
+// Running the commands that change something or talk to a remote: credentials, progress,
+// cancellation and messages a person can act on.
+
+/// What the message of a failed push says when the server accepted the login but refused commits
+/// that change workflow files: the interface looks for it to mark the account.
+pub const WORKFLOWS_REFUSED: str = "Workflows: Read and write"
+
+/// What the message of a refused pull, merge or checkout says when local changes are in the way:
+/// the interface offers to stash them.
+pub const LOCAL_CHANGES_IN_THE_WAY: str = "would be overwritten by"
+
+/// What git says when the remote has commits the branch lacks.
+pub const FETCH_FIRST: str = "fetch first"
+
+/// What the message says when no login could be given to Git at all.
+pub const NO_LOGIN: str = "The app had no login to give Git"
+
+/// What the message of a failed push, fetch or pull says when the server turned down the connected
+/// account's token.
+pub const TOKEN_REFUSED: str = "refused the token of the connected account"
+
+/// Added to a refused login when the connected account was held back.
+pub const UNTRUSTED_LOGIN: str = "The connected account is not used in a project you have not trusted. Run Trust This Project, then try again."
+
+/// How many of a hook's last lines the message of a failed push repeats.
+const HOOK_LINES: u64 = 10
+
+/// A user name and a password (an access token) for Git over HTTPS, given to one command through
+/// its environment, so they never appear in a command line or a file.
+pub struct Credentials {
+    /// The server the login belongs to (`https://host[:port]`). Git is offered it for this server only.
+    server: str
+    username: str
+    password: str
+}
+
+/// A copy of the login.
+fn copied_login(credentials: Option<Credentials>) -> Option<Credentials> {
+    if credentials is .Some(c) {
+        .Some(Credentials { server: c.server.clone(), username: c.username.clone(), password: c.password.clone() })
+    } else {
+        .None
+    }
+}
+
+/// The login for the server of `url`; `.None` when `url` is not an HTTP(S) address.
+pub fn Credentials.for_url(url: str, username: str, password: str) -> Option<Credentials> {
+    let parts = std.text.split(url, "://")
+    if parts.len() < 2 || (parts[0] != "https" && parts[0] != "http") { return .None }
+    let authority = parts[1].clone()
+    for separator in ["/", "?", "#"] { authority = std.text.split(authority, separator)[0].clone() }
+    // A user name in the address is not part of the server.
+    let at = std.text.split(authority, "@")
+    let host = at[at.len() - 1].clone()
+    if host.len() == 0 { return .None }
+    .Some(Credentials { server: "${parts[0]}://$host", username: username.clone(), password: password.clone() })
+}
+
+/// The login without its secret, for a message.
+pub fn Credentials.description(c: Credentials) -> str { "${c.username} at ${c.server}" }
+
+/// The value of an HTTP `Authorization` header for the login.
+fn Credentials.header(c: Credentials) -> str {
+    let pair = "${c.username}:${c.password}"
+    let bytes = std.bytes.of_str(pair)
+    let alphabet: std.enc.Base64 = .Standard
+    let size = std.enc.base64_encoded_len(bytes.len(), alphabet)
+    let out: Vec<u8> = []
+    for _ in 0..size { out.push(0u8) }
+    let written = std.enc.base64_encode_into(bytes.view_of(), alphabet, mut out.items.slice_mut(0, size))
+    let encoded = std.text.from_utf8_lossy(out.view_of()[0..written])
+    "Authorization: Basic $encoded"
+}
+
+/// The settings that make `git` use the login for one command: the user's own helpers are set
+/// aside, and the header is offered to the login's server only.
+fn Credentials.settings(c: Credentials) -> Vec<Setting> {
+    [
+        Setting { key: "credential.helper", value: "" },
+        Setting { key: "http.${c.server}/.extraHeader", value: c.header() },
+    ]
+}
+
+// Messages.
+
+/// The lines of git's output; a progress line is redrawn with a carriage return.
+fn report_lines(text: str) -> Vec<str> {
+    std.text.split(text.replace("\r", "\n"), "\n")
+}
+
+/// The last line git wrote, ignoring the redrawn progress states before it.
+fn last_line(text: str) -> str {
+    let last = ""
+    for line in report_lines(text) {
+        let trimmed = std.text.trim(line)
+        if trimmed.len() > 0 { last = trimmed }
+    }
+    last
+}
+
+/// Whether a line is git's progress report, not something to tell the user.
+fn is_progress(line: str) -> bool {
+    for step in ["Resolving deltas", "Counting objects", "Compressing objects", "Enumerating objects", "Writing objects", "Delta compression", "Total "] {
+        if line.starts_with(step) { return true }
+    }
+    line.contains("% (")
+}
+
+/// The message for a command that a hook turned down, when the hook's own words are all there is to
+/// go on. They keep their line breaks.
+fn hook_failure_message(lines: Vec<str>) -> str {
+    let marker: Option<(str, str)> = .None
+    let printed: Vec<str> = []
+    for line in lines {
+        if without_prefix(line, "husky - ") is .Some(rest) {
+            let parts = std.text.split(rest, " script failed")
+            if parts.len() > 1 {
+                let after = std.text.trim(parts[1])
+                after = std.text.trim_matches(after, "()")
+                marker = .Some((parts[0].clone(), without_prefix(after, "code ") ?? ""))
+            }
+        } else {
+            printed.push(line.clone())
+        }
+    }
+    let from: u64 = if printed.len() > HOOK_LINES { printed.len() - HOOK_LINES } else { 0 }
+    let shown = std.text.join(printed.slice(from, printed.len()), "\n")
+    let heading = if marker is .Some(found) {
+        let (name, code) = found
+        if code.len() > 0 { "The $name hook stopped this (exit code $code). It printed:" } else { "The $name hook stopped this. It printed:" }
+    } else {
+        "A Git hook stopped this. It printed:"
+    }
+    "$heading\n$shown\nFix what it reports and try again; nothing was pushed."
+}
+
+/// A hook that stopped because a program it runs is not found.
+fn missing_hook_command(stderr: str) -> Option<str> {
+    for line in std.text.lines(stderr) {
+        let parts = std.text.split(std.text.trim(line), ": line ")
+        if parts.len() < 2 { continue }
+        let rest = parts[1].clone()
+        let cut: Option<u64> = try { .Some(rest.find(": ")?) } catch { _ => .None }
+        let .Some(at) = cut else { continue }
+        let after = rest[(at + 2)..rest.len()].clone()
+        if !after.ends_with(": command not found") { continue }
+        let program = after[0..(after.len() - 19)].clone()
+        let path = std.text.split(parts[0], "/")
+        let name = path[path.len() - 1].clone()
+        return .Some("The $name hook could not run `$program`: it is not installed or not on your PATH. Install it, or add it to your login shell's PATH (for example in ~/.zprofile), then try again.")
+    }
+    .None
+}
+
+/// The refusal of a merge, pull or checkout that would overwrite local changes: git lists the files
+/// on indented lines after the `error:` line. The message names them and says what to do.
+fn overwritten_files_message(stderr: str) -> Option<str> {
+    let lines = std.text.lines(stderr)
+    let at: u64 = 0
+    while at < lines.len() && !lines[at].contains(LOCAL_CHANGES_IN_THE_WAY) { at += 1 }
+    if at == lines.len() { return .None }
+    let heading = std.text.trim(lines[at])
+    heading = std.text.trim(without_prefix(heading, "error:") ?? heading.clone())
+    while heading.ends_with(":") { heading = heading[0..(heading.len() - 1)].clone() }
+    let list = ""
+    let i = at + 1
+    while i < lines.len() && (lines[i].starts_with("\t") || lines[i].starts_with(" ")) {
+        let file = std.text.trim(lines[i])
+        if file.len() > 0 {
+            list.push("\n• ")
+            list.push(file)
+        }
+        i += 1
+    }
+    if list.len() == 0 { return .None }
+    .Some("$heading:$list\nCommit or stash your changes, then try again.")
+}
+
+/// Appends `text` unless it repeats the line before it.
+fn push_once(mut lines: Vec<str>, text: str) {
+    if lines.len() == 0 || lines[lines.len() - 1] != text { lines.push(text.clone()) }
+}
+
+/// Why a git command failed, in a sentence: the reason is in the line about the rejected branch or
+/// in what the remote said, not in git's closing line.
+fn failure_reason(stderr: str, failure: str) -> str {
+    if missing_hook_command(stderr) is .Some(message) { return message.clone() }
+    if overwritten_files_message(stderr) is .Some(message) { return message.clone() }
+    let lines: Vec<str> = []
+    for line in report_lines(stderr) {
+        let trimmed = std.text.trim(line)
+        if trimmed.len() > 0 { lines.push(trimmed) }
+    }
+    let rejected: Option<str> = .None
+    for line in lines {
+        if rejected.is_none() && (line.contains("[remote rejected]") || line.contains("[rejected]")) { rejected = .Some(line.clone()) }
+    }
+    let message = ""
+    if rejected is .Some(found) {
+        // The remote's own words, when it said any, come with the rejection.
+        let said: Vec<str> = []
+        for line in lines {
+            if without_prefix(line, "remote:") is .Some(words) {
+                let text = std.text.trim(words)
+                if text.len() > 0 && !is_progress(text) { push_once(mut said, text) }
+            }
+        }
+        let reason = found.clone()
+        while reason.starts_with("!") { reason = reason[1..reason.len()].clone() }
+        reason = std.text.trim(reason)
+        if said.len() == 0 {
+            message = reason
+        } else {
+            let words = std.text.join(said, " ")
+            message = "$reason: $words"
+        }
+    } else {
+        let quiet: Vec<str> = []
+        for line in lines {
+            if !line.starts_with("error: failed to push some refs") && !line.starts_with("hint:") && !is_progress(line) { quiet.push(line.clone()) }
+        }
+        let details: Vec<str> = []
+        for line in quiet {
+            if !line.starts_with("remote:") && !line.starts_with("fatal:") && !line.starts_with("error:") { continue }
+            let text = if without_prefix(line, "remote:") is .Some(words) { std.text.trim(words) } else { line.clone() }
+            if text.len() > 0 { push_once(mut details, text) }
+        }
+        // Nothing from git or the remote: a hook turned the push down, and what it printed is the
+        // reason.
+        let from_hook = details.len() == 0
+        if from_hook {
+            let from: u64 = if quiet.len() > 6 { quiet.len() - 6 } else { 0 }
+            for i in from..quiet.len() { push_once(mut details, quiet[i]) }
+        }
+        let last = last_line(stderr)
+        message = if last.len() == 0 {
+            failure.clone()
+        } else if details.len() == 0 {
+            last
+        } else if from_hook {
+            hook_failure_message(quiet)
+        } else {
+            std.text.join(details, " ")
+        }
+    }
+    let lowered = std.text.ascii_lower_str(stderr)
+    if lowered.contains("workflow") && (lowered.contains("scope") || lowered.contains("permission")) {
+        message.push(" The token needs the $WORKFLOWS_REFUSED permission (a classic token, the `workflow` scope), because the commits change files in .github/workflows.")
+    }
+    message
+}
+
+/// Whether git's message says the server turned the login down.
+fn login_refused(message: str) -> bool {
+    for sign in ["403", "401", "Authentication failed", "denied", "could not read Username", "could not read Password", "Permission to"] {
+        if message.contains(sign) { return true }
+    }
+    false
+}
+
+/// The text of a message without the full stop or line break at its end.
+fn without_full_stop(message: str) -> str {
+    let text = message.clone()
+    while text.ends_with(".") { text = text[0..(text.len() - 1)].clone() }
+    text
+}
+
+// Running.
+
+/// How a command with progress ended: its exit status, and what git and its hooks wrote on both
+/// channels.
+struct GitRun {
+    success: bool
+    output: str
+}
+
+/// The last line of what was written, or why it failed.
+fn finish(run: GitRun, failure: str) -> str fails { Failed } {
+    if run.success { return last_line(run.output) }
+    fail refused(failure_reason(run.output, failure))
+}
+
+/// Runs `git` in `path` with `--progress` and hands each line it reports to `on_progress` while it
+/// runs. It never asks for input. Cancelling `cancel` stops it and what it started.
+fn run_git(path: str, arguments: Vec<str>, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> GitRun needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if cancel.is_cancelled() { fail refused(CANCELLED) }
+    let base = base_environment()
+    let trusted = true
+    let environment = copied(base)
+    if locate(path, base)? is .Some(repo) {
+        trusted = trusts(repo, base)?
+        environment = guarded_environment(repo)?
+    }
+    // An untrusted repository's commands never carry a stored login.
+    if credentials is .Some(login) && trusted { add_settings(mut environment, login.settings()) }
+    // Git takes the first of these programs it is told, so a setting cannot replace the
+    // repository's; the option does.
+    let extra = ""
+    if !trusted && arguments.len() > 0 {
+        if arguments[0] == "fetch" || arguments[0] == "pull" { extra = "--upload-pack=git-upload-pack" }
+        if arguments[0] == "push" { extra = "--receive-pack=git-receive-pack" }
+    }
+    // Options must precede `--`, which clone uses to protect repository names and addresses.
+    let all: Vec<str> = []
+    let flagged = false
+    for i in 0..arguments.len() {
+        if arguments[i] == "--" && !flagged {
+            all.push("--progress")
+            flagged = true
+        }
+        all.push(arguments[i].clone())
+        if i == 0 && extra.len() > 0 { all.push(extra.clone()) }
+    }
+    if !flagged { all.push("--progress") }
+    let invocation = write_invocation(path, all, environment)
+    invocation.merged = true
+    let output = try { ws.process.run_streaming(invocation, cancel, on_progress)? } catch {
+        ws.process.Failure.NotStarted { reason } => fail refused("Could not run git: $reason")
+        ws.process.Failure.TimedOut { .. } => fail refused("Git did not finish in time and was stopped.")
+        ws.process.Failure.Cancelled => fail refused(CANCELLED)
+    }
+    GitRun { success: output.success, output: output.stdout.clone() }
+}
+
+/// Runs a command that talks to the remote with the connected account's token; if the server
+/// refuses that login, it is run once more with the user's own Git login. When both are refused,
+/// the message says so.
+fn with_login(path: str, credentials: Option<Credentials>, command: Option<Credentials> -> Result<str, Failed>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    // Without trust the stored login stays where it is; only the user's own Git login is tried.
+    if credentials.is_some() && !is_trusted(path)? {
+        let message = match command(.None) {
+            .Ok(done) => return done.clone()
+            .Err(failed) => failed.message.clone()
+        }
+        if !login_refused(message) { fail refused(message) }
+        let trimmed = std.text.trim(message)
+        fail refused("$trimmed $UNTRUSTED_LOGIN")
+    }
+    let message = match command(copied_login(credentials)) {
+        .Ok(done) => return done.clone()
+        .Err(failed) => failed.message.clone()
+    }
+    if !login_refused(message) { fail refused(message) }
+    if credentials.is_none() {
+        // Nothing to give git, and its own words do not say what to do about it.
+        let trimmed = std.text.trim(message)
+        fail refused("$trimmed $NO_LOGIN (no account is connected for this address, or the account's token is missing from the Keychain), and your own Git login has no saved password. Connect the account again in Settings → Git accounts, or sign in once with `git push` in a terminal.")
+    }
+    let second = match command(.None) {
+        .Ok(done) => return done.clone()
+        .Err(failed) => failed.message.clone()
+    }
+    if !login_refused(second) { fail refused(second) }
+    let first = without_full_stop(message)
+    let other = without_full_stop(second)
+    fail refused("The server $TOKEN_REFUSED ($first). Your own Git login could not be used either ($other). Give the token write access in Settings → Git accounts (reconnect the account with a new token), or sign in once with `git push` in a terminal.")
+}
+
+// Commands that change the repository here.
+
+/// The invocation of a command that writes: hooks and large repositories may take long, so it has
+/// no time limit, it is always logged, and Git never opens an editor.
+fn write_invocation(folder: str, arguments: Vec<str>, environment: Vec<ws.process.Variable>) -> ws.process.Invocation {
+    let invocation = git_invocation(folder, arguments, environment)
+    invocation.timeout_ns = 0
+    invocation.routine = false
+    invocation.environment.push(ws.process.Variable { name: "GIT_EDITOR", value: "true" })
+    invocation
+}
+
+/// Runs a prepared command that writes and answers how it ended.
+fn started(invocation: ws.process.Invocation) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    launch(invocation, never)?
+}
+
+/// Runs a command that changes the repository, in the folder it was opened at.
+fn Repo.act(repo: Repo, arguments: Vec<str>) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    started(write_invocation(repo.path, arguments, repo.environment))?
+}
+
+/// The last non-empty line of a failed command, else `fallback`.
+fn failure_line(output: ws.process.Output, fallback: str) -> str {
+    let found = last_line("${output.stderr}\n${output.stdout}")
+    if found.len() > 0 { found } else { fallback.clone() }
+}
+
+/// Everything a failed command said: the error text, else the output, else how it ended.
+fn failure_text(output: ws.process.Output) -> str {
+    let error = std.text.trim(output.stderr)
+    if error.len() > 0 { return error }
+    let printed = std.text.trim(output.stdout)
+    if printed.len() > 0 { return printed }
+    if output.code is .Some(code) { "git exited with exit status: $code." } else { "git was stopped by a signal." }
+}
+
+/// Runs a command that changes the repository and must succeed; answers what it printed.
+fn Repo.change(repo: Repo, arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.act(arguments)?
+    if !output.success { fail refused(failure_text(output)) }
+    output.stdout.clone()
+}
+
+/// Like `change`, giving the command `input` on its standard input.
+fn Repo.change_with(repo: Repo, arguments: Vec<str>, input: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let invocation = write_invocation(repo.path, arguments, repo.environment)
+    invocation.input = input.clone()
+    let output = started(invocation)?
+    if !output.success { fail refused(failure_text(output)) }
+    output.stdout.clone()
+}
+
+/// Paths as the standard input of `--pathspec-from-file=- --pathspec-file-nul`.
+fn path_list(files: Vec<str>) -> str {
+    let input = std.bytes.Bytes.new()
+    for file in files {
+        input.push_str(file)
+        input.push_byte(0)
+    }
+    std.text.from_utf8_lossy(input.view_of())
+}
+
+/// The bytes of a file in the object database.
+fn Repo.blob_bytes(repo: Repo, id: str) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let invocation = git_invocation(repo.path, ["cat-file", "blob", id.clone()], repo.environment)
+    invocation.binary = true
+    let output = started(invocation)?
+    if !output.success { fail refused(std.text.trim(output.stderr)) }
+    if output.truncated { fail refused("The file is too large.") }
+    output.bytes.clone()
+}
+
+/// The full id of the commit a name stands for.
+fn Repo.commit_id(repo: Repo, name: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let .Some(id) = repo.resolve("$name^{commit}")? else { fail refused("There is no commit named $name.") }
+    id.clone()
+}
+
+/// The commit a local branch is at, or `.None` without such a branch.
+fn Repo.branch_commit(repo: Repo, name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    repo.resolve("refs/heads/$name^{commit}")?
+}
+
+/// Whether commit `ancestor` is in the history of `id`, without being it.
+fn Repo.descends(repo: Repo, id: str, ancestor: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if id == ancestor { return false }
+    repo.run(["merge-base", "--is-ancestor", ancestor.clone(), id.clone()])?.success
+}
+
+/// Opens the repository that holds `path` without the settings that guard it, to read what its
+/// configuration says. Nothing that runs programs may be started from it.
+fn unguarded(path: str) -> Repo needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let .Some(repo) = locate(path, base_environment())? else { fail refused("could not find repository at '$path'") }
+    repo
+}

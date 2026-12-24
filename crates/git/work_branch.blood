@@ -1,0 +1,426 @@
+namespace ws.git
+
+// Work done in the shared folder, committed to a branch of its own and later merged back, without
+// ever checking that branch out: several conversations work in one folder, and a checkout would
+// change the files under all of them.
+
+/// The chosen files as they were when they were read, ready to be committed to a branch once there
+/// is a message for them.
+pub struct BranchCommit {
+    /// The branch it goes to.
+    pub branch: str
+    /// What the commit changes, for whoever writes its message.
+    pub diff: str
+    tree: str
+    parent: str
+    /// The branch is there already and gets one more commit.
+    exists: bool
+}
+
+/// What merging a branch would bring.
+pub struct BranchReview {
+    pub commits: u64
+    /// The files it changes, relative to the repository.
+    pub files: Vec<str>
+    /// The files both sides changed in ways Git cannot combine.
+    pub conflicts: Vec<str>
+}
+
+/// A finished merge.
+pub struct BranchMerge {
+    /// Files with newer edits in the folder: they were left as they are, and stay uncommitted.
+    pub kept: Vec<str>
+    /// The merge is done, but something after it needs the user.
+    pub warning: Option<str>
+}
+
+/// What a commit of work would hold.
+pub struct WorkCommit {
+    /// `.None` when the branch has all of it already.
+    pub commit: Option<BranchCommit>
+    /// The files the commit changes, relative to the repository.
+    pub files: Vec<str>
+    /// The files left out because a change in them builds on work the branch lacks.
+    pub tangled: Vec<str>
+}
+
+/// The commit the base is at on `origin`, as last fetched.
+fn Repo.remote_tip(repo: Repo, base: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    repo.resolve("refs/remotes/origin/$base^{commit}")?
+}
+
+/// The short code of a project, which its work branches start with: the first letters of the words
+/// of its name (`gCode` and `great-code` are both `gc`), or the first two letters of a single word.
+pub fn project_code(name: str) -> str {
+    let initials = ""
+    let letters = ""
+    let word = false
+    let small = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let lower = c >= 97u8 && c <= 122u8
+        let upper = c >= 65u8 && c <= 90u8
+        let digit = c >= 48u8 && c <= 57u8
+        if lower || upper || digit {
+            let letter = std.text.ascii_lower_str(name[i..(i + 1)].clone())
+            // A word starts after a separator, and at a capital that follows a small letter.
+            if !word || (small && upper) { initials.push(letter) }
+            letters.push(letter)
+        }
+        word = lower || upper || digit
+        small = lower
+    }
+    let code = if initials.len() > 1 {
+        initials[0..(if initials.len() > 4 { 4 } else { initials.len() })].clone()
+    } else {
+        letters[0..(if letters.len() > 2 { 2 } else { letters.len() })].clone()
+    }
+    // A name without a single plain letter still needs a branch.
+    if code.len() == 0 { "work" } else { code }
+}
+
+/// The number of a work branch name, `.None` when it is not one of this code.
+fn branch_number(name: str, code: str) -> Option<u64> {
+    let .Some(rest) = without_prefix(name, "$code-") else { return .None }
+    try { .Some(std.num.parse_u64(rest)?) } catch { _ => .None }
+}
+
+/// The next free branch of a project: its code and the number after the highest one used here, on a
+/// remote or among `taken`, the names conversations keep for branches still to be made.
+pub fn next_work_branch(path: str, code: str, taken: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let highest: u64 = 0
+    for name in taken { highest = std.num.max(highest, branch_number(name, code) ?? 0) }
+    for tip in repo.branch_tips()? {
+        // The name of a remote branch starts with the remote.
+        let name = tip.name.clone()
+        if tip.remote && remote_parts(tip.name) is .Some(parts) { name = parts.1.clone() }
+        highest = std.num.max(highest, branch_number(name, code) ?? 0)
+    }
+    let next = if highest == 18446744073709551615 { highest } else { highest + 1 }
+    "$code-$next"
+}
+
+/// The top folder of the repository that holds `path`: what the paths of its changes start from.
+pub fn repository_root(path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    open(path)?.working_tree()?
+}
+
+/// Whether there is a local branch of this name.
+pub fn has_branch(path: str, name: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return false }
+        repo.has_ref("refs/heads/$name")?
+    } catch { Failed { .. } => false }
+}
+
+/// The commit a local branch is at.
+pub fn branch_tip(path: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        repo.branch_commit(name)?
+    } catch { Failed { .. } => .None }
+}
+
+/// The branch finished work goes to: the repository's default one, when it is there locally.
+pub fn main_branch(path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        for entry in branch_entries(path)? {
+            if entry.default && entry.remote.is_none() { return .Some(entry.name.clone()) }
+        }
+        .None
+    } catch { Failed { .. } => .None }
+}
+
+/// Those of `files` (relative to the repository) that are not in the folder as they are on
+/// `branch`: what a commit would add to it.
+pub fn missing_on_branch(path: str, branch: str, files: Vec<str>) -> Set<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if files.len() == 0 { return Set.new() }
+    validate_paths(files)?
+    let repo = open(path)?
+    let .Some(tip) = repo.branch_commit(branch)? else { fail refused("There is no local branch named $branch.") }
+    let scratch = Scratch.create()?
+    defer scratch.remove()
+    let index = "${scratch.path}/index"
+    let _ = repo.indexed(index, ["read-tree", tip.clone()])?
+    repo.add_from_folder(index, files)?
+    name_set(repo.indexed(index, with_specs(["diff", "--cached", "--name-only", "--no-renames", "-z", tip.clone(), "--"], files))?)
+}
+
+/// Reads `files` (relative to the repository) as they are in the folder into a commit for `branch`.
+/// Neither the folder, the index nor any branch changes.
+pub fn prepare_branch_commit(path: str, branch: str, files: Vec<str>) -> BranchCommit needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if files.len() == 0 { fail refused("Choose at least one file to commit.") }
+    let exists = has_branch(path, branch)
+    let work = prepare_work_commit(path, branch, [], files)?
+    if work.commit is .Some(found) {
+        return BranchCommit { branch: found.branch.clone(), diff: found.diff.clone(), tree: found.tree.clone(), parent: found.parent.clone(), exists: found.exists }
+    }
+    let place = if exists { branch.clone() } else { "this branch" }
+    fail refused("The chosen files hold nothing that is not already on $place.")
+}
+
+/// Like `prepare_branch_commit`, but takes only the changes in `parts` from files others work on
+/// too; the files in `whole` are committed as they are in the folder.
+pub fn prepare_work_commit(path: str, branch: str, parts: Vec<Part>, whole: Vec<str>) -> WorkCommit needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    validate_paths(whole)?
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    repo.require_idle()?
+    let .Some(head) = repo.head_snapshot()?.tip.clone() else { fail refused("Make a first commit before moving work to a branch.") }
+    let existing = repo.branch_commit(branch)?
+    let parent = head.clone()
+    if existing is .Some(tip) {
+        // Committing to a branch under a folder that has it checked out would leave that folder
+        // behind its own branch.
+        if repo.is_checked_out(branch)? { fail refused("$branch is checked out here. Switch to the branch it should be merged into first.") }
+        repo.require_branch_available(branch)?
+        parent = tip.clone()
+    } else {
+        let _repo = check_new_branch(path, branch)?
+    }
+    // An index of its own keeps what the user staged out of the commit, and the commit out of the
+    // index.
+    let scratch = Scratch.create_in(repo.git_dir, "branch")?
+    defer scratch.remove()
+    let index = "${scratch.path}/index"
+    let parent_tree = repo.tree_of(parent)?
+    let (applied, tangled) = repo.apply_parts(parent_tree, parts)?
+    let _ = repo.indexed(index, ["read-tree", applied])?
+    repo.add_from_folder(index, whole)?
+    let tree = repo.write_tree(index)?
+    let left: Vec<str> = []
+    for file in tangled { if !whole.contains(file) { left.push(file.clone()) } }
+    if tree == parent_tree { return WorkCommit { commit: .None, files: [], tangled: move left } }
+    let arguments: Vec<str> = ["-c", "core.quotepath=false", "diff-tree", "-r", "-p", "--no-renames"]
+    for option in patch_options() { arguments.push(option.clone()) }
+    arguments.push(parent_tree.clone())
+    arguments.push(tree.clone())
+    let diff = repo.read(arguments)?
+    let files = repo.changed_files(parent_tree, tree)?
+    let commit = BranchCommit { branch: branch.clone(), diff, tree, parent, exists: existing.is_some() }
+    WorkCommit { commit: .Some(move commit), files: move files, tangled: move left }
+}
+
+/// Commits it with this message and moves (or creates) the branch. Fails without a trace when the
+/// branch changed meanwhile.
+pub fn BranchCommit.publish(commit: BranchCommit, path: str, summary: str, description: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let subject = std.text.trim(summary)
+    let body = std.text.trim(description)
+    if subject.len() == 0 { fail refused("Write a summary for the commit.") }
+    let text = if body.len() == 0 { subject.clone() } else { "$subject\n\n$body" }
+    let repo = open(path)?
+    let id = repo.commit_tree(commit.tree, [commit.parent.clone()], text)?
+    let before = if commit.exists { commit.parent.clone() } else { std.text.repeat("0", id.len()) }
+    repo.move_branch(commit.branch, id, before, subject)?
+}
+
+/// Reads what merging `branch` into `base` would do; nothing changes.
+pub fn review_branch(path: str, branch: str, base: str) -> BranchReview needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let (head, other) = repo.merge_sides(branch, base)?
+    let (commits, _behind) = repo.ahead_behind(other, head)?
+    let merged = repo.merge_trees(head, other)?
+    let conflicts = merged.paths()
+    let files: Vec<str> = []
+    if conflicts.len() == 0 {
+        files = repo.changed_files(repo.tree_of(head)?, merged.tree)?
+    } else {
+        for file in conflicts { files.push(file.clone()) }
+    }
+    BranchReview { commits, files: move files, conflicts: move conflicts }
+}
+
+/// Merges `branch` into `base` as a single commit, without a merge commit (a squash). When `base` is
+/// not checked out only that branch moves. Otherwise the folder usually still holds the merged work
+/// as uncommitted changes: a file that already has the merged content becomes committed, one that
+/// is as it was before gets the merged content, and one with newer edits is left alone. Conflicts
+/// change nothing.
+pub fn merge_work_branch(path: str, branch: str, base: str) -> BranchMerge needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    let here = repo.is_checked_out(base)?
+    // Another folder that shows the branch would fall behind it.
+    if !here { repo.require_branch_available(base)? }
+    let index = IndexTransaction.open(repo)?
+    defer index.close()
+    repo.require_idle()?
+    let (head, other) = repo.merge_sides(branch, base)?
+    // The branch was merged elsewhere already, for example in a terminal.
+    if head == other || repo.descends(head, other)? { return BranchMerge { kept: [], warning: .None } }
+    let merged = repo.merge_trees(head, other)?
+    if merged.conflicts.len() > 0 {
+        let list = some_names(merged.paths())
+        fail refused("$branch conflicts with $base in $list. Nothing was changed.")
+    }
+    let old = repo.tree_of(head)?
+    let tree = merged.tree.clone()
+    // A squashed branch never becomes part of the history of `base`, so one that brings nothing new
+    // was merged before.
+    if tree == old { return BranchMerge { kept: [], warning: .None } }
+    let reason = "Squash branch '$branch'"
+    if !here {
+        let id = repo.squash(path, head, other, tree, reason)?
+        repo.move_branch(base, id, head, reason)?
+        return BranchMerge { kept: [], warning: .None }
+    }
+    let files = repo.changed_files(old, tree)?
+
+    // What the folder holds now, read through Git's own filters into a copy of the index.
+    let folder = "${index.scratch.path}/folder"
+    repo.copy_index(index.shadow, folder)?
+    repo.add_from_folder(folder, files)?
+    let in_folder = repo.index_versions(folder)?
+    let staged = repo.index_versions(index.shadow)?
+    let old_files = repo.tree_versions(old)?
+    let new_files = repo.tree_versions(tree)?
+    let update: Vec<str> = []
+    let kept: Vec<str> = []
+    for file in files {
+        let before = old_files.lookup(file)
+        let after = new_files.lookup(file)
+        let now = in_folder.lookup(file)
+        let stage = staged.lookup(file)
+        // Content that is only in the index would be lost when the index moves to the merge.
+        if stage != before && stage != after && stage != now { fail refused("$file has staged changes that differ from the folder. Commit or unstage them first.") }
+        if now == after { continue }
+        if now == before { update.push(file.clone()) } else { kept.push(file.clone()) }
+    }
+
+    let id = repo.squash(path, head, other, tree, reason)?
+    repo.move_branch(base, id, head, reason)?
+    // The merge stands from here on: what goes wrong now is told, not taken back.
+    let warning: Option<str> = .None
+    try {
+        if files.len() > 0 { let _ = repo.indexed(index.shadow, with_specs(["reset", "--quiet", id.clone(), "--"], files))? }
+        for file in update { repo.write_merged(index.shadow, file, new_files.contains(file))? }
+        index.publish()?
+    } catch {
+        Failed { message } => warning = .Some("$branch was merged, but the folder could not be brought up to date. Review its changes. $message")
+    }
+    BranchMerge { kept: move kept, warning: move warning }
+}
+
+/// The single commit that stands for merging `other` into `head`. A branch that is one commit on top
+/// of `head` already is that commit, which keeps its author and signature.
+fn Repo.squash(repo: Repo, path: str, head: str, other: str, tree: str, reason: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let parents = repo.parents_of(other)?
+    if parents.len() == 1 && parents[0] == head { return other.clone() }
+    let text = repo.squash_message([head.clone()], other, reason)?
+    repo.commit_tree(tree, [head.clone()], text)?
+}
+
+/// The title and description of a pull request for `branch`, written from the commits it has and
+/// `base` does not, here or on `origin`.
+pub fn branch_message(path: str, branch: str, base: str) -> (str, str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let (head, other) = repo.merge_sides(branch, base)?
+    // The local base may be behind the remote one, whose commits are not part of this work.
+    let hidden: Vec<str> = [head.clone()]
+    if repo.remote_tip(base)? is .Some(remote) { hidden.push(remote.clone()) }
+    let text = repo.squash_message(hidden, other, branch)?
+    let message = split_message(text)
+    (message.summary.clone(), message.description.clone())
+}
+
+/// The message of the commit that stands for a whole branch: that of its only commit, or the summary
+/// of the first one with all summaries listed under it. `fallback` is for a branch of only merges.
+fn Repo.squash_message(repo: Repo, hidden: Vec<str>, other: str, fallback: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    // Merges that only brought the branch up to date say nothing about its work.
+    let arguments: Vec<str> = ["log", "-z", "--topo-order", "--reverse", "--no-merges", "--no-show-signature", "--encoding=UTF-8", "--format=%B", other.clone()]
+    for id in hidden { arguments.push("^$id") }
+    arguments.push("--")
+    let records = std.text.split(repo.read(arguments)?, "\0")
+    let texts: Vec<str> = []
+    // Every record ends with a null byte, so the last piece is empty.
+    for i in 0..records.len() {
+        if i + 1 < records.len() { texts.push(std.text.trim(records[i])) }
+    }
+    if texts.len() < 2 {
+        if texts.len() == 1 && texts[0].len() > 0 { return texts[0].clone() }
+        return fallback.clone()
+    }
+    let summaries: Vec<str> = []
+    for text in texts { if text.len() > 0 { summaries.push(first_line(text)) } }
+    let title = if summaries.len() > 0 { summaries[0].clone() } else { fallback.clone() }
+    let list: Vec<str> = []
+    for summary in summaries { list.push("- $summary") }
+    let joined = std.text.join(list, "\n")
+    "$title\n\n$joined"
+}
+
+/// The commits of a merge: that of `base` and that of `branch`.
+fn Repo.merge_sides(repo: Repo, branch: str, base: str) -> (str, str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let .Some(head) = repo.branch_commit(base)? else { fail refused("There is no local branch named $base.") }
+    let .Some(other) = repo.branch_commit(branch)? else { fail refused("There is no local branch named $branch.") }
+    (head.clone(), other.clone())
+}
+
+/// Takes the files as they are in the folder into `index`; one that is gone from the folder leaves
+/// it.
+fn Repo.add_from_folder(repo: Repo, index: str, files: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let known = repo.index_versions(index)?
+    let chosen: Vec<str> = []
+    for file in files {
+        // Git refuses a path that is neither in the folder nor in the index.
+        let there = entry_at(confined(repo.root, file)?)?.is_some()
+        if there || known.contains(file) { chosen.push(file.clone()) }
+    }
+    if chosen.len() == 0 { return }
+    // Forced, since a tracked file may match an ignore rule.
+    let _ = repo.indexed(index, with_specs(["add", "--all", "--force", "--"], chosen))?
+}
+
+/// Writes the tree of an index and gives its id.
+fn Repo.write_tree(repo: Repo, index: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    std.text.trim(repo.indexed(index, ["write-tree"])?)
+}
+
+/// Makes a commit of a tree with the user's identity, signed when the repository signs its commits.
+/// No branch moves.
+fn Repo.commit_tree(repo: Repo, tree: str, parents: Vec<str>, text: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let scratch = Scratch.create_in(repo.git_dir, "message")?
+    defer scratch.remove()
+    scratch.write("message", text)?
+    let arguments: Vec<str> = ["commit-tree"]
+    // `git commit-tree` does not follow `commit.gpgsign` by itself.
+    if signing(repo.path)?.enabled { arguments.push("-S") }
+    for parent in parents {
+        arguments.push("-p")
+        arguments.push(parent.clone())
+    }
+    arguments.push("-F")
+    arguments.push("${scratch.path}/message")
+    arguments.push(tree.clone())
+    std.text.trim(repo.indexed("${scratch.path}/index", arguments)?)
+}
+
+/// Moves a branch from the commit it was read at; Git refuses when it moved meanwhile.
+fn Repo.move_branch(repo: Repo, branch: str, to: str, from: str, reason: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.act(["update-ref", "-m", reason.clone(), "refs/heads/$branch", to.clone(), from.clone()])?
+    if !output.success { fail refused(failure_line(output, "Git could not move the branch.")) }
+}
+
+/// Brings one file of the folder to its merged content, or removes it with the folders that become
+/// empty.
+fn Repo.write_merged(repo: Repo, index: str, file: str, exists: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    if exists {
+        let _ = repo.indexed(index, ["checkout-index", "--force", "--", file.clone()])?
+        return
+    }
+    let place = confined(repo.root, file)?
+    if entry_at(place)?.is_some() {
+        try { std.sys.Fs.remove(place)? } catch { std.sys.IoError { .. } => fail refused("Could not remove $file.") }
+    }
+    let folder = folder_of(file)
+    if folder.len() > 0 { remove_empty_folders(repo.root, [folder]) }
+}
+
+/// The first few files by name, for a message.
+fn some_names(files: Vec<str>) -> str {
+    let shown: Vec<str> = []
+    for file in files { if shown.len() < 3 { shown.push(file.clone()) } }
+    let further = files.len() - shown.len()
+    let list = std.text.join(shown, ", ")
+    if further > 0 { "$list and $further more" } else { list }
+}

@@ -1,0 +1,152 @@
+namespace ws.git
+
+// Changes to the working tree a person asks for: discarding, and creating or switching branches.
+
+/// A file that could not be discarded, with why.
+pub struct NotDiscarded {
+    pub path: str
+    pub message: str
+}
+
+/// Throws away every change to one file (staged and unstaged) and cannot be undone. A file that is
+/// in the last commit goes back to its committed content; a new one is removed from the index and
+/// from the disk. `file` is relative to the repository.
+pub fn discard_changes(path: str, file: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let failed = discard_many(path, [file.clone()])?
+    if failed.len() > 0 { fail refused(failed[0].message) }
+}
+
+/// The folder of a repository path; empty for one at the top.
+fn folder_of(file: str) -> str {
+    let parts = std.text.split(file, "/")
+    let name = parts[parts.len() - 1].clone()
+    if parts.len() < 2 { "" } else { file[0..(file.len() - name.len() - 1)].clone() }
+}
+
+/// Removes the folders that held only removed files. A folder that still holds something stays.
+fn remove_empty_folders(root: str, move folders: Vec<str>) needs { std.sys.Fs } {
+    while folders.len() > 0 {
+        // The deepest one sorts last, so it goes first.
+        folders.sort()
+        let folder = folders[folders.len() - 1].clone()
+        folders.truncate(folders.len() - 1)
+        if folder.len() == 0 { continue }
+        let empty = try { std.sys.Fs.list("$root/$folder")?.len() == 0 } catch { std.sys.IoError { .. } => false }
+        if !empty { continue }
+        let removed = try { std.sys.Fs.remove("$root/$folder")?; true } catch { std.sys.IoError { .. } => false }
+        let parent = folder_of(folder)
+        if removed && !folders.contains(parent) { folders.push(parent) }
+    }
+}
+
+/// Throws away the changes to many files at once. Returns the files that could not be discarded;
+/// a failure means nothing was tried (a merge is running, say).
+pub fn discard_many(path: str, files: Vec<str>) -> Vec<NotDiscarded> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    let root = repo.working_tree()?
+    // Nothing is touched when one of the paths points out of the repository.
+    validate_paths(files)?
+    let in_head: Set<str> = Set.new()
+    if repo.resolve("HEAD^{tree}")?.is_some() {
+        in_head = name_set(repo.read(["-C", root.clone(), "ls-tree", "-r", "--name-only", "-z", "--full-tree", "HEAD"])?)
+    }
+    let committed: Vec<str> = []
+    let fresh: Vec<str> = []
+    for file in files {
+        if in_head.contains(file) { committed.push(file.clone()) } else { fresh.push(file.clone()) }
+    }
+    let failed: Vec<NotDiscarded> = []
+    if committed.len() > 0 {
+        let arguments: Vec<str> = ["-C", root.clone(), "--literal-pathspecs", "checkout", "--force", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"]
+        try { let _ = repo.change_with(arguments, path_list(committed))? } catch {
+            Failed { message } => { for file in committed { failed.push(NotDiscarded { path: file.clone(), message: message.clone() }) } }
+        }
+    }
+    if fresh.len() == 0 { return failed }
+    let _ = repo.change_with(["-C", root.clone(), "--literal-pathspecs", "rm", "--cached", "--force", "--quiet", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"], path_list(fresh))?
+    let folders: Vec<str> = []
+    for file in fresh {
+        // A folder that became a symbolic link since the list was read must not lead the removal
+        // elsewhere.
+        try {
+            let target = confined(root, file)?
+            let kind = entry_at(target)?
+            if kind.is_some() {
+                try { std.sys.Fs.remove(target)? } catch {
+                    std.sys.IoError { .. } => fail refused("Could not remove $file.")
+                }
+            }
+            let folder = folder_of(file)
+            if folder.len() > 0 && !folders.contains(folder) { folders.push(folder) }
+        } catch {
+            Failed { message } => failed.push(NotDiscarded { path: file.clone(), message: message.clone() })
+        }
+    }
+    remove_empty_folders(root, move folders)
+    failed
+}
+
+/// The local branches of the repository containing `path`, sorted by name.
+pub fn branches(path: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let names = std.text.lines(repo.read(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])?)
+    names.sort_by { (a: str, b: str) -> std.Ordering => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    names
+}
+
+/// Whether Git accepts `name` as the name of a branch.
+fn Repo.is_branch_name(repo: Repo, name: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if name.len() == 0 || name.starts_with("-") || name == "HEAD" { return false }
+    repo.run(["check-ref-format", "refs/heads/$name"])?.success
+}
+
+/// Whether there is a ref of exactly this full name.
+fn Repo.has_ref(repo: Repo, name: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    repo.run(["show-ref", "--verify", "--quiet", name.clone()])?.success
+}
+
+/// Refuses a branch name Git does not accept or one that is taken.
+fn Repo.require_free_branch(repo: Repo, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if name.len() == 0 { fail refused("Enter a branch name.") }
+    if !repo.is_branch_name(name)? { fail refused("\"$name\" is not a valid branch name.") }
+}
+
+/// Whether a branch called `name` (already trimmed) could be created now; gives the repository when
+/// it can.
+pub fn check_new_branch(path: str, name: str) -> Repo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if name.len() == 0 { fail refused("Enter a branch name.") }
+    let repo = open(path)?
+    repo.require_free_branch(name)?
+    repo.require_idle()?
+    if repo.has_ref("refs/heads/$name")? { fail refused("A branch named $name already exists.") }
+    repo
+}
+
+/// Creates a branch at the current commit and switches to it, like `git switch -c`. The changes in
+/// the working tree come along.
+pub fn create_branch(path: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let trimmed = std.text.trim(name)
+    let repo = check_new_branch(path, trimmed)?
+    // In a repository without commits the branch just becomes the name of the unborn one.
+    if repo.resolve("HEAD^{commit}")?.is_none() {
+        let _ = repo.change(["symbolic-ref", "HEAD", "refs/heads/$trimmed"])?
+    } else {
+        let _ = repo.change(["switch", "--quiet", "--create", trimmed])?
+    }
+}
+
+/// Switches to an existing local branch, like `git switch`. Changes that the switch would overwrite
+/// stop it: nothing is forced, nothing is lost.
+pub fn switch_branch(path: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    repo.require_branch_available(name)?
+    // A branch only a remote has gets a local branch that follows it, like `git switch` does.
+    if !repo.has_ref("refs/heads/$name")? { repo.track_remote_branch(name)? }
+    let output = repo.act(["switch", "--quiet", "--no-guess", name.clone()])?
+    if !output.success {
+        if output.stderr.contains(LOCAL_CHANGES_IN_THE_WAY) { fail refused("$SWITCH_OVERWRITE $name. Commit or discard them first.") }
+        fail refused(failure_text(output))
+    }
+}

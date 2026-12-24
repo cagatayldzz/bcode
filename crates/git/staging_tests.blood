@@ -1,0 +1,154 @@
+namespace ws.git
+
+// Staging and unstaging whole files and single hunks.
+
+/// The content of the 32 line file of `test_lines_repository`, with some lines replaced.
+fn test_lines(first: str, middle: str, last: str) -> str {
+    let text = ""
+    for n in 1..33 {
+        let line = if n == 2 && first.len() > 0 {
+            "$first\n"
+        } else if n == 16 && middle.len() > 0 {
+            "$middle\n"
+        } else if n == 30 && last.len() > 0 {
+            "$last\n"
+        } else {
+            "line $n\n"
+        }
+        text.push(line)
+    }
+    text
+}
+
+/// A repository with `file[1].txt` of 32 lines and a second file, committed.
+fn test_lines_repository(root: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, std.test.Asserts } {
+    test_init(root)
+    test_write(root, "file[1].txt", test_lines("", "", ""))
+    test_write(root, "other.txt", "initial")
+    let _ = test_commit(root, "Base", 1000)
+}
+
+test "staging one hunk can be committed without other edits to the same file" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_lines_repository(root)
+        let first_only = test_lines("first edit", "", "")
+        let both = test_lines("first edit", "", "second edit")
+        test_write(root, "file[1].txt", both)
+        let patch = staging_diff(root, ["file[1].txt"], .Unstaged)?
+        assert patch.hunks().len() == 2
+        change_index_hunks(root, ["file[1].txt"], .Unstaged, patch, [0])?
+        assert test_git(root, ["show", ":file[1].txt"]) == first_only
+        let state = test_summary(root)
+        assert state.changes[0].staged && state.changes[0].unstaged
+
+        let result = commit_staged(root, "Partial commit", "")?
+        assert result.warning.is_none()
+        assert test_git(root, ["show", "HEAD:file[1].txt"]) == first_only
+        assert test_read(root, "file[1].txt") == both
+        assert staging_diff(root, ["file[1].txt"], .Staged)?.hunks().len() == 0
+        assert staging_diff(root, ["file[1].txt"], .Unstaged)?.hunks().len() == 1
+    }
+}
+
+test "unstaging one hunk leaves other staged hunks and the worktree untouched" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_lines_repository(root)
+        let first_only = test_lines("first edit", "", "")
+        let both = test_lines("first edit", "", "second edit")
+        test_write(root, "file[1].txt", both)
+        change_index(root, ["file[1].txt"], .Unstaged)?
+        test_write(root, "other.txt", "staged elsewhere")
+        let _ = test_git(root, ["add", "--", "other.txt"])
+
+        let patch = staging_diff(root, ["file[1].txt"], .Staged)?
+        assert patch.hunks().len() == 2
+        change_index_hunks(root, ["file[1].txt"], .Staged, patch, [1])?
+        assert test_git(root, ["show", ":file[1].txt"]) == first_only
+        assert test_git(root, ["show", ":other.txt"]) == "staged elsewhere"
+        assert test_read(root, "file[1].txt") == both
+    }
+}
+
+test "an edited or reindexed diff requires a fresh selection" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_lines_repository(root)
+        test_write(root, "file[1].txt", test_lines("old edit", "", ""))
+        let patch = staging_diff(root, ["file[1].txt"], .Unstaged)?
+        test_write(root, "file[1].txt", test_lines("new edit", "", ""))
+        let error = try { change_index_hunks(root, ["file[1].txt"], .Unstaged, patch, [0])?; "" } catch { Failed { message } => message.clone() }
+        assert error.contains("diff changed")
+        assert test_git(root, ["show", ":file[1].txt"]) == test_lines("", "", "")
+    }
+}
+
+test "a new binary file can be staged and unstaged before the first commit" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "new.bin", "\0a\0")
+        change_index(root, ["new.bin"], .Unstaged)?
+        assert test_git(root, ["ls-files"]) == "new.bin\n"
+        change_index(root, ["new.bin"], .Staged)?
+        assert test_git(root, ["ls-files"]) == ""
+        assert test_read(root, "new.bin") == "\0a\0"
+    }
+}
+
+test "restaging a rename updates the destination when the source is already out of the index" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_lines_repository(root)
+        let _ = test_git(root, ["mv", "file[1].txt", "renamed.txt"])
+        test_write(root, "renamed.txt", "updated rename")
+        change_index(root, ["renamed.txt", "file[1].txt"], .Unstaged)?
+        assert test_git(root, ["show", ":renamed.txt"]) == "updated rename"
+        change_index(root, ["renamed.txt", "file[1].txt"], .Staged)?
+        assert test_git(root, ["diff", "--cached", "--name-only"]) == ""
+        assert test_read(root, "renamed.txt") == "updated rename"
+    }
+}
+
+test "changed spans tell which lines each hunk changes and where hunks meet" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_lines_repository(root)
+        test_write(root, "file[1].txt", test_lines("first edit", "", "").replace("line 30\n", ""))
+        let spans = staging_diff(root, ["file[1].txt"], .Unstaged)?.changed_spans()
+        assert spans.len() == 2
+        assert spans[0].old.start == 2 && spans[0].old.end == 3 && spans[0].new.start == 2 && spans[0].new.end == 3
+        assert spans[1].old.start == 30 && spans[1].old.end == 31 && spans[1].new.start == 30 && spans[1].new.end == 30
+        assert spans[0].meets_old(Lines { start: 2, end: 3 }) && !spans[0].meets_old(Lines { start: 30, end: 31 })
+        assert spans[1].meets_new(Lines { start: 30, end: 30 }) && spans[1].meets_new(Lines { start: 30, end: 31 })
+    }
+}
+
+test "several hunks can be staged in one step" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_lines_repository(root)
+        let edited = test_lines("first edit", "middle edit", "second edit")
+        test_write(root, "file[1].txt", edited)
+        let patch = staging_diff(root, ["file[1].txt"], .Unstaged)?
+        assert patch.hunks().len() == 3
+        change_index_hunks(root, ["file[1].txt"], .Unstaged, patch, [0, 2])?
+        assert test_git(root, ["show", ":file[1].txt"]) == test_lines("first edit", "", "second edit")
+        assert test_read(root, "file[1].txt") == edited
+    }
+}

@@ -1,0 +1,87 @@
+namespace ws.git
+
+// Submodules: which a repository has and where each stands, and bringing them to the commit the
+// repository records.
+
+/// Where a submodule stands compared with what the repository records.
+@derive(Copy, Eq)
+pub enum SubmoduleState {
+    /// Not cloned yet.
+    Missing
+    /// At the recorded commit with no local changes.
+    Clean
+    /// Checked out at another commit than the recorded one.
+    Moved
+    /// Has uncommitted changes of its own.
+    Dirty
+}
+
+/// One submodule.
+pub struct SubmoduleInfo {
+    pub name: str
+    /// Where it lives, relative to the repository.
+    pub path: str
+    pub url: str
+    pub state: SubmoduleState
+}
+
+/// Where the submodule at `path` stands against the commit the index records for it.
+fn Repo.submodule_state(repo: Repo, path: str) -> SubmoduleState needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let folder = "${repo.root}/$path"
+    let present = try { std.sys.Fs.exists("$folder/.git")? } catch { std.sys.IoError { .. } => false }
+    if !present { return .Missing }
+    let listed = repo.read(["-C", repo.root.clone(), "--literal-pathspecs", "ls-files", "--stage", "-z", "--", path.clone()])?
+    let words = std.text.split_whitespace(listed)
+    let recorded = if words.len() > 1 { words[1].clone() } else { "" }
+    let .Some(module) = try_open(folder)? else { return .Missing }
+    let head = module.resolve("HEAD^{commit}")? ?? ""
+    if head != recorded { return .Moved }
+    if module.read(["status", "--porcelain", "-z"])?.len() > 0 { return .Dirty }
+    .Clean
+}
+
+/// The submodules of the repository at `path`; none when it has none.
+pub fn submodules(path: str) -> Vec<SubmoduleInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let root = repo.working_tree()?
+    let found: Vec<SubmoduleInfo> = []
+    let present = try { std.sys.Fs.exists("$root/.gitmodules")? } catch { std.sys.IoError { .. } => false }
+    if !present { return found }
+    // Exit code 1 means the file names none.
+    let listed = repo.run(["config", "--file", "$root/.gitmodules", "-z", "--get-regexp", "^submodule\\..*\\.(path|url)$$"])?
+    let names: Vec<str> = []
+    let paths: Map<str, str> = Map.new()
+    let urls: Map<str, str> = Map.new()
+    for record in std.text.split(listed.stdout, "\0") {
+        let cut: Option<u64> = try { .Some(record.find("\n")?) } catch { _ => .None }
+        let .Some(at) = cut else { continue }
+        let key = record[0..at].clone()
+        let value = record[(at + 1)..record.len()].clone()
+        if !key.starts_with("submodule.") { continue }
+        if key.ends_with(".path") {
+            let name = key[10..(key.len() - 5)].clone()
+            names.push(name.clone())
+            paths.insert(name, value)
+        } else if key.ends_with(".url") {
+            urls.insert(key[10..(key.len() - 4)].clone(), value)
+        }
+    }
+    for name in names {
+        let place = paths.lookup(name) ?? ""
+        let state = repo.submodule_state(place)?
+        found.push(SubmoduleInfo { name: name.clone(), path: place, url: urls.lookup(name) ?? "", state })
+    }
+    found
+}
+
+/// Clones the missing submodules and checks each at its recorded commit. A submodule with local
+/// changes is not overwritten by Git. Runs with the user's own Git credentials, never prompting.
+pub fn update_submodules(path: str, cancel: std.tasks.CancelSource) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    // Each submodule brings a configuration of its own, which the guard does not read, so this waits
+    // for trust.
+    if !is_trusted(path)? { fail refused("Submodules run what their own configuration names. Run Trust This Project, then update them.") }
+    let repo = open(path)?
+    let invocation = write_invocation(repo.path, ["submodule", "update", "--init", "--recursive"], repo.environment)
+    let output = launch(invocation, cancel)?
+    if !output.success { fail refused(std.text.trim(output.stderr)) }
+}

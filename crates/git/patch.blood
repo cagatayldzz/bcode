@@ -1,0 +1,116 @@
+namespace ws.git
+
+// Patches: writing changes or a commit out as text, and reading a patch file to say what it would do
+// before it is applied.
+
+/// The largest patch file that is read.
+pub const LARGEST_PATCH: u64 = 8388608
+
+/// One file a patch touches.
+pub struct PatchFile {
+    /// The path after the patch; a rename reads `old → new`.
+    pub path: str
+    pub added: u64
+    pub removed: u64
+    pub binary: bool
+}
+
+/// What a patch holds and whether it fits the working tree.
+pub struct PatchPreview {
+    pub text: str
+    pub files: Vec<PatchFile>
+    /// Why it cannot be applied as it is; `.None` when it fits.
+    pub problem: Option<str>
+}
+
+/// The bytes a successful command printed, else what Git said.
+fn Repo.printed_bytes(repo: Repo, arguments: Vec<str>) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let invocation = write_invocation(repo.path, arguments, repo.environment)
+    invocation.binary = true
+    let output = started(invocation)?
+    if !output.success { fail refused(std.text.trim(output.stderr)) }
+    if output.truncated { fail refused("The result is too large to show.") }
+    output.bytes.clone()
+}
+
+/// The changes of tracked files against HEAD as a patch, binary files included.
+pub fn changes_patch(path: str) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let patch = open(path)?.printed_bytes(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"])?
+    if patch.len() == 0 { fail refused("There are no changes to tracked files.") }
+    patch
+}
+
+/// One commit as a patch with its message and author, ready for `git am` or applying here.
+pub fn commit_patch(path: str, commit: str) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    check_id(commit)?
+    open(path)?.printed_bytes(["format-patch", "-1", "--stdout", "--binary", "--no-signature", "--no-ext-diff", "--no-textconv", commit.clone()])?
+}
+
+/// The old name of each renamed file of a patch, by its new name.
+fn renames_of(patch: str) -> Map<str, str> {
+    let renames: Map<str, str> = Map.new()
+    let from = ""
+    for line in std.text.lines(patch) {
+        if without_prefix(line, "rename from ") is .Some(name) { from = name.clone() }
+        if without_prefix(line, "rename to ") is .Some(name) { renames.insert(name.clone(), from.clone()) }
+    }
+    renames
+}
+
+/// The files of a patch with their line counts.
+pub fn patch_files(patch: str) -> Vec<PatchFile> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    let invocation = git_invocation(".", ["apply", "--numstat", "-z", "-"], [ws.process.Variable { name: "LC_ALL", value: "C" }])
+    invocation.input = patch.clone()
+    let output = launch(invocation, never)?
+    let renames = renames_of(patch)
+    let files: Vec<PatchFile> = []
+    for record in std.text.split(output.stdout, "\0") {
+        let fields = std.text.split(record, "\t")
+        if fields.len() < 3 { continue }
+        // A binary file has no line counts.
+        let binary = fields[0] == "-"
+        let added: u64 = try { std.num.parse_u64(fields[0])? } catch { _ => 0 }
+        let removed: u64 = try { std.num.parse_u64(fields[1])? } catch { _ => 0 }
+        let name = fields[2].clone()
+        let shown = name.clone()
+        if renames.lookup(name) is .Some(old) { shown = "$old → $name" }
+        files.push(PatchFile { path: shown, added, removed, binary })
+    }
+    if !output.success || files.len() == 0 { fail refused("This file does not hold a patch.") }
+    files
+}
+
+/// Reads the text of a patch file.
+fn patch_content(file: str) -> str needs { std.sys.Fs } fails { Failed } {
+    try {
+        std.text.from_utf8_lossy(std.sys.Fs.read(file)?.view_of())
+    } catch { std.sys.IoError { .. } => fail refused("Could not read the patch.") }
+}
+
+/// `file` as an absolute path, so that running `git` elsewhere still finds it.
+fn absolute_path(file: str) -> str needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.resolve(file)? } catch { std.sys.IoError { .. } => fail refused("Could not read the patch.") }
+}
+
+/// Reads a patch file and checks, without changing anything, whether it applies to the working tree.
+pub fn preview_patch(path: str, file: str) -> PatchPreview needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let absolute = absolute_path(file)?
+    let size = try { std.sys.Fs.stat(absolute)?.len } catch { std.sys.IoError { .. } => fail refused("Could not read the patch.") }
+    if size > LARGEST_PATCH { fail refused("This patch is larger than 8 MB.") }
+    let text = patch_content(file)?
+    let files = patch_files(text)?
+    let problem: Option<str> = .None
+    try { let _ = open(path)?.printed_bytes(["apply", "--check", "--", absolute_path(file)?])? } catch {
+        Failed { message } => problem = .Some(message.clone())
+    }
+    PatchPreview { text, files: move files, problem: move problem }
+}
+
+/// Applies a previewed patch to the working tree; nothing is committed or staged. It is refused when
+/// the file no longer holds what was previewed.
+pub fn apply_patch(path: str, file: str, previewed: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if patch_content(file)? != previewed { fail refused("The patch file changed since the preview. Open it again.") }
+    let _ = open(path)?.printed_bytes(["apply", "--", absolute_path(file)?])?
+}

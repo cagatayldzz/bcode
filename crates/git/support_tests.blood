@@ -54,3 +54,50 @@ fn test_commit(dir: str, message: str, seconds: u64) -> str needs { std.sys.Proc
     let _ = test_program("git", ["-C", dir.clone(), "commit", "--quiet", "--allow-empty", "-m", message.clone()], test_dates(seconds))
     std.text.trim(test_git(dir, ["rev-parse", "HEAD"]))
 }
+
+/// Lets the app run what `dir` configures, as Trust This Project does.
+fn test_trust(dir: str) needs { std.sys.Fs, ws.git.Session } {
+    set_trusted_projects("test", [dir.clone()])
+}
+
+/// The text of a file of the repository; empty when it is not there.
+fn test_read(dir: str, name: str) -> str needs { std.sys.Fs } {
+    text_of("$dir/$name") ?? ""
+}
+
+/// Whether the repository's folder has this file.
+fn test_exists(dir: str, name: str) -> bool needs { std.sys.Fs, std.test.Asserts } {
+    try { std.sys.Fs.exists("$dir/$name")? } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("could not look at $name")
+            false
+        }
+    }
+}
+
+/// Removes a file of the repository.
+fn test_remove(dir: str, name: str) needs { std.sys.Fs, std.test.Asserts } {
+    try { std.sys.Fs.remove("$dir/$name")? } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("could not remove $name")
+    }
+}
+
+/// Makes a folder of the repository with its parents.
+fn test_folder(dir: str, name: str) needs { std.sys.Fs, std.test.Asserts } {
+    try { std.sys.Fs.make_dir_all("$dir/$name")? } catch {
+        std.sys.IoError { .. } => std.test.fail_msg("could not make $name")
+    }
+}
+
+/// Makes `dir` a clone-able bare remote called `origin` of the repository `root`.
+fn test_remote(remote: str, root: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    let _ = test_git(remote, ["init", "--quiet", "--bare", "--initial-branch=main"])
+    let _ = test_git(root, ["remote", "add", "origin", remote.clone()])
+}
+
+/// The summary of a folder that must be a repository.
+fn test_summary(dir: str) -> Summary needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session, std.test.Asserts } {
+    if summary(dir) is .Some(found) { return found.clone() }
+    std.test.fail_msg("$dir is not a repository")
+    test_summary(dir)
+}

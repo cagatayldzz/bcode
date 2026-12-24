@@ -1,0 +1,78 @@
+namespace ws.git
+
+// Git LFS: which files a repository keeps outside its history, fetching their contents, and
+// tracking more of them. Everything runs through `git lfs`, a separate program the user installs.
+
+/// A file kept by LFS.
+pub struct LfsFile {
+    pub path: str
+    /// Whether its contents are here; otherwise the working tree holds only the small pointer.
+    pub downloaded: bool
+}
+
+/// What LFS says about a repository.
+pub struct Lfs {
+    /// The patterns of `.gitattributes` that LFS handles.
+    pub patterns: Vec<str>
+    pub files: Vec<LfsFile>
+}
+
+/// Runs `git lfs` and gives what it printed; a missing extension is said plainly.
+fn Repo.large_files(repo: Repo, arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let all: Vec<str> = ["lfs"]
+    for argument in arguments { all.push(argument.clone()) }
+    let output = repo.act(all)?
+    if output.success { return output.stdout.clone() }
+    if output.stderr.contains("is not a git command") {
+        fail refused("Git LFS is not installed. Install it (for example `brew install git-lfs`), then run `git lfs install`.")
+    }
+    fail refused(std.text.trim(output.stderr))
+}
+
+/// The files of `git lfs ls-files`: each line is a short id, `*` (contents here) or `-` (pointer
+/// only) and the path.
+pub fn parse_lfs_files(listing: str) -> Vec<LfsFile> {
+    let files: Vec<LfsFile> = []
+    for line in std.text.lines(listing) {
+        let words = std.text.split(line, " ")
+        if words.len() < 3 || (words[1] != "*" && words[1] != "-") { continue }
+        let path = line[(words[0].len() + 3)..line.len()].clone()
+        files.push(LfsFile { path, downloaded: words[1] == "*" })
+    }
+    files
+}
+
+/// The patterns in a `.gitattributes` text whose filter is LFS.
+pub fn parse_lfs_patterns(attributes: str) -> Vec<str> {
+    let patterns: Vec<str> = []
+    for line in std.text.lines(attributes) {
+        let words = std.text.split_whitespace(line)
+        if words.len() == 0 || words[0].starts_with("#") { continue }
+        for i in 1..words.len() {
+            if words[i] == "filter=lfs" {
+                patterns.push(words[0].clone())
+                break
+            }
+        }
+    }
+    patterns
+}
+
+/// Reads the tracked patterns and files of the repository.
+pub fn lfs(path: str) -> Lfs needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let attributes = text_of("$path/.gitattributes") ?? ""
+    let files = parse_lfs_files(open(path)?.large_files(["ls-files"])?)
+    Lfs { patterns: parse_lfs_patterns(attributes), files: move files }
+}
+
+/// Downloads the contents of the tracked files with the user's own credentials.
+pub fn lfs_pull(path: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let _ = open(path)?.large_files(["pull"])?
+}
+
+/// Adds a pattern to what LFS tracks; it edits `.gitattributes`, which the user then commits.
+pub fn lfs_track(path: str, pattern: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let trimmed = std.text.trim(pattern)
+    if trimmed.len() == 0 { fail refused("Enter a pattern, for example *.psd.") }
+    let _ = open(path)?.large_files(["track", "--", trimmed])?
+}

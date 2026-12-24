@@ -1,0 +1,80 @@
+namespace ws.git
+
+// Bisect: finding the commit that introduced a problem by testing the commit Git picks between a
+// good and a bad one. Each step is an explicit call; `reset` goes back to where the search started.
+
+/// What the tester found at the checked-out commit.
+@derive(Copy, Eq)
+pub enum Mark {
+    Good
+    Bad
+    /// It cannot be tested; Git picks another.
+    Skip
+}
+
+/// Where a search stands.
+pub struct Bisect {
+    /// The checked-out commit: its short id and subject.
+    pub current: str
+    /// What Git said last: how many steps remain, or which commit is the first bad one.
+    pub message: str
+}
+
+/// Runs one command and gives what Git printed.
+fn Repo.bisecting(repo: Repo, arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.act(arguments)?
+    let printed = std.text.trim(output.stdout)
+    if output.success { return printed }
+    let error = std.text.trim(output.stderr)
+    fail refused(if error.len() == 0 { printed } else { error })
+}
+
+/// The checked-out commit of a search, with what Git last said.
+fn Repo.bisect_at(repo: Repo, message: str) -> Bisect needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    Bisect { current: repo.bisecting(["log", "-1", "--no-show-signature", "--format=%h %s"])?, message: message.clone() }
+}
+
+/// Whether a search is running, and if so where it is.
+pub fn bisect_state(path: str) -> Option<Bisect> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    if repo.operation() != .Bisect { return .None }
+    .Some(repo.bisect_at("Test this commit, then say whether it has the problem.")?)
+}
+
+/// Starts a search between a commit that has the problem and an older one that does not, and checks
+/// out the one to test first. The working tree must be clean.
+pub fn bisect_start(path: str, bad: str, good: str) -> Bisect needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    if has_changes(path) { fail refused("Commit or stash your changes before a bisect: it checks out other commits.") }
+    // Resolved first, so that a revision typed by the user can never be read as an option.
+    let worse = repo.commit_id(std.text.trim(bad))?
+    let better = repo.commit_id(std.text.trim(good))?
+    let message = ""
+    try { message = repo.bisecting(["bisect", "start", worse, better, "--"])? } catch {
+        Failed { message: why } => {
+            // A refused start must not leave a half-started search.
+            let _ = repo.act(["bisect", "reset"])?
+            fail refused(why)
+        }
+    }
+    repo.bisect_at(message)?
+}
+
+/// Records the verdict for the checked-out commit and moves on.
+pub fn bisect_mark(path: str, mark: Mark) -> Bisect needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if bisect_state(path)?.is_none() { fail refused("No bisect is running.") }
+    let verdict = match mark {
+        .Good => "good"
+        .Bad => "bad"
+        .Skip => "skip"
+    }
+    let repo = open(path)?
+    let message = repo.bisecting(["bisect", verdict.clone()])?
+    repo.bisect_at(message)?
+}
+
+/// Ends the search and returns to where it started.
+pub fn bisect_reset(path: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let _ = open(path)?.bisecting(["bisect", "reset"])?
+}

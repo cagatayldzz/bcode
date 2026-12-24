@@ -1,0 +1,150 @@
+namespace ws.git
+
+// Merging two commits without a working tree or an index, through `git merge-tree`.
+
+/// The content and mode of a file.
+@derive(Eq)
+pub struct Blob {
+    pub id: str
+    /// The mode as Git writes it: `100644`, `100755`, `120000` or `160000`.
+    pub mode: str
+}
+
+/// One side of one conflicting path: stage 1 is the common ancestor, 2 ours, 3 theirs.
+struct Stage {
+    path: str
+    stage: u64
+    blob: Blob
+}
+
+/// What a merge of two commits gives.
+struct Merged {
+    /// The merged tree; a conflicting file holds conflict markers in it.
+    tree: str
+    conflicts: Vec<Stage>
+}
+
+/// The conflicting paths, each once, in the order Git names them.
+fn Merged.paths(merged: Merged) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for stage in merged.conflicts {
+        if seen.insert(stage.path.clone()) { paths.push(stage.path.clone()) }
+    }
+    paths
+}
+
+/// The entry of `mode id stage<tab>path` records, as `merge-tree` and `ls-files --stage` write them.
+fn parse_stage(record: str) -> Option<Stage> {
+    let parts = std.text.split(record, "\t")
+    if parts.len() < 2 { return .None }
+    let words = std.text.split_whitespace(parts[0])
+    if words.len() < 3 { return .None }
+    let stage: u64 = try { std.num.parse_u64(words[2])? } catch { _ => return .None }
+    let path = record[(parts[0].len() + 1)..record.len()].clone()
+    .Some(Stage { path, stage, blob: Blob { id: words[1].clone(), mode: words[0].clone() } })
+}
+
+/// Merges `theirs` into `ours`; nothing but new objects is written.
+fn Repo.merge_trees(repo: Repo, ours: str, theirs: str) -> Merged needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.run(["merge-tree", "--write-tree", "--no-messages", "-z", ours.clone(), theirs.clone()])?
+    // Exit code 1 says there are conflicts.
+    let conflicted = if output.code is .Some(code) { code == 1u8 } else { false }
+    if !output.success && !conflicted { fail refused(failure_text(output)) }
+    let records = std.text.split(output.stdout, "\0")
+    let tree = records[0].clone()
+    if tree.len() == 0 { fail refused(failure_text(output)) }
+    let conflicts: Vec<Stage> = []
+    for i in 1..records.len() {
+        if parse_stage(records[i]) is .Some(stage) { conflicts.push(stage.clone()) }
+    }
+    Merged { tree, conflicts: move conflicts }
+}
+
+/// The files of a tree with their content and mode.
+fn Repo.tree_versions(repo: Repo, tree: str) -> Map<str, Blob> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let found: Map<str, Blob> = Map.new()
+    for record in std.text.split(repo.read(["ls-tree", "-r", "-z", "--full-tree", tree.clone()])?, "\0") {
+        let parts = std.text.split(record, "\t")
+        if parts.len() < 2 { continue }
+        let words = std.text.split_whitespace(parts[0])
+        if words.len() < 3 { continue }
+        let path = record[(parts[0].len() + 1)..record.len()].clone()
+        found.insert(path, Blob { id: words[2].clone(), mode: words[0].clone() })
+    }
+    found
+}
+
+/// The files of an index (`index` empty: the repository's own) that have no conflict.
+fn Repo.index_versions(repo: Repo, index: str) -> Map<str, Blob> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let file = if index.len() > 0 { index.clone() } else { "${repo.git_dir}/index" }
+    let found: Map<str, Blob> = Map.new()
+    for record in std.text.split(repo.indexed(file, ["ls-files", "--stage", "-z"])?, "\0") {
+        if parse_stage(record) is .Some(stage) && stage.stage == 0 { found.insert(stage.path.clone(), stage.blob.clone()) }
+    }
+    found
+}
+
+/// The files that differ between two trees; a renamed file is there under both names.
+fn Repo.changed_files(repo: Repo, old: str, new: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    names_of(repo.read(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old.clone(), new.clone()])?)
+}
+
+/// The tree of a commit.
+fn Repo.tree_of(repo: Repo, commit: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let .Some(tree) = repo.resolve("$commit^{tree}")? else { fail refused("Git could not read the commit $commit.") }
+    tree.clone()
+}
+
+// Combining single files.
+
+/// Whether a file's mode is that of a regular file, the only kind whose contents can be combined.
+fn is_regular(mode: str) -> bool { mode.starts_with("100") }
+
+/// Whether content is not text, going by a null byte near its start as Git does.
+fn is_binary(bytes: Vec<u8>) -> bool {
+    let limit: u64 = if bytes.len() < 8000 { bytes.len() } else { 8000 }
+    for i in 0..limit { if bytes[i] == 0u8 { return true } }
+    false
+}
+
+/// Writes bytes to a file of a private folder.
+fn Scratch.write_bytes(s: Scratch, name: str, content: Vec<u8>) -> str needs { std.sys.Fs } fails { Failed } {
+    let file = "${s.path}/$name"
+    try { std.sys.Fs.write(file, content.clone())? } catch { std.sys.IoError { .. } => fail refused("Could not write a temporary file.") }
+    file
+}
+
+/// Stores the file at `path` as it is as an object and gives its id.
+fn Repo.store_file(repo: Repo, path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    first_line(repo.change(["hash-object", "-w", "--no-filters", "--", path.clone()])?)
+}
+
+/// The three versions of a file as files in `scratch`, `.None` when one of them is not text.
+fn Repo.lay_out_sides(repo: Repo, scratch: Scratch, ancestor: Option<Blob>, ours: Option<Blob>, theirs: Option<Blob>) -> Option<(str, str, str)> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let files: Vec<str> = []
+    let names = ["ancestor", "ours", "theirs"]
+    let versions = [ancestor.clone(), ours.clone(), theirs.clone()]
+    for i in 0..3 {
+        let content: Vec<u8> = []
+        if versions[i] is .Some(blob) {
+            // A link or a submodule is one value, of which nothing can be combined.
+            if !is_regular(blob.mode) { return .None }
+            content = repo.blob_bytes(blob.id)?
+            if is_binary(content) { return .None }
+        }
+        files.push(scratch.write_bytes(names[i], content)?)
+    }
+    .Some((files[0].clone(), files[1].clone(), files[2].clone()))
+}
+
+/// Both changes of one text file in one object; `.None` when they overlap or a side is no text.
+fn Repo.combined(repo: Repo, ancestor: Blob, ours: Blob, theirs: Blob) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let scratch = Scratch.create()?
+    defer scratch.remove()
+    let .Some(files) = repo.lay_out_sides(scratch, .Some(ancestor.clone()), .Some(ours.clone()), .Some(theirs.clone()))? else { return .None }
+    // Merged in place into our copy; the exit code is the number of conflicts.
+    let output = repo.act(["merge-file", "--quiet", files.1.clone(), files.0.clone(), files.2.clone()])?
+    if !output.success { return .None }
+    .Some(repo.store_file(files.1)?)
+}

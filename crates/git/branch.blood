@@ -1,0 +1,350 @@
+namespace ws.git
+
+// Branches: remote branches next to the local ones, deleting and renaming, and what happens to
+// uncommitted changes when switching.
+
+/// What `switch_branch` says when the changes in the working tree are in the way: the interface
+/// offers to set them aside.
+pub const SWITCH_OVERWRITE: str = "Your changes would be overwritten by switching to"
+
+/// The marker of the stash entries the app makes, followed by the branch the changes belong to.
+const STASH_MARK: str = "!!app-stash<"
+
+/// A branch the branch menu lists.
+pub struct BranchEntry {
+    /// The branch name without a remote (`feature`, not `origin/feature`).
+    pub name: str
+    /// The remote that has this branch when there is no local branch of the name yet; switching
+    /// creates the local one.
+    pub remote: Option<str>
+    /// When the branch's latest commit was made, in seconds since 1970.
+    pub time: Option<i64>
+    /// The repository's default branch: the one the remote's `HEAD` points at (else `main`,
+    /// `master` or `develop`, whichever exists).
+    pub default: bool = false
+}
+
+/// What to do with uncommitted changes when switching to another branch.
+@derive(Copy, Eq)
+pub enum Changes {
+    /// Stash them on the current branch; they wait there.
+    Leave
+    /// Take them along to the other branch.
+    Bring
+}
+
+/// A local or remote branch ref as listed.
+struct BranchTip {
+    /// The full ref name.
+    full: str
+    /// The name after `refs/heads/` or `refs/remotes/`.
+    name: str
+    remote: bool
+    id: str
+    time: Option<i64>
+}
+
+/// Every local and remote branch, without the pointers a remote's `HEAD` is.
+fn Repo.branch_tips(repo: Repo) -> Vec<BranchTip> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let listed = repo.read(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(symref)", "refs/heads", "refs/remotes"])?
+    let tips: Vec<BranchTip> = []
+    for line in std.text.lines(listed) {
+        let fields = std.text.split(line, "\0")
+        if fields.len() < 4 || fields[3].len() > 0 { continue }
+        let full = fields[0].clone()
+        let remote = full.starts_with("refs/remotes/")
+        let name = without_prefix(full, if remote { "refs/remotes/" } else { "refs/heads/" }) ?? full.clone()
+        if remote && name.ends_with("/HEAD") { continue }
+        let time: Option<i64> = try { .Some(std.num.parse_i64(fields[2])?) } catch { _ => .None }
+        tips.push(BranchTip { full, name, remote, id: fields[1].clone(), time })
+    }
+    tips
+}
+
+/// The remote and the branch name of a remote branch's name, split at the first `/`.
+fn remote_parts(name: str) -> Option<(str, str)> {
+    let cut: Option<u64> = try { .Some(name.find("/")?) } catch { _ => .None }
+    let .Some(at) = cut else { return .None }
+    .Some((name[0..at].clone(), name[(at + 1)..name.len()].clone()))
+}
+
+/// The local branches, and the branches only a remote has, sorted by name. A remote branch a local
+/// one stands for is not listed twice.
+pub fn branch_entries(path: str) -> Vec<BranchEntry> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let tips = repo.branch_tips()?
+    let entries: Vec<BranchEntry> = []
+    let seen: Set<str> = Set.new()
+    for tip in tips {
+        if !tip.remote {
+            let _new = seen.insert(tip.name.clone())
+            entries.push(BranchEntry { name: tip.name.clone(), remote: .None, time: tip.time })
+        }
+    }
+    // `origin` first, so that its branch stands for the name when several remotes have it.
+    for origin in [true, false] {
+        for tip in tips {
+            if !tip.remote { continue }
+            if remote_parts(tip.name) is .Some(parts) {
+                let (remote, short) = parts
+                if (remote == "origin") == origin && short != "HEAD" && seen.insert(short.clone()) {
+                    entries.push(BranchEntry { name: short.clone(), remote: .Some(remote.clone()), time: tip.time })
+                }
+            }
+        }
+    }
+    entries.sort_by { (a: BranchEntry, b: BranchEntry) -> std.Ordering => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+    if repo.default_branch_name(entries)? is .Some(name) {
+        for i in 0..entries.len() {
+            if entries[i].name == name { entries[i].default = true }
+        }
+    }
+    entries
+}
+
+/// Whether the list has a branch of this name.
+fn lists(entries: Vec<BranchEntry>, name: str) -> bool {
+    for entry in entries { if entry.name == name { return true } }
+    false
+}
+
+/// The name of the default branch: where a remote's `HEAD` points, else the first of `main`,
+/// `master`, `develop` the list has.
+fn Repo.default_branch_name(repo: Repo, entries: Vec<BranchEntry>) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    for remote in repo.remotes()? {
+        let pointed = repo.run(["symbolic-ref", "-q", "refs/remotes/$remote/HEAD"])?
+        if !pointed.success { continue }
+        if without_prefix(first_line(pointed.stdout), "refs/remotes/$remote/") is .Some(name) {
+            if lists(entries, name) { return .Some(name.clone()) }
+            break
+        }
+    }
+    for name in ["main", "master", "develop"] {
+        if lists(entries, name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// Makes a local branch that follows a remote one, as `git switch <name>` does when only a remote
+/// has it.
+fn Repo.track_remote_branch(repo: Repo, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let chosen: Option<str> = .None
+    for remote in repo.remotes()? {
+        if !repo.has_ref("refs/remotes/$remote/$name")? { continue }
+        if chosen.is_none() || remote == "origin" { chosen = .Some(remote.clone()) }
+    }
+    let .Some(remote) = chosen else { fail refused("There is no branch named $name.") }
+    let _ = repo.change(["branch", "--quiet", "--track", name.clone(), "refs/remotes/$remote/$name"])?
+}
+
+/// The remote a local branch follows, when its upstream branch still exists.
+pub fn upstream_remote(path: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try {
+        let .Some(repo) = try_open(path)? else { return .None }
+        let line = first_line(repo.read(["for-each-ref", "--format=%(upstream)%00%(upstream:remotename)", "refs/heads/$name"])?)
+        let fields = std.text.split(line, "\0")
+        if fields.len() < 2 || fields[0].len() == 0 || fields[1].len() == 0 { return .None }
+        if repo.resolve(fields[0])?.is_none() { return .None }
+        .Some(fields[1].clone())
+    } catch { Failed { .. } => .None }
+}
+
+/// Deletes a local branch (its commits stay until git cleans up). The branch checked out cannot be
+/// deleted.
+pub fn delete_branch(path: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    if !repo.has_ref("refs/heads/$name")? { fail refused("There is no local branch named $name.") }
+    if repo.is_checked_out(name)? { fail refused("The branch you are on cannot be deleted. Switch to another branch first.") }
+    repo.require_branch_available(name)?
+    let _ = repo.change(["branch", "--quiet", "-D", "--", name.clone()])?
+}
+
+/// Deletes the branch on the remote that has it (`git push <remote> --delete`).
+pub fn delete_remote_branch(path: str, remote: str, name: str, credentials: Option<Credentials>, cancel: std.tasks.CancelSource, on_progress: str -> ()) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if name.starts_with("-") || remote.starts_with("-") { fail refused("\"$name\" is not a branch.") }
+    with_login(path, credentials) { login => try { finish(run_git(path, ["push", remote.clone(), "--delete", name.clone()], login, cancel, on_progress)?, "Could not delete the branch on the remote.")? } }?
+}
+
+/// Renames a local branch. The name must be valid and not taken; a branch that follows a remote
+/// keeps following it.
+pub fn rename_branch(path: str, old: str, new: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let name = std.text.trim(new)
+    if name.len() == 0 { fail refused("Enter a branch name.") }
+    let repo = open(path)?
+    repo.require_free_branch(name)?
+    if repo.has_ref("refs/heads/$name")? { fail refused("A branch named $name already exists.") }
+    if !repo.has_ref("refs/heads/$old")? { fail refused("There is no local branch named $old.") }
+    repo.require_branch_available(old)?
+    let _ = repo.change(["branch", "--move", "--", old.clone(), name])?
+}
+
+/// Whether the working tree has changes, untracked files included.
+pub fn has_changes(path: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    if quick_status(path) is .Some(status) { status.0 > 0 } else { false }
+}
+
+/// The short name of what is checked out, `HEAD` when detached and empty before the first commit.
+fn Repo.shorthand(repo: Repo) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if repo.resolve("HEAD^{commit}")?.is_none() { return "" }
+    if repo.head_ref()? is .Some(name) { return without_prefix(name, "refs/heads/") ?? name.clone() }
+    "HEAD"
+}
+
+/// Switches to a branch with the changes in the working tree set aside as asked. `Leave` stashes
+/// them under the branch being left; `Bring` stashes them, switches, and applies them on the other
+/// branch (a conflict leaves them in the stash and says so, so nothing is lost).
+pub fn switch_branch_with(path: str, name: str, changes: Changes) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    let current = repo.shorthand()?
+    if !has_changes(path) {
+        switch_branch(path, name)?
+        return
+    }
+    if !lists(branch_entries(path)?, name) { fail refused("There is no branch named $name.") }
+    let stashed = push_stash(path, current)?
+    try { switch_branch(path, name)? } catch {
+        Failed { message } => fail refused(restore_after_failure(path, current, stashed, message))
+    }
+    if changes == .Bring && stashed is .Some(id) {
+        try { restore_stash_by_id(path, current, id)? } catch {
+            Failed { message } => fail refused("Switched to $name. $message")
+        }
+    }
+}
+
+/// Creates a branch and switches to it with the changes in the working tree set aside as asked.
+/// `Leave` stashes them under the branch being left, so the new branch starts clean, and puts them
+/// back if the branch could not be made.
+pub fn create_branch_with(path: str, name: str, changes: Changes) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let trimmed = std.text.trim(name)
+    let repo = check_new_branch(path, trimmed)?
+    let current = repo.shorthand()?
+    if changes == .Bring || !has_changes(path) {
+        create_branch(path, trimmed)?
+        return
+    }
+    let stashed = push_stash(path, current)?
+    try { create_branch(path, trimmed)? } catch {
+        Failed { message } => fail refused(restore_after_failure(path, current, stashed, message))
+    }
+}
+
+/// Marks app-made stashes with the branch that owns the saved changes.
+fn stash_message(branch: str) -> str { "$STASH_MARK$branch>" }
+
+/// Adds a new branch stash, including untracked files, and keeps the previous entries.
+pub fn stash_changes(path: str, branch: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let _ = push_stash(path, branch)?
+}
+
+/// Saves the changes and gives the identity of the new stash, if one was made.
+fn push_stash(path: str, branch: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    let (process, nonce) = std.sys.Fs.temp_seed("stash")
+    let time = std.sys.Clock.wall().ns
+    let mark = stash_message(branch)
+    let label = "$process-$time-$nonce $mark"
+    let _ = repo.change(["stash", "push", "--include-untracked", "-m", label.clone()])?
+    let suffix = ": $label"
+    for entry in repo.stash_entries()? {
+        if entry.subject.ends_with(suffix) { return .Some(entry.id.clone()) }
+    }
+    .None
+}
+
+/// The stashes tagged for this branch, newest first.
+fn branch_stashes(path: str, branch: str) -> Vec<StashEntry> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let wanted = stash_message(branch)
+    let found: Vec<StashEntry> = []
+    for entry in stashes(path)? {
+        if entry.subject.ends_with(wanted) { found.push(entry.clone()) }
+    }
+    found
+}
+
+/// Stable commit ids of this branch's app stashes, newest first.
+pub fn stash_ids(path: str, branch: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let ids: Vec<str> = []
+    for entry in branch_stashes(path, branch)? { ids.push(entry.id.clone()) }
+    ids
+}
+
+/// Whether the branch has saved changes to restore.
+pub fn has_stash(path: str, branch: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    try { stash_ids(path, branch)?.len() > 0 } catch { Failed { .. } => false }
+}
+
+/// The newest saved changes of the branch.
+fn latest_stash(path: str, branch: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let ids = stash_ids(path, branch)?
+    if ids.len() == 0 { fail refused("There are no stashed changes on this branch.") }
+    ids[0].clone()
+}
+
+/// Restores the latest stash made for this branch.
+pub fn restore_stash(path: str, branch: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let id = latest_stash(path, branch)?
+    restore_stash_by_id(path, branch, id)?
+}
+
+/// Drops the latest app-made stash of this branch.
+pub fn discard_stash(path: str, branch: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let id = latest_stash(path, branch)?
+    discard_stash_by_id(path, branch, id)?
+}
+
+/// The stash with this id among the branch's own saved changes.
+fn find_stash(path: str, branch: str, id: str) -> StashEntry needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    for entry in branch_stashes(path, branch)? {
+        if entry.id == id { return entry.clone() }
+    }
+    fail refused("That stash is no longer on this branch. Refresh the stash list.")
+}
+
+/// Verifies that the stash belongs to this branch, then applies it by commit id and drops it.
+pub fn restore_stash_by_id(path: str, branch: str, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let _entry = find_stash(path, branch, id)?
+    let repo = open(path)?
+    repo.require_idle()?
+    // The staged state comes back too; when the index no longer fits, the changes come back
+    // unstaged.
+    let applied = repo.act(["stash", "apply", "--index", id.clone()])?
+    if !applied.success && failure_text(applied).contains("without --index") { applied = repo.act(["stash", "apply", id.clone()])? }
+    if !applied.success {
+        let error = failure_text(applied)
+        fail refused("Your changes stay stashed on $branch. Review the working tree before retrying. $error")
+    }
+    try { discard_stash_by_id(path, branch, id)? } catch {
+        Failed { message } => fail refused("Applied the changes to the working tree, but could not remove the stash entry. $message")
+    }
+}
+
+/// Drops exactly the stash chosen, even if its place in the stack changed.
+pub fn discard_stash_by_id(path: str, branch: str, id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let entry = find_stash(path, branch, id)?
+    // The selector is resolved from the id, since a terminal command may have moved the stack.
+    let _ = open(path)?.change(["stash", "drop", entry.selector.clone()])?
+}
+
+/// Tries to give back the saved changes after a failed switch, and says how to recover.
+fn restore_after_failure(path: str, branch: str, stashed: Option<str>, error: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    if stashed is .Some(id) {
+        let on_source = if checked_out_branch(path) is .Some(head) { head == branch } else { false }
+        let clean = if quick_status(path) is .Some(status) { status.0 == 0 } else { false }
+        if !on_source || !clean {
+            return "$error Your changes stay stashed on $branch. Review the working tree before restoring them."
+        }
+        try { restore_stash_by_id(path, branch, id)? } catch {
+            Failed { message } => return "$error Could not restore the working tree automatically. $message"
+        }
+    }
+    error.clone()
+}
+
+/// Whether the folder shows this branch.
+fn Repo.is_checked_out(repo: Repo, branch: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    if repo.head_ref()? is .Some(name) { return name == "refs/heads/$branch" }
+    false
+}

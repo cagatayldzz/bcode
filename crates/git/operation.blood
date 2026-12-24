@@ -47,3 +47,50 @@ fn Repo.operation(repo: Repo) -> Operation needs { std.sys.Fs } {
 pub fn operation(path: str) -> Operation needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
     open(path)?.operation()
 }
+
+/// Maps the operations that can be resumed to their subcommand.
+fn Operation.command(operation: Operation) -> Option<str> {
+    match operation {
+        .Rebase => .Some("rebase")
+        .CherryPick => .Some("cherry-pick")
+        .Revert => .Some("revert")
+        _ => .None
+    }
+}
+
+/// Whether the interface can offer a recovery action for this state.
+pub fn Operation.can_resume(operation: Operation) -> bool { operation.command().is_some() }
+
+/// Refuses commands that would overlap with unfinished Git work.
+fn Repo.require_idle(repo: Repo) needs { std.sys.Fs } fails { Failed } {
+    let operation = repo.operation()
+    if operation != .Idle {
+        fail refused("${operation.label()} in progress. Finish or abort it before starting another Git operation.")
+    }
+}
+
+/// The next step for the active operation.
+@derive(Copy, Eq)
+pub enum OperationStep {
+    Continue
+    Skip
+    Abort
+}
+
+/// Rechecks the expected state, runs the requested step, and reports the resulting state.
+pub fn resume_operation(path: str, expected: Operation, step: OperationStep) -> Operation needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    if repo.operation() != expected { fail refused("The Git operation changed. Refresh before trying again.") }
+    let .Some(command) = expected.command() else { fail refused("Finish this Git operation in the terminal.") }
+    let argument = match step {
+        .Continue => "--continue"
+        .Skip => "--skip"
+        .Abort => "--abort"
+    }
+    let output = repo.act([command.clone(), argument.clone()])?
+    if !output.success {
+        let diagnostics = failure_line(output, "Git could not resume the operation.")
+        fail refused("${expected.label()} $argument: $diagnostics")
+    }
+    repo.operation()
+}

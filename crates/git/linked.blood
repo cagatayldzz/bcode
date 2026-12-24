@@ -1,0 +1,66 @@
+namespace ws.git
+
+// Linked checkouts that another tool made. The app makes none, but it must not move a branch one
+// of them holds.
+
+/// Refuses a branch that is checked out in another folder of the same repository.
+fn Repo.require_branch_available(repo: Repo, branch: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let active = canonical(repo.working_tree()?)
+    let output = repo.run(["worktree", "list", "--porcelain"])?
+    if !output.success { fail refused(failure_line(output, "Git could not check where the branch is in use.")) }
+    // Each checkout is a `worktree` line followed by what it holds.
+    let folder = ""
+    let held = "branch refs/heads/$branch"
+    for line in std.text.lines(output.stdout) {
+        if without_prefix(line, "worktree ") is .Some(path) {
+            folder = if canonical(path) == active { "" } else { path.clone() }
+        } else if folder.len() > 0 && line == held {
+            fail refused("$branch is in use by the Git worktree at $folder. Remove it with `git worktree remove` to switch here.")
+        }
+    }
+}
+
+/// The text of a small file, or `.None` when it cannot be read.
+fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// `path` resolved through links, or `.None` when nothing is there.
+fn existing(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let resolved = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.exists(resolved)? { .Some(resolved) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The parent of `path`, when its last part is `name`.
+fn parent_of_named(path: str, name: str) -> Option<str> {
+    if !path.ends_with("/$name") { return .None }
+    .Some(path[0..(path.len() - name.len() - 1)].clone())
+}
+
+/// The main checkout of the repository `root` is a linked worktree of; `.None` for any other folder.
+///
+/// The link is read from both ends: a folder cannot claim to belong to a repository that does not
+/// list it, so this is safe to decide trust by. Nothing of the folder is run or configured.
+pub fn main_checkout(root: str) -> Option<str> needs { std.sys.Fs } {
+    // A worktree has a file named `.git` that points to its entry inside the repository.
+    let marker = "$root/.git"
+    let file = try { std.sys.Fs.stat(marker)?.kind == .File } catch { std.sys.IoError { .. } => false }
+    if !file { return .None }
+    let .Some(pointer) = text_of(marker) else { return .None }
+    let .Some(named) = without_prefix(pointer, "gitdir:") else { return .None }
+    let .Some(entry) = existing(std.path.join(root, std.text.trim(named))) else { return .None }
+    let parts = std.text.split(entry, "/")
+    if parts.len() < 3 || parts[parts.len() - 2] != "worktrees" { return .None }
+    let common = entry[0..(entry.len() - parts[parts.len() - 1].len() - 11)].clone()
+    let .Some(main) = parent_of_named(common, ".git") else { return .None }
+    // The repository's own record has to name this very folder.
+    let .Some(back) = text_of("$entry/gitdir") else { return .None }
+    let .Some(named_back) = existing(std.path.join(entry, std.text.trim(back))) else { return .None }
+    let .Some(own) = existing(marker) else { return .None }
+    if named_back == own { .Some(main.clone()) } else { .None }
+}

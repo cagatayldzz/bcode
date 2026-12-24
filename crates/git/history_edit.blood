@@ -1,0 +1,181 @@
+namespace ws.git
+
+// Explicit history rewrites in one working tree.
+
+/// The reference and commit shown when the user opens a history confirmation.
+@derive(Eq)
+pub struct HistoryHead {
+    reference: str
+    id: str
+}
+
+/// The expected HEAD as a confirmation or a stale-state message shows it.
+pub fn HistoryHead.label(head: HistoryHead) -> str {
+    if without_prefix(head.reference, "refs/heads/") is .Some(name) { return name.clone() }
+    let short = short_id(head.id)
+    "detached HEAD at $short"
+}
+
+/// The current branch or detached HEAD with its commit.
+fn Repo.history_point(repo: Repo) -> HistoryHead needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let id = repo.commit_id("HEAD")?
+    let reference = "HEAD"
+    if repo.head_ref()? is .Some(name) && name.starts_with("refs/heads/") { reference = name.clone() }
+    HistoryHead { reference, id }
+}
+
+/// The reference and commit that the history view must confirm.
+pub fn history_head(path: str) -> HistoryHead needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    open(path)?.history_point()?
+}
+
+/// Reopens and checks the repository again before acting on an earlier confirmation.
+fn confirmed(path: str, expected: HistoryHead) -> Repo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    if repo.history_point()? != expected {
+        fail refused("HEAD changed after you opened the confirmation. Review the new history before trying again.")
+    }
+    repo
+}
+
+/// How much of the reference, index, and working tree a reset may update.
+@derive(Copy, Eq)
+pub enum ResetMode {
+    Soft
+    Mixed
+    Hard
+}
+
+/// Resets with the confirmed mode, refusing a HEAD that moved since it was shown.
+pub fn reset_to_commit(path: str, expected: HistoryHead, id: str, mode: ResetMode) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = confirmed(path, expected)?
+    check_id(id)?
+    let commit = repo.commit_id(id)?
+    let option = match mode {
+        .Soft => "--soft"
+        .Mixed => "--mixed"
+        .Hard => "--hard"
+    }
+    let output = repo.act(["reset", option.clone(), commit, "--"])?
+    if !output.success { fail refused(failure_line(output, "Git could not reset to the commit.")) }
+}
+
+/// Replays commits onto the selected target and says whether Git needs further input.
+pub fn rebase_onto(path: str, expected: HistoryHead, branch: str, remote: Option<str>) -> Operation needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = confirmed(path, expected)?
+    if !expected.reference.starts_with("refs/heads/") { fail refused("Switch to a local branch before starting a rebase.") }
+    let base = if remote is .Some(name) { "refs/remotes/$name/$branch" } else { "refs/heads/$branch" }
+    if base == expected.reference { fail refused("Choose another branch as the rebase base.") }
+    let upstream = repo.commit_id(base)?
+    // Git itself checks tracked changes and refuses to overwrite untracked files in the way.
+    let output = repo.act(["rebase", "--no-autostash", "--no-update-refs", "--rebase-merges", "--", upstream])?
+    let state = operation(path)?
+    if !output.success && state != .Rebase { fail refused(failure_line(output, "Git could not rebase the branch.")) }
+    state
+}
+
+/// One commit of the oldest-first range an interactive rebase is made from.
+@derive(Eq)
+pub struct RewriteCommit {
+    pub id: str
+    pub summary: str
+}
+
+/// A linear suffix of the current branch and the HEAD it was prepared against.
+pub struct CommitSequence {
+    pub head: HistoryHead
+    pub commits: Vec<RewriteCommit>
+    base: Option<str>
+}
+
+/// The commits from the selected one through HEAD; merges and commits outside the branch's linear
+/// suffix are refused.
+pub fn commit_sequence(path: str, selected: str) -> CommitSequence needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    let head = repo.history_point()?
+    if !head.reference.starts_with("refs/heads/") { fail refused("Switch to a local branch before editing commit history.") }
+    check_id(selected)?
+    let chosen = repo.commit_id(selected)?
+    let listed = repo.read(["log", "-z", "--first-parent", "--no-show-signature", "--encoding=UTF-8", "--format=%H%x00%P%x00%s", head.id.clone(), "^$chosen^@", "--"])?
+    let fields = std.text.split(listed, "\0")
+    let newest_first: Vec<RewriteCommit> = []
+    let base: Option<str> = .None
+    let found = false
+    let i: u64 = 0
+    while i + 3 <= fields.len() {
+        let id = fields[i].clone()
+        let parents = std.text.split_whitespace(fields[i + 1])
+        if parents.len() > 1 { fail refused("Choose a range after the most recent merge commit.") }
+        let summary = if fields[i + 2].len() > 0 { fields[i + 2].clone() } else { "(No commit message)" }
+        found = id == chosen
+        newest_first.push(RewriteCommit { id, summary })
+        if found {
+            if parents.len() > 0 { base = .Some(parents[0].clone()) }
+            break
+        }
+        i += 3
+    }
+    if !found { fail refused("The selected commit is outside the current branch history.") }
+    let commits: Vec<RewriteCommit> = []
+    let at = newest_first.len()
+    while at > 0 {
+        at -= 1
+        commits.push(newest_first[at].clone())
+    }
+    CommitSequence { head: move head, commits: move commits, base: move base }
+}
+
+/// One row of a rewrite plan: a commit, and whether it is combined with the one before it.
+pub struct RewriteRow {
+    pub id: str
+    pub squash: bool
+}
+
+/// Whether two sequences were prepared from the same history.
+fn same_sequence(a: CommitSequence, b: CommitSequence) -> bool {
+    if a.head != b.head || a.base != b.base || a.commits.len() != b.commits.len() { return false }
+    for i in 0..a.commits.len() { if a.commits[i] != b.commits[i] { return false } }
+    true
+}
+
+/// Replays the confirmed order and combines marked commits with their preceding commit.
+pub fn rewrite_commit_sequence(path: str, sequence: CommitSequence, rows: Vec<RewriteRow>) -> Operation needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = confirmed(path, sequence.head)?
+    // Every original commit exactly once, so that a malformed plan cannot drop history.
+    let original: Set<str> = Set.new()
+    for commit in sequence.commits { let _new = original.insert(commit.id.clone()) }
+    let proposed: Set<str> = Set.new()
+    let complete = rows.len() == original.len() && rows.len() > 0
+    for row in rows {
+        if !original.contains(row.id) || !proposed.insert(row.id.clone()) { complete = false }
+    }
+    if !complete || rows[0].squash { fail refused("The plan must include every commit once and start with a commit to keep.") }
+    if sequence.commits.len() == 0 { fail refused("Choose at least one commit to edit.") }
+    if !same_sequence(commit_sequence(path, sequence.commits[0].id)?, sequence) {
+        fail refused("The branch history changed. Open the operation again.")
+    }
+    let todo = ""
+    for row in rows {
+        let action = if row.squash { "squash" } else { "pick" }
+        todo.push("$action ${row.id}\n")
+    }
+    // The plan goes through a private file and a fixed editor command: no subject or path becomes a
+    // command.
+    let scratch = Scratch.create()?
+    defer scratch.remove()
+    scratch.write("todo", todo)?
+    let arguments: Vec<str> = ["-c", "rebase.missingCommitsCheck=error", "rebase", "--interactive", "--no-autosquash", "--no-autostash", "--no-update-refs", "--no-rebase-merges", "--no-fork-point", "--reapply-cherry-picks", "--empty=keep"]
+    if sequence.base is .Some(base) { arguments.push(base.clone()) } else { arguments.push("--root") }
+    let invocation = write_invocation(repo.path, arguments, repo.environment)
+    invocation.environment.push(ws.process.Variable { name: "GIT_SEQUENCE_EDITOR", value: "cp \"$$COMMIT_SEQUENCE_TODO\"" })
+    invocation.environment.push(ws.process.Variable { name: "COMMIT_SEQUENCE_TODO", value: "${scratch.path}/todo" })
+    if repo.history_point()? != sequence.head {
+        fail refused("HEAD changed after you opened the confirmation. Review the new history before trying again.")
+    }
+    let output = started(invocation)?
+    let state = operation(path)?
+    if !output.success && state != .Rebase { fail refused(failure_line(output, "Git could not rewrite the commit sequence.")) }
+    state
+}

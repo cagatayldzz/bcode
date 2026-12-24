@@ -1,0 +1,298 @@
+namespace ws.git
+
+// File selection and the index transaction around Git's native commit.
+
+/// Git committed successfully, but the caller may need to show a warning before any follow-up
+/// operation.
+pub struct CommitOutcome {
+    pub id: str
+    pub warning: Option<str>
+}
+
+/// Commits the selected working-tree files and preserves unrelated staged changes.
+pub fn commit(path: str, files: Vec<str>, summary: str, description: str) -> CommitOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    build_commit(path, files, summary, description, false, false)?
+}
+
+/// Amends an unpublished, non-merge commit with the selected files or only a new message.
+pub fn amend_commit(path: str, files: Vec<str>, summary: str, description: str) -> CommitOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    build_commit(path, files, summary, description, true, false)?
+}
+
+/// Commits the current index, including any changes staged from the terminal.
+pub fn commit_staged(path: str, summary: str, description: str) -> CommitOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    build_commit(path, [], summary, description, false, true)?
+}
+
+/// The branch and commit used to guard an index transaction.
+@derive(Eq)
+struct Head {
+    branch: Option<str>
+    tip: Option<str>
+}
+
+/// A snapshot of HEAD before an operation that may move the current reference.
+fn Repo.head_snapshot(repo: Repo) -> Head needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let branch = repo.head_ref()?
+    let tip = repo.resolve("HEAD^{commit}")?
+    if tip.is_none() {
+        // Only a branch without commits has no tip.
+        let unborn = if branch is .Some(name) { repo.resolve(name)?.is_none() } else { false }
+        if !unborn { fail refused("HEAD does not name a commit.") }
+    }
+    Head { branch: move branch, tip: move tip }
+}
+
+/// Owns Git's real index lock and the private copy of the index that changes are prepared in. Git
+/// writes its own locks beside the copy.
+struct IndexTransaction {
+    /// A folder inside the git directory, so that the finished index can be renamed into place.
+    scratch: Scratch
+    shadow: str
+    real: str
+}
+
+/// Locks the real index, without replacing a lock another process owns, and copies the index.
+fn IndexTransaction.open(repo: Repo) -> IndexTransaction needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let real = "${repo.git_dir}/index"
+    try {
+        let lock = std.sys.Fs.open("$real.lock", .CreateNew)?
+        std.sys.Fs.close_quiet(move lock)
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .Exists => fail refused("Git's index is locked. Finish the other Git operation and retry.")
+            _ => fail refused("Could not lock Git's index.")
+        }
+    }
+    // From here on the lock is released on every failure.
+    errdefer release_lock(real)
+    let scratch = Scratch.create_in(repo.git_dir, "index")?
+    let shadow = "${scratch.path}/index"
+    let present = try { std.sys.Fs.exists(real)? } catch { std.sys.IoError { .. } => false }
+    if present {
+        repo.copy_index(real, shadow)?
+    } else {
+        let _ = repo.indexed(shadow, ["read-tree", "--empty"])?
+    }
+    IndexTransaction { scratch: move scratch, shadow, real: real.clone() }
+}
+
+/// Removes the lock file of the index at `real`. A lock already gone does no harm.
+fn release_lock(real: str) needs { std.sys.Fs } {
+    let _removed: bool = try { std.sys.Fs.remove("$real.lock")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Releases the lock and removes the private copy; called on every path out of a transaction.
+fn IndexTransaction.close(index: IndexTransaction) needs { std.sys.Fs } {
+    index.scratch.remove()
+    release_lock(index.real)
+}
+
+/// Moves the prepared index into place after the repository operation succeeds.
+fn IndexTransaction.publish(index: IndexTransaction) needs { std.sys.Fs } fails { Failed } {
+    try {
+        let file = std.sys.Fs.open(index.shadow, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.sync(file, .Stable)?
+    } catch { std.sys.IoError { .. } => fail refused("Could not save the index.") }
+    try { std.sys.Fs.rename(index.shadow, index.real)? } catch {
+        std.sys.IoError { .. } => fail refused("Could not put the new index into place.")
+    }
+}
+
+/// Copies an index file, keeping its time, which Git compares with the files to find late changes.
+fn Repo.copy_index(repo: Repo, source: str, target: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let copy = ws.process.Invocation { program: "cp", arguments: ["-p", source.clone(), target.clone()], label: "copy index", routine: true }
+    let output = started(copy)?
+    if !output.success { fail refused("Could not copy Git's index.") }
+}
+
+/// The message of a failed command inside an index transaction: the first lines Git said.
+fn command_failure(output: ws.process.Output) -> str {
+    let lines: Vec<str> = []
+    for text in [output.stderr.clone(), output.stdout.clone()] {
+        for line in std.text.lines(text) {
+            let trimmed = std.text.trim(line)
+            if trimmed.len() > 0 && lines.len() < 12 { lines.push(trimmed) }
+        }
+    }
+    if lines.len() == 0 {
+        return if output.code is .Some(code) { "Git exited with exit status: $code." } else { "Git was stopped by a signal." }
+    }
+    let joined = std.text.join(lines, "\n")
+    if joined.len() > 3000 { joined[0..joined.floor_char_boundary(3000)].clone() } else { joined }
+}
+
+/// Runs a command at the top of the working tree with `index` as the index, so that its writes stay
+/// isolated until publication, and answers how it ended.
+fn Repo.with_index(repo: Repo, index: str, arguments: Vec<str>, input: str) -> ws.process.Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let invocation = write_invocation(repo.root, arguments, repo.environment)
+    invocation.environment.push(ws.process.Variable { name: "GIT_INDEX_FILE", value: index.clone() })
+    invocation.input = input.clone()
+    started(invocation)?
+}
+
+/// Like `with_index`, for a command that must succeed; answers what it printed.
+fn Repo.indexed(repo: Repo, index: str, arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.with_index(index, arguments, "")?
+    if !output.success { fail refused(command_failure(output)) }
+    output.stdout.clone()
+}
+
+/// Refuses paths outside the repository before they are passed to Git.
+fn validate_paths(files: Vec<str>) fails { Failed } {
+    for file in files {
+        let bad = file.len() == 0 || file.starts_with("/")
+        for part in std.text.split(file, "/") {
+            if part == ".." || part == "." { bad = true }
+        }
+        if bad { fail refused("Select files inside the repository.") }
+    }
+}
+
+/// A repository path as a pathspec that is never read as a pattern.
+fn literal(path: str) -> str { ":(top,literal)$path" }
+
+/// `arguments` followed by each of `files` as a literal pathspec.
+fn with_specs(move arguments: Vec<str>, files: Vec<str>) -> Vec<str> {
+    let all = arguments
+    for file in files { all.push(literal(file)) }
+    all
+}
+
+/// The NUL-delimited names of Git's output.
+fn names_of(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in std.text.split(text, "\0") { if name.len() > 0 { names.push(name.clone()) } }
+    names
+}
+
+/// The same names as a set.
+fn name_set(text: str) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for name in names_of(text) { let _new = set.insert(name.clone()) }
+    set
+}
+
+/// What stands on disk at a path, without following a final symbolic link; `.None` when nothing
+/// does.
+fn entry_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Failed } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.sys.Fs.stat(path)?.kind)
+    } catch { std.sys.IoError { .. } => fail refused("Could not read $path.") }
+}
+
+/// The first seven characters of a commit id.
+fn short_id(id: str) -> str {
+    if id.len() > 7 { id[0..7].clone() } else { id.clone() }
+}
+
+/// Prepares the requested commit in a temporary index and reconciles the real index afterwards.
+fn build_commit(path: str, files: Vec<str>, summary: str, description: str, amend: bool, staged: bool) -> CommitOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let subject = std.text.trim(summary)
+    if subject.len() == 0 { fail refused("Write a summary for the commit.") }
+    if files.len() == 0 && !amend && !staged { fail refused("Choose at least one file to commit.") }
+    validate_paths(files)?
+    let repo = open(path)?
+    let _root = repo.working_tree()?
+    let index = IndexTransaction.open(repo)?
+    defer index.close()
+    repo.require_idle()?
+    let before = repo.head_snapshot()?
+    if amend {
+        let .Some(tip) = before.tip.clone() else { fail refused("There is no commit to amend.") }
+        if repo.parents_of(tip)?.len() > 1 { fail refused("A merge commit cannot be amended here.") }
+        if repo.is_on_remote(tip)? { fail refused("This commit is already on the remote; amending it would rewrite published history.") }
+    }
+    let shadow = index.shadow.clone()
+    let saved_stage: Set<str> = Set.new()
+    if !staged { saved_stage = name_set(repo.indexed(shadow, ["diff", "--cached", "--name-only", "--no-renames", "-z", "--"])?) }
+
+    // Register new paths in the isolated index so that Git's path-only commit accepts them. Git reads
+    // their content at commit time.
+    if files.len() > 0 {
+        let tracked = name_set(repo.indexed(shadow, with_specs(["ls-files", "--cached", "-z", "--"], files))?)
+        let fresh: Vec<str> = []
+        for file in files {
+            let known = tracked.contains(file)
+            if entry_at("${repo.root}/$file")? is .Some(kind) {
+                if kind == .Dir && !known { fail refused("Select individual files inside $file.") }
+                if !known { fresh.push(file.clone()) }
+            }
+        }
+        if fresh.len() > 0 { let _ = repo.indexed(shadow, with_specs(["add", "--intent-to-add", "--"], fresh))? }
+    }
+    let message_path = "${index.scratch.path}/message"
+    let body = std.text.trim(description)
+    let text = if body.len() == 0 { subject.clone() } else { "$subject\n\n$body" }
+    index.scratch.write("message", text)?
+    repo.require_idle()?
+    if repo.head_snapshot()? != before { fail refused("HEAD changed while preparing the commit. Review the selection and try again.") }
+
+    let arguments: Vec<str> = ["commit", "--cleanup=verbatim", "--file", message_path]
+    if amend { arguments.push("--amend") }
+    if !staged {
+        arguments.push("--only")
+        arguments.push("--")
+        for file in files { arguments.push(literal(file)) }
+    }
+    let output = repo.with_index(shadow, arguments, "")?
+    let after: Option<Head> = try { .Some(repo.head_snapshot()?) } catch { Failed { .. } => .None }
+    if !output.success {
+        let error = command_failure(output)
+        if after is .Some(head) {
+            if head == before { fail refused(error) }
+            if head.tip is .Some(id) {
+                let short = short_id(id)
+                fail refused("Git reported an error and HEAD moved to $short. Review history and staged changes before retrying. $error")
+            }
+        }
+        fail refused("Git reported a commit error and HEAD could not be verified. Review the repository before retrying. $error")
+    }
+    let unread = "Git reported success, but the new HEAD could not be read. Refresh the repository before making another commit."
+    let .Some(head) = move after else { return CommitOutcome { id: "", warning: .Some(unread.clone()) } }
+    let .Some(id) = head.tip.clone() else { return CommitOutcome { id: "", warning: .Some(unread.clone()) } }
+    let short = short_id(id)
+    if head.branch != before.branch {
+        return CommitOutcome { id: short, warning: .Some("Git reported success, but the checked-out branch changed. Review the commit and index.") }
+    }
+    let warning: Option<str> = .None
+    try {
+        if !staged { repo.reconcile_index(shadow, before.tip, id, files, saved_stage)? }
+        if repo.head_snapshot()? != head { fail refused("HEAD moved again before the index could be published.") }
+        index.publish()?
+    } catch {
+        Failed { message } => warning = .Some("Committed $short, but could not update the index. Review staged changes before the next commit. $message")
+    }
+    CommitOutcome { id: short, warning }
+}
+
+/// Rebuilds the post-commit index while keeping stage entries outside the committed selection.
+fn Repo.reconcile_index(repo: Repo, shadow: str, old: Option<str>, id: str, selected: Vec<str>, saved_stage: Set<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let arguments: Vec<str> = ["diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z"]
+    if old is .Some(previous) { arguments.push(previous.clone()) }
+    arguments.push(id.clone())
+    let changes = names_of(repo.indexed(shadow, arguments)?)
+    let reset: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for file in selected { if seen.insert(file.clone()) { reset.push(file.clone()) } }
+    // A hook may stage a fix or add a generated file. Align newly committed paths unless they had
+    // unrelated staging.
+    for file in changes {
+        if !saved_stage.contains(file) && seen.insert(file.clone()) { reset.push(file.clone()) }
+    }
+    if reset.len() > 0 {
+        let _ = repo.indexed(shadow, with_specs(["reset", "--quiet", id.clone(), "--"], reset))?
+    }
+}
+
+/// The parents of a commit, the first parent first.
+fn Repo.parents_of(repo: Repo, id: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    std.text.split_whitespace(repo.read(["log", "--max-count=1", "--no-show-signature", "--format=%P", id.clone(), "--"])?)
+}
+
+/// Whether a remote branch already has the commit.
+fn Repo.is_on_remote(repo: Repo, id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    std.text.trim(repo.read(["for-each-ref", "--contains=$id", "--format=%(refname)", "refs/remotes"])?).len() > 0
+}

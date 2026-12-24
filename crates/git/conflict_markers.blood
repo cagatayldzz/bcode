@@ -1,0 +1,55 @@
+namespace ws.git
+
+// Conflict regions (`<<<<<<<` ... `>>>>>>>`) in the text of a file that a merge left in the working
+// tree.
+
+/// One conflict: the whole marked block, and the lines of the two sides. Lines count from zero.
+pub struct ConflictRegion {
+    /// From the opening marker to the closing marker, both included.
+    pub lines: Lines
+    /// The lines kept from the current branch.
+    pub ours: Lines
+    /// The lines of the common ancestor of a `diff3` block; they belong to neither side.
+    pub ancestor: Option<Lines>
+    /// The lines coming from the other branch.
+    pub theirs: Lines
+}
+
+
+/// The complete conflict blocks of `text`. A block that is not closed, that is nested in another, or
+/// whose markers are out of order is skipped.
+pub fn conflict_regions(text: str) -> Vec<ConflictRegion> {
+    let regions: Vec<ConflictRegion> = []
+    let open: Option<u64> = .None
+    let ancestor: Option<u64> = .None
+    let separator: Option<u64> = .None
+    let lines = std.text.lines(text)
+    for line in 0..lines.len() {
+        if lines[line].starts_with("<<<<<<<") {
+            // A new opening marker abandons whatever was open: blocks do not nest.
+            open = .Some(line)
+            ancestor = .None
+            separator = .None
+        } else if lines[line].starts_with("|||||||") {
+            // The ancestor marker is valid once, between the opening marker and the separator.
+            if open.is_some() && ancestor.is_none() && separator.is_none() { ancestor = .Some(line) } else { open = .None }
+        } else if lines[line].starts_with("=======") && std.text.trim(lines[line]) == "=======" {
+            if open.is_some() && separator.is_none() { separator = .Some(line) }
+        } else if lines[line].starts_with(">>>>>>>") {
+            if open is .Some(start) && separator is .Some(middle) {
+                // Ours stops at the ancestor marker, so base lines are never counted as the current
+                // branch.
+                let ours_end = ancestor ?? middle
+                let base: Option<Lines> = if ancestor is .Some(marker) { .Some(Lines { start: marker + 1, end: middle }) } else { .None }
+                regions.push(ConflictRegion {
+                    lines: Lines { start, end: line + 1 },
+                    ours: Lines { start: start + 1, end: ours_end },
+                    ancestor: move base,
+                    theirs: Lines { start: middle + 1, end: line },
+                })
+            }
+            open = .None
+        }
+    }
+    regions
+}

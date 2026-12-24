@@ -91,6 +91,9 @@ fn git_invocation(path: str, arguments: Vec<str>, environment: Vec<ws.process.Va
         limit: OUTPUT_LIMIT,
         label: subcommand(arguments),
         routine: true,
+        // What a terminal that started the app says about another repository or index must not
+        // redirect the command.
+        removed: ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"],
     }
 }
 
@@ -164,18 +167,33 @@ fn guarded_environment(repo: Repo) -> Vec<ws.process.Variable> needs { std.sys.P
         let detail = std.text.trim(listed.stderr)
         fail refused("Git could not read this repository's configuration: $detail")
     }
-    // Settings go through the environment, not `-c`: a filter or driver name may hold `=`. Settings
-    // the app itself was started with stay, and these come after them.
-    let inherited: u64 = try { std.num.parse_u64(std.sys.Env.var("GIT_CONFIG_COUNT") ?? "0")? } catch { _ => 0 }
-    let settings = overrides(parse_config(listed.stdout))
+    add_settings(mut environment, overrides(parse_config(listed.stdout)))
+    environment
+}
+
+/// Gives the command more settings through the environment, not `-c`: a filter or driver name may
+/// hold `=`. Settings already there, and those the app itself was started with, stay before them.
+fn add_settings(mut environment: Vec<ws.process.Variable>, settings: Vec<Setting>) needs { std.sys.Env } {
+    let present = std.sys.Env.var("GIT_CONFIG_COUNT") ?? "0"
+    let at: Option<u64> = .None
+    for i in 0..environment.len() {
+        if environment[i].name == "GIT_CONFIG_COUNT" {
+            present = environment[i].value.clone()
+            at = .Some(i)
+        }
+    }
+    let inherited: u64 = try { std.num.parse_u64(present)? } catch { _ => 0 }
     for i in 0..settings.len() {
         let number = inherited + i
         environment.push(ws.process.Variable { name: "GIT_CONFIG_KEY_$number", value: settings[i].key.clone() })
         environment.push(ws.process.Variable { name: "GIT_CONFIG_VALUE_$number", value: settings[i].value.clone() })
     }
     let count = inherited + settings.len()
-    environment.push(ws.process.Variable { name: "GIT_CONFIG_COUNT", value: "$count" })
-    environment
+    if at is .Some(i) {
+        environment[i].value = "$count"
+    } else {
+        environment.push(ws.process.Variable { name: "GIT_CONFIG_COUNT", value: "$count" })
+    }
 }
 
 /// Opens the repository that holds `path`, or `.None` outside a repository.

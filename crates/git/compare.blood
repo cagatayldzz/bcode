@@ -1,0 +1,123 @@
+namespace ws.git
+
+// Comparing the current branch with another one, and merging that one into it.
+
+/// How many commits of each side of a comparison are listed.
+pub const COMPARE_LIMIT: u64 = 300
+
+/// A branch to compare with, and how it stands against the current branch.
+pub struct BranchRef {
+    /// A local branch (`develop`) or a remote one (`origin/develop`).
+    pub name: str
+    /// Commits the current branch has that this one does not.
+    pub ahead: u64
+    /// Commits this branch has that the current one does not.
+    pub behind: u64
+    /// When the branch's latest commit was made, in seconds since 1970.
+    pub time: Option<i64>
+}
+
+/// The branches to choose from.
+pub struct BranchChoices {
+    /// The branch the remote calls its default (else `main` or `master`).
+    pub default: Option<BranchRef>
+    /// All the others, local and remote, the one with the newest commit first.
+    pub branches: Vec<BranchRef>
+}
+
+/// The two sides of a comparison.
+pub struct Comparison {
+    /// Commits of the other branch the current one does not have, newest first.
+    pub behind: Vec<CommitInfo>
+    /// Commits of the current branch the other one does not have, newest first.
+    pub ahead: Vec<CommitInfo>
+    /// The real numbers, which can be larger than the lists.
+    pub behind_count: u64
+    pub ahead_count: u64
+    /// Number of files predicted to conflict before the working tree is changed.
+    pub conflict_count: Option<u64>
+}
+
+/// Newest first; a branch with no known time goes last, and equal times go by name.
+fn newer_first(a: BranchRef, b: BranchRef) -> std.Ordering {
+    let left: i64 = a.time ?? -1
+    let right: i64 = b.time ?? -1
+    let by_time = right.cmp(left)
+    if by_time != .Equal { return by_time }
+    std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+}
+
+/// Every branch except the current one, with where it stands against the current branch.
+pub fn compare_choices(path: str) -> BranchChoices needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let head = repo.commit_id("HEAD")?
+    let current = repo.shorthand()?
+    let tips = repo.branch_tips()?
+    let locals: Set<str> = Set.new()
+    for tip in tips { if !tip.remote { let _new = locals.insert(tip.name.clone()) } }
+    let pointed = repo.run(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])?
+    let default_name: Option<str> = .None
+    if pointed.success && without_prefix(first_line(pointed.stdout), "refs/remotes/origin/") is .Some(short) {
+        default_name = .Some(if locals.contains(short) { short.clone() } else { "origin/$short" })
+    }
+    if default_name.is_none() {
+        for name in ["main", "master"] {
+            if default_name.is_none() && locals.contains(name) { default_name = .Some(name.clone()) }
+        }
+    }
+    let default: Option<BranchRef> = .None
+    let branches: Vec<BranchRef> = []
+    for tip in tips {
+        // A remote branch that a local one of the same name stands for is not listed twice.
+        if tip.remote && !locals.contains(tip.name) {
+            if remote_parts(tip.name) is .Some(parts) && locals.contains(parts.1) { continue }
+        }
+        if current == tip.name { continue }
+        let (ahead, behind) = repo.ahead_behind(head, tip.id)?
+        let branch = BranchRef { name: tip.name.clone(), ahead, behind, time: tip.time }
+        let chosen = if default_name is .Some(name) { name == tip.name } else { false }
+        if chosen && default.is_none() { default = .Some(move branch) } else { branches.push(move branch) }
+    }
+    branches.sort_by { (a: BranchRef, b: BranchRef) -> std.Ordering => newer_first(a, b) }
+    BranchChoices { default: move default, branches: move branches }
+}
+
+/// The commits that differ between the current branch and `branch`, on each side.
+pub fn compare(path: str, branch: str) -> Comparison needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let head = repo.commit_id("HEAD")?
+    let .Some(other) = repo.resolve("$branch^{commit}")? else { fail refused("There is no branch named $branch.") }
+    let (ahead_count, behind_count) = repo.ahead_behind(head, other)?
+    let most = COMPARE_LIMIT
+    let behind = rows_of(repo.read_commits(["--max-count=$most", "--date-order", other.clone(), "^$head"])?)
+    let ahead = rows_of(repo.read_commits(["--max-count=$most", "--date-order", head.clone(), "^$other"])?)
+    let conflict_count: Option<u64> = try { .Some(repo.merge_trees(head, other)?.paths().len()) } catch { Failed { .. } => .None }
+    Comparison { behind: move behind, ahead: move ahead, behind_count, ahead_count, conflict_count }
+}
+
+/// Merges `branch` into the current branch, like `git merge --no-edit`. With conflicts or changes in
+/// the way nothing is left half done.
+pub fn merge_branch(path: str, branch: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if branch.starts_with("-") || std.text.trim(branch).len() == 0 { fail refused("\"$branch\" is not a branch.") }
+    let repo = open(path)?
+    repo.require_idle()?
+    let output = repo.act(["merge", "--no-edit", "--", branch.clone()])?
+    if output.success { return }
+    let conflicts = conflicted_files(output)
+    let error = ""
+    if conflicts.len() == 0 {
+        // Local changes in the way: the message lists them and says what to do.
+        error = overwritten_files_message(output.stderr) ?? failure_line(output, "git could not merge.")
+    } else {
+        let list = std.text.join(conflicts, ", ")
+        error = "Merging $branch conflicts in $list."
+    }
+    if repo.operation() != .Merge { fail refused(error) }
+    let rollback: Option<str> = .None
+    try {
+        let aborted = repo.act(["merge", "--abort"])?
+        if !aborted.success { fail refused(failure_line(aborted, "Git could not abort the merge.")) }
+        repo.require_idle()?
+    } catch { Failed { message } => rollback = .Some(message.clone()) }
+    fail refused(report_rollback(error, rollback))
+}

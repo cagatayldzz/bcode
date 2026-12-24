@@ -1,0 +1,73 @@
+namespace ws.git
+
+// Listing, creating and deleting the tags of a repository. Only local tags change.
+
+/// One tag.
+pub struct Tag {
+    pub name: str
+    /// The commit (or other object) the tag leads to.
+    pub target: str
+    /// The message of an annotated tag; `.None` for a lightweight one.
+    pub message: Option<str>
+}
+
+/// The tags of the repository, by name.
+pub fn tags(path: str) -> Vec<Tag> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let listed = repo.read(["for-each-ref", "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(contents)%00", "refs/tags"])?
+    let fields = std.text.split(listed, "\0")
+    let found: Vec<Tag> = []
+    let i: u64 = 0
+    while i + 4 < fields.len() {
+        let full = fields[i].clone()
+        // Each record but the first starts with the line break that ended the one before.
+        if full.starts_with("\n") { full = full[1..full.len()].clone() }
+        let name = without_prefix(full, "refs/tags/") ?? full.clone()
+        // A lightweight tag is the commit itself; an annotated one is a tag object that names it.
+        let annotated = fields[i + 1] == "tag"
+        let target = if annotated { fields[i + 3].clone() } else { fields[i + 2].clone() }
+        let message: Option<str> = .None
+        if annotated {
+            let text = fields[i + 4].clone()
+            while text.ends_with("\n") || text.ends_with(" ") { text = text[0..(text.len() - 1)].clone() }
+            message = .Some(text)
+        }
+        found.push(Tag { name, target, message })
+        i += 5
+    }
+    found.sort_by { (a: Tag, b: Tag) -> std.Ordering => a.name.cmp(b.name) }
+    found
+}
+
+/// Opens the repository after checking that a new tag can have this name on this commit.
+fn prepare_tag(path: str, id: str, name: str) -> Repo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if name.len() == 0 { fail refused("Enter a tag name.") }
+    let repo = open(path)?
+    if name.starts_with("-") || !repo.run(["check-ref-format", "refs/tags/$name"])?.success {
+        fail refused("\"$name\" is not a valid tag name.")
+    }
+    if repo.has_ref("refs/tags/$name")? { fail refused("A tag named $name already exists.") }
+    check_id(id)?
+    repo
+}
+
+/// Creates a lightweight tag with this name on a commit. The name must be valid and not taken.
+pub fn create_tag(path: str, id: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let trimmed = std.text.trim(name)
+    let repo = prepare_tag(path, id, trimmed)?
+    let _ = repo.change(["-c", "tag.gpgSign=false", "-c", "tag.forceSignAnnotated=false", "tag", "--no-sign", trimmed, id.clone()])?
+}
+
+/// Creates an annotated tag: it carries a message, its author and the time.
+pub fn create_annotated_tag(path: str, id: str, name: str, text: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let trimmed = std.text.trim(name)
+    let message = std.text.trim(text)
+    if message.len() == 0 { fail refused("Enter a message for the annotated tag.") }
+    let repo = prepare_tag(path, id, trimmed)?
+    let _ = repo.change(["tag", "--annotate", "--no-sign", "--cleanup=verbatim", "-m", message, trimmed, id.clone()])?
+}
+
+/// Deletes a local tag. A tag already pushed stays on the remote.
+pub fn delete_tag(path: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let _ = open(path)?.change(["tag", "-d", "--", name.clone()])?
+}

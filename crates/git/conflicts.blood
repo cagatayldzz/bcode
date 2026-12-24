@@ -1,0 +1,256 @@
+namespace ws.git
+
+// Conflicts between a work branch and its base, handed out to be combined by hand and taken back as
+// a merge of the base into the branch. The base itself never changes here.
+
+/// The folder in the repository that holds the files to combine. It ignores itself, so it never
+/// shows up as a change.
+const WORK_FOLDER: str = ".merge-conflicts"
+
+/// The conflicts of a branch, written out as files to combine. The two commits are fixed.
+pub struct Resolution {
+    pub branch: str
+    pub base: str
+    /// Where the files to combine are, relative to the repository.
+    pub folder: str
+    /// The files that hold conflict markers.
+    pub marked: Vec<str>
+    /// The files one side removed (or renamed) and the other changed. The changed version is kept.
+    pub kept: Vec<str>
+    branch_tip: str
+    base_tip: str
+}
+
+/// The versions of one conflicting file; a side without it removed it or never had it.
+struct Sides {
+    file: str
+    ancestor: Option<Blob>
+    branch: Option<Blob>
+    base: Option<Blob>
+}
+
+/// The conflicts of a merge of the base into the branch, by path.
+fn sides_of(merged: Merged) -> Vec<Sides> {
+    let names = merged.paths()
+    names.sort()
+    let found: Vec<Sides> = []
+    for name in names {
+        let sides = Sides { file: name.clone(), ancestor: .None, branch: .None, base: .None }
+        for stage in merged.conflicts {
+            if stage.path != name { continue }
+            let blob = Blob { id: stage.blob.id.clone(), mode: stage.blob.mode.clone() }
+            if stage.stage == 1 { sides.ancestor = .Some(move blob) } else if stage.stage == 2 { sides.branch = .Some(move blob) } else { sides.base = .Some(move blob) }
+        }
+        found.push(move sides)
+    }
+    found
+}
+
+/// The mode the combined file gets: that of the side that changed it, else the branch's. `.None`
+/// when both sides removed the file.
+fn Sides.mode(sides: Sides) -> Option<str> {
+    if sides.ancestor is .Some(ancestor) && sides.branch is .Some(branch) && sides.base is .Some(base) && branch.mode == ancestor.mode {
+        return .Some(base.mode.clone())
+    }
+    if sides.branch is .Some(branch) { return .Some(branch.mode.clone()) }
+    if sides.base is .Some(base) { return .Some(base.mode.clone()) }
+    .None
+}
+
+/// The commits a pull request combines: the base as `origin` has it (the local one without that),
+/// and the branch.
+fn Repo.against_remote(repo: Repo, branch: str, base: str) -> (str, str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let (local, tip) = repo.merge_sides(branch, base)?
+    let remote = repo.remote_tip(base)?
+    (remote ?? local, tip)
+}
+
+/// The files that keep the pull request of `branch` from merging into `base`, going by what was last
+/// fetched.
+pub fn remote_conflicts(path: str, branch: str, base: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let (base_tip, tip) = repo.against_remote(branch, base)?
+    repo.merge_trees(tip, base_tip)?.paths()
+}
+
+/// Both versions of a file in one text, with markers around what Git could not combine; `.None` when
+/// it is no text.
+fn Repo.marked_text(repo: Repo, sides: Sides, branch: str, base: str) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } fails { Failed } {
+    let scratch = Scratch.create()?
+    defer scratch.remove()
+    let .Some(files) = repo.lay_out_sides(scratch, copied_version(sides.ancestor), copied_version(sides.branch), copied_version(sides.base))? else { return .None }
+    // The version both started from shows what each side changed, which is what has to survive.
+    let invocation = write_invocation(repo.path, ["merge-file", "--quiet", "--stdout", "--diff3", "-L", branch.clone(), "-L", "before both", "-L", base.clone(), files.1.clone(), files.0.clone(), files.2.clone()], repo.environment)
+    invocation.binary = true
+    let output = started(invocation)?
+    // The exit code is the number of conflicts; 255 says the merge failed.
+    let failed = if output.code is .Some(code) { code > 127u8 } else { true }
+    if failed { fail refused(failure_text(output)) }
+    .Some(output.bytes.clone())
+}
+
+/// Removes the files handed out for one branch, and the folder around them when no other branch has
+/// any.
+fn clear_resolution(root: str, folder: str) needs { std.sys.Fs } fails { Failed } {
+    let place = confined(root, folder)?
+    if entry_at(place)? is .Some(kind) {
+        if kind != .Dir { fail refused("$folder is in the way. Remove it and try again.") }
+        try { std.sys.Fs.remove_tree(place)? } catch { std.sys.IoError { .. } => fail refused("Could not empty $folder.") }
+    }
+    let around = "$root/$WORK_FOLDER"
+    // What stays behind is ignored by Git, and the next conflict uses it again.
+    let _cleared: bool = try {
+        let alone = true
+        for entry in std.sys.Fs.list(around)? { if entry.name != ".gitignore" { alone = false } }
+        if alone {
+            std.sys.Fs.remove_tree(around)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes one of the files to combine, making the folders above it.
+fn write_conflicting(root: str, file: str, content: Vec<u8>) needs { std.sys.Fs } fails { Failed } {
+    let place = confined(root, file)?
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(place) ?? root.clone())?
+        std.sys.Fs.write(place, content.clone())?
+    } catch { std.sys.IoError { .. } => fail refused("Could not write the conflicting files.") }
+}
+
+/// Writes the files that `branch` and `base` changed in ways Git cannot combine into a folder of
+/// their own. No branch, no index and none of the project's files change. `.None` when there is no
+/// conflict.
+pub fn prepare_resolution(path: str, branch: str, base: str) -> Option<Resolution> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let root = repo.working_tree()?
+    let (base_tip, tip) = repo.against_remote(branch, base)?
+    let conflicts = sides_of(repo.merge_trees(tip, base_tip)?)
+    if conflicts.len() == 0 { return .None }
+    let names: Vec<str> = []
+    let texts: Vec<Vec<u8>> = []
+    let unreadable: Vec<str> = []
+    let marked: Vec<str> = []
+    let kept: Vec<str> = []
+    for sides in conflicts {
+        if sides.branch is .Some(_ours) && sides.base is .Some(_theirs) {
+            if repo.marked_text(sides, branch, base)? is .Some(text) {
+                names.push(sides.file.clone())
+                texts.push(text.clone())
+                marked.push(sides.file.clone())
+            } else {
+                unreadable.push(sides.file.clone())
+            }
+            continue
+        }
+        let only = if sides.branch is .Some(_found) { copied_version(sides.branch) } else { copied_version(sides.base) }
+        // Both sides agreeing that it is gone leaves nothing to combine.
+        let .Some(blob) = only else { continue }
+        if is_regular(blob.mode) {
+            names.push(sides.file.clone())
+            texts.push(repo.blob_bytes(blob.id)?)
+            kept.push(sides.file.clone())
+        } else {
+            unreadable.push(sides.file.clone())
+        }
+    }
+    if unreadable.len() > 0 {
+        let list = some_names(unreadable)
+        fail refused("$branch conflicts with $base in files that are not text: $list. Choose a version yourself.")
+    }
+    let folder = "$WORK_FOLDER/${branch.replace("/", "-")}"
+    clear_resolution(root, folder)?
+    write_conflicting(root, "$WORK_FOLDER/.gitignore", std.bytes.of_str("*\n"))?
+    let place = confined(root, folder)?
+    try { std.sys.Fs.make_dir_all(place)? } catch {
+        std.sys.IoError { .. } => fail refused("Could not write the conflicting files.")
+    }
+    for i in 0..names.len() { write_conflicting(root, "$folder/${names[i]}", texts[i])? }
+    .Some(Resolution { branch: branch.clone(), base: base.clone(), folder, marked: move marked, kept: move kept, branch_tip: tip, base_tip })
+}
+
+/// Whether a text still has a line starting with one of the markers this resolution wrote.
+fn has_markers(text: str, branch: str, base: str) -> bool {
+    let opening = "<<<<<<< $branch"
+    let closing = ">>>>>>> $base"
+    for line in std.text.split(text, "\n") {
+        if line.starts_with(opening) || line.starts_with(closing) { return true }
+    }
+    false
+}
+
+/// Commits the combined files to the branch as a merge of its base, after which it merges without a
+/// conflict. Refused while a file is missing or still has markers, and when the branch moved
+/// meanwhile. Gives what went wrong after the commit, if anything.
+pub fn Resolution.publish(resolution: Resolution, path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    let root = repo.working_tree()?
+    repo.require_idle()?
+    repo.require_branch_available(resolution.branch)?
+    if repo.is_checked_out(resolution.branch)? { fail refused("${resolution.branch} is checked out here. Switch to ${resolution.base} first.") }
+    let merged = repo.merge_trees(resolution.branch_tip, resolution.base_tip)?
+    let conflicts = sides_of(merged)
+    let unfinished: Vec<str> = []
+    let combined: Vec<str> = []
+    let removed: Vec<str> = []
+    let added: Vec<str> = []
+    let added_versions: Vec<Option<Blob>> = []
+    for sides in conflicts {
+        removed.push(sides.file.clone())
+        let .Some(mode) = sides.mode() else { continue }
+        let place = confined(root, "${resolution.folder}/${sides.file}")?
+        // A link would bring in a file from somewhere else.
+        let regular = if entry_at(place)? is .Some(kind) { kind == .File } else { false }
+        let text: Option<str> = if regular { .Some(patch_content(place)?) } else { .None }
+        if text is .Some(found) && !has_markers(found, resolution.branch, resolution.base) {
+            let id = repo.store_file(place)?
+            combined.push(sides.file.clone())
+            added.push(sides.file.clone())
+            added_versions.push(.Some(Blob { id, mode: mode.clone() }))
+        } else {
+            unfinished.push(sides.file.clone())
+        }
+    }
+    if unfinished.len() > 0 {
+        let list = some_names(unfinished)
+        fail refused("The conflicts in $list are not resolved yet.")
+    }
+    // Every conflicting path leaves the tree first; the combined files then come in.
+    let none: Vec<Option<Blob>> = []
+    for _ in 0..removed.len() { none.push(.None) }
+    let cleared = repo.updated_tree(merged.tree, removed, none)?
+    let tree = repo.updated_tree(cleared, added, added_versions)?
+    let text = "Merge ${resolution.base} into ${resolution.branch}"
+    let id = repo.commit_tree(tree, [resolution.branch_tip.clone(), resolution.base_tip.clone()], text)?
+    repo.move_branch(resolution.branch, id, resolution.branch_tip, text)?
+    // The commit stands from here on: what goes wrong now is told, not taken back.
+    try {
+        resolution.settle_folder(repo, id, combined)?
+        clear_resolution(root, resolution.folder)?
+        .None
+    } catch {
+        Failed { message } => .Some("The conflicts were resolved on ${resolution.branch}, but the folder was not brought up to date. $message")
+    }
+}
+
+/// Gives the folder the combined version of the files it still has exactly as the branch had them.
+/// Files with any other content are somebody's edits and stay.
+fn Resolution.settle_folder(resolution: Resolution, repo: Repo, merge: str, files: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if !repo.is_checked_out(resolution.base)? { return }
+    let branch = repo.tree_versions(repo.tree_of(resolution.branch_tip)?)?
+    let base = repo.tree_versions(repo.tree_of(resolution.base_tip)?)?
+    let after = repo.tree_versions(repo.tree_of(merge)?)?
+    let scratch = Scratch.create_in(repo.git_dir, "conflicts")?
+    defer scratch.remove()
+    let folder = "${scratch.path}/folder"
+    let result = "${scratch.path}/result"
+    let _ = repo.indexed(folder, ["read-tree", resolution.base_tip.clone()])?
+    repo.add_from_folder(folder, files)?
+    let _ = repo.indexed(result, ["read-tree", merge.clone()])?
+    let in_folder = repo.index_versions(folder)?
+    for file in files {
+        let here = in_folder.lookup(file)
+        // One that is as the base has it follows with the merge into the base.
+        if here == branch.lookup(file) && here != base.lookup(file) && here != after.lookup(file) { repo.write_merged(result, file, true)? }
+    }
+}

@@ -1,0 +1,198 @@
+namespace ws.git
+
+// What the History list offers on a commit (revert, cherry-pick, a branch from it), and the ignore
+// rules of the Changes list.
+
+/// Whether a commit identity can be passed to Git without being read as an option or a name.
+fn id_is_safe(id: str) -> bool {
+    if id.len() == 0 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return false }
+    }
+    true
+}
+
+/// The files a stopped cherry-pick or revert could not combine, from git's output.
+fn conflicted_files(output: ws.process.Output) -> Vec<str> {
+    let files: Vec<str> = []
+    for line in std.text.lines("${output.stdout}\n${output.stderr}") {
+        let parts = std.text.split(line, "Merge conflict in ")
+        if parts.len() > 1 { files.push(std.text.trim(parts[1])) }
+    }
+    files
+}
+
+/// Stops only the expected operation, so that recovery cannot end an unrelated Git action.
+fn stop_operation(path: str, expected: Operation) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let current = operation(path)?
+    if current == .Idle { return }
+    if current != expected { fail refused("${current.label()} is now in progress.") }
+    let remaining = resume_operation(path, expected, .Abort)?
+    if remaining != .Idle { fail refused("${remaining.label()} is still in progress.") }
+}
+
+/// The branch and commit needed to roll back a history action.
+@derive(Eq)
+struct Rollback {
+    branch: Option<str>
+    id: str
+}
+
+/// The reference state before history is changed.
+fn Repo.rollback_point(repo: Repo) -> Rollback needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let id = repo.commit_id("HEAD")?
+    let branch: Option<str> = .None
+    if repo.head_ref()? is .Some(name) && without_prefix(name, "refs/heads/") is .Some(short) { branch = .Some(short.clone()) }
+    Rollback { branch: move branch, id }
+}
+
+/// Checks that the repository still is as the action expects it.
+fn Repo.verify_point(repo: Repo, point: Rollback) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    repo.require_idle()?
+    let clean = if quick_status(repo.path) is .Some(status) { status.0 == 0 } else { false }
+    if repo.rollback_point()? != point || !clean { fail refused("HEAD or the working tree changed. Review the repository before retrying.") }
+}
+
+/// Returns to the saved branch and commit after a failed action.
+fn Repo.restore_point(repo: Repo, point: Rollback) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if point.branch is .Some(branch) {
+        let found = repo.branch_commit(branch)?
+        let same = if found is .Some(id) { id == point.id } else { false }
+        if !same { fail refused("The original branch $branch moved.") }
+        switch_branch(repo.path, branch)?
+    } else {
+        let _ = repo.change(["switch", "--quiet", "--detach", point.id.clone()])?
+    }
+    repo.verify_point(point)?
+}
+
+/// The original failure, with whatever happened while it was rolled back.
+fn report_rollback(error: str, rollback: Option<str>) -> str {
+    if rollback is .Some(why) { return "$error Automatic rollback failed: $why Review the repository before retrying." }
+    "$error Nothing was changed."
+}
+
+/// Opens an idle repository with a clean tree, as a history action needs.
+fn require_clean(path: str, action: str) -> Repo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = open(path)?
+    repo.require_idle()?
+    let .Some(status) = quick_status(path) else { fail refused("Could not read the working tree status.") }
+    if status.0 != 0 { fail refused("Commit or discard your changes before $action.") }
+    repo
+}
+
+/// Adds a new commit that undoes the changes of `id`, like `git revert`. A conflict stops it and
+/// leaves nothing changed. Gives the short id of the new commit.
+pub fn revert_commit(path: str, id: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if !id_is_safe(id) { fail refused("This is not a commit.") }
+    let repo = require_clean(path, "reverting a commit")?
+    let parents = repo.parents_of(repo.commit_id(id)?)?
+    let before = repo.rollback_point()?
+    let arguments: Vec<str> = ["revert", "--no-edit"]
+    // A merge commit is reverted against its first parent, the branch it was merged into.
+    if parents.len() > 1 {
+        arguments.push("-m")
+        arguments.push("1")
+    }
+    arguments.push(id.clone())
+    let output = repo.act(arguments)?
+    if output.success { return short_id(repo.commit_id("HEAD")?) }
+    let files = conflicted_files(output)
+    let error = failure_line(output, "git could not revert the commit.")
+    if files.len() > 0 {
+        let list = std.text.join(files, ", ")
+        error = "Reverting conflicts in $list."
+    }
+    let rollback: Option<str> = .None
+    try {
+        stop_operation(path, .Revert)?
+        repo.verify_point(before)?
+    } catch { Failed { message } => rollback = .Some(message.clone()) }
+    fail refused(report_rollback(error, rollback))
+}
+
+/// Copies the changes of commit `id` onto the branch `branch` as a new commit there, and leaves that
+/// branch checked out. A conflict stops it and puts the repository back on the branch it was on.
+pub fn cherry_pick(path: str, id: str, branch: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    if !id_is_safe(id) { fail refused("This is not a commit.") }
+    let repo = require_clean(path, "cherry-picking")?
+    if repo.parents_of(repo.commit_id(id)?)?.len() != 1 { fail refused("Only a commit with one parent can be cherry-picked.") }
+    let before = repo.rollback_point()?
+    let on_it = if before.branch is .Some(name) { name == branch } else { false }
+    if !on_it { switch_branch(path, branch)? }
+    let target = repo.rollback_point()?
+    let error = ""
+    try {
+        let output = repo.act(["cherry-pick", id.clone()])?
+        if output.success { return short_id(repo.commit_id("HEAD")?) }
+        let files = conflicted_files(output)
+        if files.len() == 0 {
+            error = failure_line(output, "git could not cherry-pick the commit.")
+        } else {
+            let list = std.text.join(files, ", ")
+            error = "Cherry-picking onto $branch conflicts in $list."
+        }
+    } catch { Failed { message } => error = message.clone() }
+    let rollback: Option<str> = .None
+    try {
+        stop_operation(path, .CherryPick)?
+        repo.verify_point(target)?
+        if !on_it { repo.restore_point(before)? }
+    } catch { Failed { message } => rollback = .Some(message.clone()) }
+    fail refused(report_rollback(error, rollback))
+}
+
+/// Creates a branch at commit `id` and switches to it. The changes in the working tree come along
+/// when they do not collide.
+pub fn branch_from_commit(path: str, id: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let trimmed = std.text.trim(name)
+    if trimmed.len() == 0 { fail refused("Enter a branch name.") }
+    let repo = open(path)?
+    repo.require_free_branch(trimmed)?
+    repo.require_idle()?
+    if repo.has_ref("refs/heads/$trimmed")? { fail refused("A branch named $trimmed already exists.") }
+    check_id(id)?
+    let commit = repo.commit_id(id)?
+    let _ = repo.change(["branch", "--quiet", "--no-track", trimmed.clone(), commit])?
+    let output = repo.act(["switch", "--quiet", "--no-guess", trimmed.clone()])?
+    if output.success { return }
+    let failure = if output.stderr.contains(LOCAL_CHANGES_IN_THE_WAY) {
+        "$SWITCH_OVERWRITE $trimmed. Commit or discard them first."
+    } else {
+        failure_text(output)
+    }
+    try { let _ = repo.change(["branch", "--quiet", "-D", "--", trimmed.clone()])? } catch {
+        Failed { message } => fail refused("$failure Could not remove the new branch $trimmed: $message")
+    }
+    fail refused(failure)
+}
+
+/// Adds lines to the `.gitignore` of the repository (made if there is none), skipping the ones it
+/// already has. Files Git already tracks stay tracked.
+pub fn add_to_gitignore(path: str, patterns: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let root = open(path)?.working_tree()?
+    let file = "$root/.gitignore"
+    // A link could point anywhere, and Git does not read a linked `.gitignore` either.
+    let kind = entry_at(file)?
+    if kind is .Some(found) && found == .Symlink { fail refused(".gitignore is a symbolic link; edit the file it points to by hand.") }
+    let current = if kind.is_some() { text_of(file) ?? "" } else { "" }
+    let have: Set<str> = Set.new()
+    for line in std.text.lines(current) { let _new = have.insert(std.text.trim(line)) }
+    let added = std.bytes.Bytes.new()
+    for pattern in patterns {
+        let rule = std.text.trim(pattern)
+        if rule.len() == 0 || rule.contains("\n") || rule.contains("\r") { fail refused("This is not something to ignore.") }
+        if have.insert(rule.clone()) {
+            added.push_str(rule)
+            added.push_byte(10)
+        }
+    }
+    if added.len() == 0 { return }
+    let text = current.clone()
+    if text.len() > 0 && !text.ends_with("\n") { text.push("\n") }
+    text.push(std.text.from_utf8_lossy(added.view_of()))
+    try { std.sys.Fs.write(file, std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail refused("Could not write .gitignore.")
+    }
+}

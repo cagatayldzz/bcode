@@ -1,0 +1,107 @@
+namespace ws.git
+
+// How a repository signs commits, and which hooks it runs.
+
+/// The kind of key Git signs with (`gpg.format`).
+@derive(Copy, Eq)
+pub enum SigningFormat {
+    /// An OpenPGP key, through `gpg`. Git's default.
+    Gpg
+    /// An SSH key, through `ssh-keygen`.
+    Ssh
+    /// An X.509 certificate, through `gpgsm`.
+    X509
+}
+
+/// The signing setup in effect for a repository.
+@derive(Eq)
+pub struct Signing {
+    /// Whether `git commit` signs without being asked (`commit.gpgsign`).
+    pub enabled: bool
+    pub format: SigningFormat
+    /// `user.signingkey`: a key id, or for SSH the path of a public key.
+    pub key: Option<str>
+}
+
+/// A hook the repository would run.
+pub struct Hook {
+    /// The event, such as `pre-commit`.
+    pub name: str
+    /// Git skips a hook that is not executable, without saying much.
+    pub executable: bool
+}
+
+/// Reads the signing setup.
+pub fn signing(path: str) -> Signing needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = unguarded(path)?
+    let named = repo.config("gpg.format")? ?? ""
+    let format: SigningFormat = if named == "ssh" { .Ssh } else if named == "x509" { .X509 } else { .Gpg }
+    let key: Option<str> = .None
+    if repo.config("user.signingkey")? is .Some(found) && found.len() > 0 { key = .Some(found.clone()) }
+    let output = repo.run(["config", "--type=bool", "--get", "commit.gpgsign"])?
+    Signing { enabled: output.success && first_line(output.stdout) == "true", format, key: move key }
+}
+
+/// Writes the signing setup into the repository's own configuration; the user's global one is not
+/// touched. Without a key the repository's key is removed, so the global one applies again.
+pub fn set_signing(path: str, signing: Signing) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let repo = unguarded(path)?
+    let file = "${repo.common_dir}/config"
+    let enabled = if signing.enabled { "true" } else { "false" }
+    let format = match signing.format {
+        .Gpg => "openpgp"
+        .Ssh => "ssh"
+        .X509 => "x509"
+    }
+    let _ = repo.change(["config", "--file", file.clone(), "commit.gpgsign", enabled.clone()])?
+    let _ = repo.change(["config", "--file", file.clone(), "gpg.format", format.clone()])?
+    let key = if signing.key is .Some(found) { std.text.trim(found) } else { "" }
+    if key.len() > 0 {
+        let _ = repo.change(["config", "--file", file.clone(), "user.signingkey", key])?
+    } else {
+        let output = repo.act(["config", "--file", file.clone(), "--unset-all", "user.signingkey"])?
+        // Exit code 5 says there was no such key.
+        let absent = if output.code is .Some(code) { code == 5u8 } else { false }
+        if !output.success && !absent { fail refused(failure_text(output)) }
+    }
+}
+
+/// Where the repository's hooks are: `core.hooksPath` when set, else the hooks folder of the
+/// repository.
+fn Repo.hooks_folder(repo: Repo) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failed } {
+    let output = repo.run(["config", "--type=path", "--get", "core.hooksPath"])?
+    if output.success {
+        let base = if repo.root.len() > 0 { repo.root.clone() } else { repo.git_dir.clone() }
+        return std.path.join(base, first_line(output.stdout))
+    }
+    "${repo.common_dir}/hooks"
+}
+
+/// The hooks of the repository. Nothing is run.
+pub fn hooks(path: str) -> Vec<Hook> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let folder = unguarded(path)?.hooks_folder()?
+    let found: Vec<Hook> = []
+    try {
+        for entry in std.sys.Fs.list(folder)? {
+            // The samples Git writes into every new repository are not hooks.
+            if entry.name.ends_with(".sample") || entry.name.starts_with(".") { continue }
+            let target = std.sys.Fs.stat(std.sys.Fs.resolve("$folder/${entry.name}")?)?
+            if target.kind != .File { continue }
+            found.push(Hook { name: entry.name.clone(), executable: target.mode & 73u16 != 0u16 })
+        }
+    } catch { std.sys.IoError { .. } => return found }
+    found.sort_by { (a: Hook, b: Hook) -> std.Ordering => a.name.cmp(b.name) }
+    found
+}
+
+/// Turns a hook on or off by its executable bit, which is what Git goes by; the file itself is not
+/// edited. Only a hook the repository already has can be named.
+pub fn set_hook_enabled(path: str, name: str, enabled: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } fails { Failed } {
+    let known = false
+    for hook in hooks(path)? { if hook.name == name { known = true } }
+    if !known { fail refused("This repository has no $name hook.") }
+    let folder = unguarded(path)?.hooks_folder()?
+    let change = if enabled { "a+x" } else { "a-x" }
+    let output = started(ws.process.Invocation { program: "chmod", arguments: [change.clone(), "$folder/$name"], label: "change a hook" })?
+    if !output.success { fail refused(std.text.trim(output.stderr)) }
+}

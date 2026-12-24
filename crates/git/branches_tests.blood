@@ -1,0 +1,563 @@
+namespace ws.git
+
+// Branch creation, switching, stashes per branch, remotes and file history.
+
+/// The names of the branch that is checked out.
+fn test_branch(dir: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log, std.test.Asserts } {
+    std.text.trim(test_git(dir, ["symbolic-ref", "--short", "HEAD"]))
+}
+
+/// Pushes the current branch without a login and answers the failure, empty when it worked.
+fn test_push(dir: str, credentials: Option<Credentials>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    try { let _ = push(dir, credentials, cancel) { _line => }?; "" } catch { Failed { message } => message.clone() }
+}
+
+/// Fetches and answers the failure, empty when it worked.
+fn test_fetch(dir: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    try { let _ = fetch(dir, .None, cancel) { _line => }?; "" } catch { Failed { message } => message.clone() }
+}
+
+/// A repository with one commit and `remote` as its empty `origin`.
+fn test_pair(dir: str, remote: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, ws.git.Session, std.test.Asserts } {
+    test_init(dir)
+    test_trust(dir)
+    test_write(dir, "a.txt", "a")
+    let _ = test_commit(dir, "first", 1000)
+    test_remote(remote, dir)
+}
+
+/// Makes the remote refuse every push after saying `said`.
+fn test_refusing_hook(remote: str, said: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log, std.test.Asserts } {
+    test_folder(remote, "hooks")
+    test_write(remote, "hooks/pre-receive", "#!/bin/sh\necho 'Resolving deltas:  43% (20/46)' >&2\necho 'Resolving deltas:  45% (21/46)' >&2\necho '$said' >&2\nexit 1\n")
+    let _ = test_program("chmod", ["+x", "$remote/hooks/pre-receive"], [])
+}
+
+test "the file timeline tracks only the selected literal path" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        let target = "$root/notes[1].md"
+        assert file_history(target, 10)?.len() == 0
+        test_write(root, "notes[1].md", "first version")
+        test_write(root, "notes1.md", "other file")
+        let _ = test_commit(root, "initial", 1000)
+        test_write(root, "notes1.md", "unrelated change")
+        let _ = test_commit(root, "unrelated", 2000)
+        test_write(root, "notes[1].md", "second version")
+        let _ = test_commit(root, "edit selected file", 3000)
+        let found = file_history(target, 10)?
+        assert found.len() == 2 && found[0].summary == "edit selected file" && found[1].summary == "initial"
+        assert file_history(target, 1)?.len() == 1
+    }
+}
+
+test "a new branch is created and checked out" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "a")
+        let _ = test_commit(root, "first", 1000)
+        create_branch(root, "feature/search")?
+        assert test_branch(root) == "feature/search"
+        assert branches(root)? == ["feature/search", "main"]
+    }
+}
+
+test "bad and duplicate branch names are refused" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "a")
+        let _ = test_commit(root, "first", 1000)
+        for name in ["  ", "has space"] {
+            let error = try { create_branch(root, name)?; "" } catch { Failed { message } => message.clone() }
+            assert error.len() > 0
+        }
+        let taken = try { create_branch(root, "main")?; "" } catch { Failed { message } => message.clone() }
+        assert taken.contains("already exists")
+    }
+}
+
+test "a branch in a repository without commits renames the unborn one" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        create_branch(root, "develop")?
+        assert test_branch(root) == "develop"
+    }
+}
+
+test "switching moves the files and keeps uncommitted work" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "main")
+        let _ = test_commit(root, "first", 1000)
+        create_branch(root, "other")?
+        test_write(root, "b.txt", "only on other")
+        let _ = test_commit(root, "second", 2000)
+        switch_branch(root, "main")?
+        assert !test_exists(root, "b.txt")
+        test_write(root, "a.txt", "edited")
+        switch_branch(root, "other")?
+        assert test_exists(root, "b.txt")
+        assert test_read(root, "a.txt") == "edited"
+    }
+}
+
+test "a switch that would overwrite changes is refused and loses nothing" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one")
+        let _ = test_commit(root, "first", 1000)
+        create_branch(root, "other")?
+        test_write(root, "a.txt", "two")
+        let _ = test_commit(root, "second", 2000)
+        switch_branch(root, "main")?
+        test_write(root, "a.txt", "unsaved")
+        let error = try { switch_branch(root, "other")?; "" } catch { Failed { message } => message.clone() }
+        assert error.contains("overwritten")
+        assert test_branch(root) == "main"
+        assert test_read(root, "a.txt") == "unsaved"
+    }
+}
+
+test "switching to a missing branch fails" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "a")
+        let _ = test_commit(root, "first", 1000)
+        let error = try { switch_branch(root, "nope")?; "" } catch { Failed { message } => message.clone() }
+        assert error.contains("no branch")
+    }
+}
+
+test "the diff of several files names each of them" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "a\n")
+        let _ = test_commit(root, "first", 1000)
+        test_write(root, "a.txt", "changed\n")
+        test_write(root, "new.txt", "fresh\n")
+        let diff = diff_files(root, ["a.txt", "new.txt"])?
+        assert diff.contains("diff --git a/a.txt b/a.txt") && diff.contains("+changed")
+        assert diff.contains("diff --git a/new.txt b/new.txt") && diff.contains("+fresh")
+    }
+}
+
+test "pushing publishes a branch that has no upstream yet" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        assert test_push(root, .None) == ""
+        let _ = test_git(remote.path(), ["rev-parse", "--verify", "refs/heads/main"])
+        test_write(root, "b.txt", "b")
+        let _ = test_commit(root, "second", 2000)
+        assert test_push(root, .None) == ""
+    }
+}
+
+test "pushing without a remote reports git s message" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "a")
+        let _ = test_commit(root, "first", 1000)
+        assert test_push(root, .None).len() > 0
+    }
+}
+
+test "a repository without a remote has no sync status" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "a")
+        let _ = test_commit(root, "first", 1000)
+        assert test_summary(root).sync.is_none()
+    }
+}
+
+test "a repository without commits has nothing to publish" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        let _ = test_git(root, ["remote", "add", "origin", "https://example.com/x.git"])
+        test_write(root, "a.txt", "a")
+        let before = test_summary(root)
+        if before.sync is .Some(sync) { assert !sync.has_commits } else { std.test.fail_msg("no sync") }
+        assert !before.status().1
+        let _ = test_commit(root, "first", 1000)
+        let after = test_summary(root)
+        if after.sync is .Some(sync) { assert sync.has_commits } else { std.test.fail_msg("no sync") }
+        assert after.status().1
+    }
+}
+
+test "a branch not yet pushed has no upstream and then counts commits ahead" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        if test_summary(root).sync is .Some(sync) {
+            assert sync.remote == "origin" && !sync.upstream && sync.ahead == 0 && sync.behind == 0
+        } else { std.test.fail_msg("no sync") }
+        assert test_push(root, .None) == ""
+        if test_summary(root).sync is .Some(sync) { assert sync.upstream && sync.ahead == 0 } else { std.test.fail_msg("no sync") }
+        test_write(root, "b.txt", "b")
+        let _ = test_commit(root, "second", 2000)
+        if test_summary(root).sync is .Some(sync) { assert sync.ahead == 1 } else { std.test.fail_msg("no sync") }
+    }
+}
+
+test "fetching shows new remote commits as behind and pulling catches up" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let parent = std.test.TempDir.new()?
+        defer parent.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        assert test_push(root, .None) == ""
+        // Another clone pushes a commit.
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let second = clone_repository(remote.path(), parent.path(), .None, cancel) { _line => }?
+        test_init(second)
+        test_write(second, "c.txt", "c")
+        let _ = test_commit(second, "from elsewhere", 2000)
+        assert test_push(second, .None) == ""
+
+        if test_summary(root).sync is .Some(sync) { assert sync.behind == 0 } else { std.test.fail_msg("no sync") }
+        assert test_fetch(root) == ""
+        if test_summary(root).sync is .Some(sync) { assert sync.behind == 1 && sync.last_fetched.is_some() } else { std.test.fail_msg("no sync") }
+        let _ = pull(root, .None, cancel) { _line => }?
+        if test_summary(root).sync is .Some(sync) { assert sync.behind == 0 } else { std.test.fail_msg("no sync") }
+        assert test_exists(root, "c.txt")
+    }
+}
+
+test "fetching a release tag invalidates history without moving the branch" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        assert test_push(root, .None) == ""
+        let stamp = history_stamp(root) ?? ""
+        let commit = head_id(root) ?? ""
+        create_tag(remote.path(), commit, "v0.76.0")?
+        assert (history_stamp(root) ?? "") == stamp
+        assert test_fetch(root) == ""
+        if test_summary(root).sync is .Some(sync) { assert sync.ahead == 0 && sync.behind == 0 } else { std.test.fail_msg("no sync") }
+        assert (history_stamp(root) ?? "") != stamp
+        assert history(root, 1)?[0].tags == ["v0.76.0"]
+    }
+}
+
+test "a push reports git s progress while it runs" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        let cancel = std.tasks.CancelSource.new()
+        defer cancel.close()
+        let lines: Vec<str> = []
+        let _ = push(root, .None, cancel) { line => lines.push(line.clone()) }?
+        assert lines.len() > 0
+        for line in lines { assert line.len() > 0 && !line.contains("\r") }
+    }
+}
+
+test "the remote url and the last commit summary are read" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let plain = std.test.TempDir.new()?
+        defer plain.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        assert (remote_url(root) ?? "") == remote.path()
+        assert (head_summary(root) ?? "") == "first"
+        test_init(plain.path())
+        assert remote_url(plain.path()).is_none()
+    }
+}
+
+test "a login reaches git as a request header and stays out of the arguments" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let .Some(credentials) = Credentials.for_url("https://example.com/a.git", "user", "s3cret") else {
+            std.test.fail_msg("no credentials")
+            return
+        }
+        assert !credentials.description().contains("s3cret")
+        // A local remote needs no login, so a push with one must simply work.
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        assert test_push(root, .Some(move credentials)) == ""
+        let _ = test_git(remote.path(), ["rev-parse", "--verify", "refs/heads/main"])
+    }
+}
+
+test "a rejected push gives the reason not git s last line" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        test_refusing_hook(remote.path(), "protected branch: no pushes today")
+        let error = test_push(root, .None)
+        assert error.contains("[remote rejected]") && error.contains("protected branch: no pushes today")
+        assert !error.contains("failed to push some refs") && !error.contains("Resolving deltas")
+        assert !error.contains(WORKFLOWS_REFUSED)
+    }
+}
+
+test "a push refused for workflow files says which permission is missing" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        test_refusing_hook(remote.path(), "refusing to allow a Personal Access Token to create or update workflow .github/workflows/ci.yml without workflow scope")
+        let error = test_push(root, .None)
+        assert error.contains(WORKFLOWS_REFUSED) && error.contains("`workflow` scope") && error.contains(".github/workflows")
+    }
+}
+
+test "the quick status counts changes and says whether a push is waiting" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        assert quick_status("$root/not-a-repository").is_none()
+        test_pair(root, remote.path())
+        if quick_status(root) is .Some(status) { assert status.0 == 0 && status.1 } else { std.test.fail_msg("no status") }
+        assert test_push(root, .None) == ""
+        if quick_status(root) is .Some(status) { assert status.0 == 0 && !status.1 } else { std.test.fail_msg("no status") }
+        test_write(root, "b.txt", "b")
+        if quick_status(root) is .Some(status) { assert status.0 == 1 && !status.1 } else { std.test.fail_msg("no status") }
+        let _ = test_commit(root, "second", 2000)
+        if quick_status(root) is .Some(status) { assert status.0 == 0 && status.1 } else { std.test.fail_msg("no status") }
+    }
+}
+
+test "a repository without a remote never waits for a push" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "a")
+        let _ = test_commit(root, "first", 1000)
+        if quick_status(root) is .Some(status) { assert status.0 == 0 && !status.1 } else { std.test.fail_msg("no status") }
+    }
+}
+
+test "preview versions read added modified and deleted files" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "preview.png", "original")
+        let added = file_versions(root, "preview.png", 16)?
+        assert added.original.is_none()
+        if added.current is .Some(bytes) { assert bytes.len() == 8 } else { std.test.fail_msg("no content") }
+        let _ = test_commit(root, "Add preview", 1000)
+        test_write(root, "preview.png", "updated")
+        let modified = file_versions(root, "preview.png", 16)?
+        if modified.original is .Some(bytes) { assert bytes.len() == 8 } else { std.test.fail_msg("no original") }
+        if modified.current is .Some(bytes) { assert bytes.len() == 7 } else { std.test.fail_msg("no content") }
+        let large = try { let _ = file_versions(root, "preview.png", 7)?; "" } catch { Failed { message } => message.clone() }
+        assert large.len() > 0
+        test_remove(root, "preview.png")
+        let deleted = file_versions(root, "preview.png", 16)?
+        assert deleted.original.is_some() && deleted.current.is_none()
+    }
+}
+
+test "the working tree patch includes staged unstaged and untracked files" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "staged.txt", "original\n")
+        test_write(root, "unstaged.txt", "original\n")
+        let _ = test_commit(root, "Add tracked files", 1000)
+        test_write(root, "staged.txt", "staged change\n")
+        let _ = test_git(root, ["add", "staged.txt"])
+        test_remove(root, "unstaged.txt")
+        test_write(root, "untracked.txt", "untracked change\n")
+        let patch = all_changes_diff(root)?
+        assert patch.contains("diff --git a/staged.txt b/staged.txt") && patch.contains("+staged change")
+        assert patch.contains("diff --git a/unstaged.txt b/unstaged.txt") && patch.contains("+++ /dev/null")
+        assert patch.contains("diff --git a/untracked.txt b/untracked.txt") && patch.contains("+untracked change")
+    }
+}
+
+test "a diff of many files matches bracketed paths literally" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_folder(root, "app/[id]")
+        test_folder(root, "app/i")
+        test_write(root, "app/[id]/page.tsx", "page\n")
+        test_write(root, "app/i/other.tsx", "other\n")
+        let diff = diff_files(root, ["app/[id]/page.tsx"])?
+        assert diff.contains("+page")
+        assert !diff.contains("other")
+    }
+}
+
+test "a new branch takes the changes along or leaves them stashed" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "a.txt", "one\n")
+        let _ = test_commit(root, "initial", 1000)
+
+        test_write(root, "a.txt", "changed\n")
+        create_branch_with(root, "brought", .Bring)?
+        assert test_branch(root) == "brought"
+        assert test_read(root, "a.txt") == "changed\n"
+        let _ = test_commit(root, "brought", 2000)
+
+        test_write(root, "a.txt", "more\n")
+        create_branch_with(root, "clean", .Leave)?
+        assert test_branch(root) == "clean"
+        assert test_read(root, "a.txt") == "changed\n"
+        assert has_stash(root, "brought")
+
+        // A name that cannot be used stops before anything is stashed.
+        test_write(root, "a.txt", "again\n")
+        let error = try { create_branch_with(root, "brought", .Leave)?; "" } catch { Failed { message } => message.clone() }
+        assert error.len() > 0
+        assert test_read(root, "a.txt") == "again\n"
+    }
+}
+
+test "renamed previews read the original path and binary patches track edits" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_init(root)
+        test_write(root, "original.glb", "glTF\0first")
+        let _ = test_commit(root, "Add model", 1000)
+        test_write(root, "current.glb", "glTF\0first")
+        test_remove(root, "original.glb")
+        let versions = file_versions_with_original(root, "current.glb", "original.glb", 16)?
+        if versions.original is .Some(before) && versions.current is .Some(after) {
+            assert before.len() == 10 && after.len() == 10
+        } else { std.test.fail_msg("a side is missing") }
+        let first = file_diff(root, "current.glb")?
+        test_write(root, "current.glb", "glTF\0other")
+        assert file_diff(root, "current.glb")? != first
+    }
+}
+
+test "a push behind the remote says to fetch first and a fetch then shows the commits" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let other = std.test.TempDir.new()?
+        defer other.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        assert test_push(root, .None) == ""
+        // A second clone of the remote pushes a commit the first one has not fetched.
+        let _ = test_git(other.path(), ["clone", "--quiet", remote.path().clone(), "."])
+        test_init(other.path())
+        test_write(other.path(), "b.txt", "b")
+        let _ = test_commit(other.path(), "second", 2000)
+        let _ = test_git(other.path(), ["push", "--quiet"])
+        // The first one commits too, and its push is turned down.
+        test_write(root, "c.txt", "c")
+        let _ = test_commit(root, "third", 3000)
+        assert test_push(root, .None).contains(FETCH_FIRST)
+        assert test_fetch(root) == ""
+        if test_summary(root).sync is .Some(sync) { assert sync.ahead == 1 && sync.behind == 1 } else { std.test.fail_msg("no sync") }
+    }
+}
+
+test "fetch and pull drop references to removed remote branches and keep local ones" {
+    provide { ws.activity.Log.Null, ws.git.Session.Memory, std.sys.Host } {
+        let remote = std.test.TempDir.new()?
+        defer remote.close_quiet()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        test_pair(root, remote.path())
+        assert test_push(root, .None) == ""
+        let _ = test_git(root, ["switch", "--quiet", "--create", "topic"])
+        let _ = test_git(root, ["push", "--quiet", "--set-upstream", "origin", "topic"])
+        let _ = test_git(root, ["switch", "--quiet", "main"])
+        let _ = test_git(remote.path(), ["branch", "-D", "topic"])
+        assert test_fetch(root) == ""
+        assert test_git(root, ["for-each-ref", "refs/remotes/origin/topic"]) == ""
+        assert branches(root)? == ["main", "topic"]
+    }
+}

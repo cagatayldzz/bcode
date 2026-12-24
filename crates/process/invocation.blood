@@ -36,6 +36,12 @@ pub struct Invocation {
     /// Keeps the output channel's bytes as they are in `Output.bytes`, for a program that writes
     /// something other than text.
     binary: bool = false
+    /// Variables of the caller's environment that the program does not inherit. Honored only
+    /// together with `environment`.
+    removed: Vec<str> = []
+    /// Collects both output channels into `Output.stdout`, in the order their text arrived, for a
+    /// program whose progress and messages are spread over both.
+    merged: bool = false
 }
 
 /// What a program that ran to its end wrote and how it ended.
@@ -86,10 +92,10 @@ pub fn Output.last_line(o: Output) -> str {
 }
 
 /// The caller's environment with the invocation's variables replacing those of the same name.
-fn environment_for(changes: Vec<Variable>) -> Vec<str> needs { std.sys.Env } {
+fn environment_for(changes: Vec<Variable>, removed: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     let all: Vec<str> = []
     for (name, value) in std.sys.Env.vars() {
-        let replaced = false
+        let replaced = removed.contains(name)
         for change in changes { if change.name == name { replaced = true } }
         if !replaced { all.push("$name=$value") }
     }
@@ -113,9 +119,9 @@ fn Channel.keep(mut c: Channel, chunk: [u8], limit: u64) {
 }
 
 /// Reads what a channel has ready, waiting at most `wait_ns`. A read of nothing closes it.
-fn read_channel(mut child: std.sys.IoChild, mut c: Channel, error_side: bool, limit: u64, wait_ns: u64) {
-    if !c.open { return }
+fn read_channel(mut child: std.sys.IoChild, mut c: Channel, error_side: bool, limit: u64, wait_ns: u64) -> std.bytes.Bytes {
     let chunk = std.bytes.Bytes.new()
+    if !c.open { return chunk }
     let got: Option<u64> = try {
         if error_side { .Some(child.read_stderr_within(mut chunk, wait_ns)?) } else { .Some(child.read_stdout_within(mut chunk, wait_ns)?) }
     } catch {
@@ -126,6 +132,33 @@ fn read_channel(mut child: std.sys.IoChild, mut c: Channel, error_side: bool, li
     }
     if got is .Some(count) {
         if count == 0 { c.open = false } else { c.keep(chunk.view_of(), limit) }
+    }
+    chunk
+}
+
+/// Both channels taken together: their text in the order it arrived, and the line being written.
+struct Stream {
+    all: Channel
+    line: std.bytes.Bytes
+}
+
+/// Hands on the line collected so far, without its surrounding spaces; an empty one is skipped.
+fn Stream.flush(mut s: Stream, on_line: str -> ()) {
+    let text = std.text.trim(std.text.from_utf8_lossy(s.line.view_of()))
+    s.line.clear()
+    if text.len() > 0 { on_line(text) }
+}
+
+/// Adds what one channel just wrote. A line ends at a line break or at the carriage return with
+/// which progress lines are redrawn.
+fn Stream.take(mut s: Stream, chunk: [u8], limit: u64, on_line: str -> ()) {
+    s.all.keep(chunk, limit)
+    for i in 0..chunk.len {
+        if chunk[i] == 10u8 || chunk[i] == 13u8 {
+            s.flush(on_line)
+        } else {
+            s.line.push_byte(chunk[i])
+        }
     }
 }
 
@@ -154,8 +187,14 @@ pub fn run(inv: Invocation) -> Output needs { std.sys.Process, std.sys.Env, std.
 
 /// Like `run`, also ending the program and what it started when `cancel` is cancelled.
 pub fn run_cancellable(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failure } {
+    run_streaming(inv, cancel) { _line => }?
+}
+
+/// Like `run_cancellable`, also handing each line the program writes, on either channel, to
+/// `on_line` while it runs.
+pub fn run_streaming(inv: Invocation, cancel: std.tasks.CancelSource, on_line: str -> ()) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Failure } {
     let timer = std.time.Timer.start()
-    let result = try run_unlogged(inv, cancel)
+    let result = try run_unlogged(inv, cancel, on_line)
     let elapsed_ms = timer.elapsed_ns() / 1000000
     // The label stands for the run; the arguments may hold a credential and are never logged.
     let label = if inv.label.len() > 0 { inv.label.clone() } else { inv.program.clone() }
@@ -190,14 +229,14 @@ fn outcome_of(o: Output) -> str {
 }
 
 /// The run itself, without the log line.
-fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource, on_line: str -> ()) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
     // A stop that was asked for before the start means the program never runs.
     if cancel.is_cancelled() { fail Failure.Cancelled }
 
     let command = std.sys.command(inv.program)
     for argument in inv.arguments { std.sys.arg(mut command, argument) }
     if inv.directory.len > 0 { std.sys.in_dir(mut command, inv.directory) }
-    if inv.environment.len() > 0 { command.env = .Some(environment_for(inv.environment)) }
+    if inv.environment.len() > 0 { command.env = .Some(environment_for(inv.environment, inv.removed)) }
     // Its own group lets a stop reach the helpers it started.
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(command, options)?) } catch {
@@ -213,6 +252,7 @@ fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs
     let feeding = true
     let out = Channel { kept: std.bytes.Bytes.new() }
     let errors = Channel { kept: std.bytes.Bytes.new() }
+    let stream = Stream { all: Channel { kept: std.bytes.Bytes.new() }, line: std.bytes.Bytes.new() }
     let timer = std.time.Timer.start()
     let stopped: Option<Failure> = .None
     let exit: Option<std.sys.Exit> = .None
@@ -236,8 +276,10 @@ fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs
             }
         }
 
-        read_channel(mut child, mut out, false, inv.limit, if out.open { POLL_NS } else { 0 })
-        read_channel(mut child, mut errors, true, inv.limit, 0)
+        let written_out = read_channel(mut child, mut out, false, inv.limit, if out.open { POLL_NS } else { 0 })
+        stream.take(written_out.view_of(), inv.limit, on_line)
+        let written_errors = read_channel(mut child, mut errors, true, inv.limit, 0)
+        stream.take(written_errors.view_of(), inv.limit, on_line)
 
         if exit is .None {
             exit = try { child.try_wait()? } catch {
@@ -268,6 +310,7 @@ fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs
         if !out.open && !errors.open && exit is .None { std.sys.Clock.sleep(std.time.nanos(POLL_NS)) }
     }
     child.abort()
+    stream.flush(on_line)
 
     let status = exit ?? .Unknown
     let success = match status { .Code { code } => code == 0, _ => false }
@@ -279,8 +322,8 @@ fn run_unlogged(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs
         bytes: move bytes,
         code,
         success,
-        stdout: std.text.from_utf8_lossy(out.kept.view_of()),
-        stderr: std.text.from_utf8_lossy(errors.kept.view_of()),
+        stdout: std.text.from_utf8_lossy(if inv.merged { stream.all.kept.view_of() } else { out.kept.view_of() }),
+        stderr: if inv.merged { "" } else { std.text.from_utf8_lossy(errors.kept.view_of()) },
         truncated: out.truncated || errors.truncated,
     }
 }
