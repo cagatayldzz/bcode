@@ -1,0 +1,93 @@
+namespace spike
+
+/// Applies a message the way the runner does, for headless scenes.
+fn test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    apply(mut s, move msg)
+    cmds
+}
+
+/// Opens a primary-window scene and lays out its first frame.
+fn open_scene(s: State, mut sh: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, 1100.0, 700.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_primary)
+    w
+}
+
+/// Sends one input and lays out the frame that follows.
+fn send(mut w: ui.Scene<Msg>, mut s: State, mut sh: ui.FakeShell, move input: ui.Input) {
+    w.input_with(mut s, input, draw_primary, test_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_primary)
+}
+
+/// The drag handler turns the pointer position into the side panel width.
+test "dragging the splitter resizes the side panel" {
+    let s = new_state()
+    let sh = ui.FakeShell {}
+    let w = open_scene(s, mut sh)
+    let x = 48.0 + s.side_w + 2.0
+    send(mut w, mut s, mut sh, ui.Input.Down { x, y: 300.0 })
+    send(mut w, mut s, mut sh, ui.Input.Move { x: 448.0, y: 300.0 })
+    send(mut w, mut s, mut sh, ui.Input.Up { x: 448.0, y: 300.0 })
+    assert s.side_w == 400.0
+}
+
+/// Window shortcuts reach the state through the engine key router.
+test "shortcuts toggle the theme and the second window" {
+    let s = new_state()
+    let sh = ui.FakeShell {}
+    let w = open_scene(s, mut sh)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: .Char { ch: 't' }, mods: ui.Mods { cmd: true } })
+    assert s.light
+    send(mut w, mut s, mut sh, ui.Input.Key { key: .Char { ch: 'n' }, mods: ui.Mods { cmd: true } })
+    assert s.second
+}
+
+/// Committed and composed text reach the field; a preedit alone changes nothing.
+test "Turkish text and an IME composition reach a focused field" {
+    let s = new_state()
+    let sh = ui.FakeShell {}
+    let w = open_scene(s, mut sh)
+    let field = ui.key("root").child("main").child("draft")
+    send(mut w, mut s, mut sh, ui.Input.Focus { id: field })
+    send(mut w, mut s, mut sh, ui.Input.Commit { text: "ğüşİıöç" })
+    assert s.draft == "ğüşİıöç"
+    send(mut w, mut s, mut sh, ui.Input.Preedit { text: "´", cursor_start: 0u32, cursor_end: 0u32 })
+    assert s.draft == "ğüşİıöç"
+    send(mut w, mut s, mut sh, ui.Input.Commit { text: "á", composed: true })
+    assert s.draft == "ğüşİıöçá"
+}
+
+/// Keyboard paging is the only scrolling a virtual list gets from the runner.
+test "PageDown moves the virtual list and its rows stay clickable" {
+    let s = new_state()
+    let sh = ui.FakeShell {}
+    let w = open_scene(s, mut sh)
+    send(mut w, mut s, mut sh, ui.Input.Key { key: .PageDown })
+    assert s.list.offset() == ui.engine.units(660.0)
+    send(mut w, mut s, mut sh, ui.Input.Down { x: 100.0, y: 11.0 })
+    send(mut w, mut s, mut sh, ui.Input.Up { x: 100.0, y: 11.0 })
+    assert s.selected == 30
+}
+
+/// The multi-window runner opens a second window when the shell declares one.
+test "the runner holds two windows" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        let s = new_state()
+        s.second = true
+        let _ = r.next(mut s,
+            |s: State, mut sh: ui.app.Shell<WinId, Msg>| {
+                sh.window(.Primary, "UI spike", 1100.0, 700.0)
+                if s.second { sh.window(.Second, "UI spike second", 360.0, 240.0) }
+            },
+            |id: WinId, s: State, mut v: ui.View<Msg>| {
+                match id {
+                    .Primary => draw_primary(s, mut v)
+                    .Second => draw_second(s, mut v)
+                }
+            },
+            |mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>| { apply(mut s, move msg) })
+        assert r.open_count() == 2
+    }
+}

@@ -1,0 +1,56 @@
+namespace spike
+
+/// Message type for the wheel probe; nothing ever sends it.
+@derive(Copy)
+pub enum ProbeMsg { Never }
+
+/// App state: a 100k-row virtual list.
+pub struct Probe { list: ui.VList }
+
+/// Draws only the virtual list, filling a 200x200 window.
+fn probe_draw(s: Probe, mut v: ui.View<ProbeMsg>) {
+    let at = s.list.shown()
+    v.list("rows", ui.Box { h: .Fixed(200.0) }, at, |mut v| {
+        for r in at.first..at.end { v.item(r, "row", ui.Font.body()) }
+    })
+}
+
+/// No message changes the probe.
+fn probe_on(mut s: Probe, move _msg: ProbeMsg, move cmds: ui.Cmds<ProbeMsg>) -> ui.Cmds<ProbeMsg> { cmds }
+
+/// Known gap in Blood 0.0.22: `v.list` gets no wheel input. A failure here means it was fixed.
+test "known gap: a wheel does not move a virtual list" {
+    let hs: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..100000u64 {
+        hs.push(ui.engine.units(20.0))
+        heads.push(false)
+    }
+    let s = Probe { list: ui.VList.from(100000, 0, hs, heads, 200.0, 40.0) }
+    let w = ui.Scene.open<ProbeMsg>(64, 200.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, probe_draw)
+    w.input_with(mut s, ui.Input.Wheel { x: 50.0, y: 50.0, dy: 300.0 }, probe_draw, probe_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, probe_draw)
+    let list_id = ui.key("rows")
+    assert s.list.offset() == 0
+    assert w.scroll_of(list_id) == 0.0
+}
+
+/// Control: the same wheel over a plain scroll container.
+fn scroll_draw(s: Probe, mut v: ui.View<ProbeMsg>) {
+    v.scroll("plain", ui.Box { h: .Fixed(200.0) }, |mut v| {
+        for r in 0..100u64 { v.item(r, "row", ui.Font.body()) }
+    })
+}
+
+/// Proves the harness delivers wheel input, so the gap above is in the list itself.
+test "control: a wheel over a scroll container moves it" {
+    let s = Probe { list: ui.VList.from(1, 0, [], [], 200.0, 0.0) }
+    let w = ui.Scene.open<ProbeMsg>(256, 200.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, scroll_draw)
+    w.input_with(mut s, ui.Input.Wheel { x: 50.0, y: 50.0, dy: 300.0 }, scroll_draw, probe_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, scroll_draw)
+    assert w.scroll_of(ui.key("plain")) > 0.0
+}

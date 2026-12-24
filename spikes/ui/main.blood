@@ -1,0 +1,148 @@
+namespace spike
+
+/// Identifies the windows of the prototype.
+@derive(Copy, Eq)
+pub enum WinId { Primary, Second }
+
+/// Everything a user action can ask the prototype to do.
+pub enum Msg {
+    SideDrag(f32)
+    ToggleTheme
+    ToggleSecond
+    CloseSecond
+    Page(i64)
+    Select(u64)
+    Draft(str)
+}
+
+/// Prototype state shared by both windows.
+pub struct State {
+    list: ui.VList
+    light: bool = false
+    second: bool = false
+    side_w: f32 = 260.0
+    selected: u64 = 0
+    draft: str = ""
+}
+
+/// Number of rows in the virtual list under test.
+pub fn row_total() -> u64 { 100000 }
+
+/// Builds the initial state with a uniform 100k-row list.
+pub fn new_state() -> State {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..row_total() {
+        heights.push(ui.engine.units(22.0))
+        heads.push(false)
+    }
+    State { list: ui.VList.from(row_total(), 0, heights, heads, 700.0, 44.0) }
+}
+
+/// Picks the palette for the current appearance.
+fn palette(s: State) -> ui.Theme {
+    if s.light { ui.Theme.light() } else { ui.Theme.dark() }
+}
+
+/// Draws the rail, the side panel with the virtual list, the splitter and the main area.
+pub fn draw_primary(s: State, mut v: ui.View<Msg>) {
+    let t = palette(s)
+    let back = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text) })
+    let panel = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(t.border) })
+    let pad = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+
+    // Window shortcuts: theme, second window and list paging.
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .ToggleTheme)
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .ToggleSecond)
+    v.key(.PageDown, ui.Mods {}, .Page(1))
+    v.key(.PageUp, ui.Mods {}, .Page(-1))
+
+    let at = s.list.shown()
+    v.row("root", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(48.0), h: .Fill, gap: 8.0, style: panel }) { mut v =>
+            v.button("theme", "Aa", .ToggleTheme)
+            v.button("second", "+", .ToggleSecond)
+        }
+        v.col("side", ui.Box { w: .Fixed(s.side_w), h: .Fill, style: panel }) { mut v =>
+            v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+                for r in at.first..at.end {
+                    let mark = if r == s.selected { "> " } else { "  " }
+                    v.item(r, "${mark}Session ${r}", ui.Font.body())
+                    v.on_click(.Select(r))
+                }
+            }
+        }
+        v.col("split", ui.Box { w: .Fixed(5.0), h: .Fill, style: line }) { mut v =>
+            v.spacer("grip", .Fill, .Fill)
+        }
+        v.on_drag(|e: ui.DragEvent| -> Option<Msg> { .Some(.SideDrag(e.x)) })
+        v.col("main", ui.Box { h: .Fill, gap: 10.0, style: pad }) { mut v =>
+            v.text("head", "Selected ${s.selected}, side width ${s.side_w.to_u64()}", ui.StyleId.none())
+            v.field("draft", "Message", s.draft, ui.FieldSpec {}, |move x: str| -> Msg { .Draft(x) })
+            v.text("echo", "Typed: ${s.draft}", ui.StyleId.none())
+        }
+    }
+}
+
+/// Draws the second window, which only mirrors shared state.
+pub fn draw_second(s: State, mut v: ui.View<Msg>) {
+    let t = palette(s)
+    let back = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), pad: ui.Insets.all(16.0) })
+    v.col("second", ui.Box { h: .Fill, gap: 8.0, style: back }) { mut v =>
+        v.text("sel", "Selected ${s.selected}", ui.StyleId.none())
+        v.text("typed", "Typed: ${s.draft}", ui.StyleId.none())
+    }
+}
+
+/// Applies one action to the state.
+pub fn apply(mut s: State, move msg: Msg) {
+    match msg {
+        .SideDrag(x) => {
+            let w = x - 48.0
+            s.side_w = if w < 140.0 { 140.0 } else if w > 600.0 { 600.0 } else { w }
+        }
+        .ToggleTheme => s.light = !s.light
+        .ToggleSecond => s.second = !s.second
+        .CloseSecond => s.second = false
+        .Page(dir) => {
+            let _ = s.list.scroll_by(if dir > 0 { 660.0 } else { -660.0 })
+        }
+        .Select(r) => s.selected = r
+        .Draft(x) => s.draft = x
+    }
+}
+
+/// Runs the prototype until its windows are closed.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<WinId, Msg>()
+        defer r.close()
+        let s = new_state()
+        let ready = false
+        loop {
+            let more = r.next(mut s,
+                |s: State, mut sh: ui.app.Shell<WinId, Msg>| {
+                    sh.window(.Primary, "UI spike", 1100.0, 700.0)
+                    if s.second {
+                        sh.window(.Second, "UI spike second", 360.0, 240.0)
+                        sh.on_close(.CloseSecond)
+                    }
+                },
+                |id: WinId, s: State, mut v: ui.View<Msg>| {
+                    match id {
+                        .Primary => draw_primary(s, mut v)
+                        .Second => draw_second(s, mut v)
+                    }
+                },
+                |mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>| { apply(mut s, move msg) })
+            // Reports the first completed turn so startup time can be measured from outside.
+            if !ready {
+                ready = true
+                std.sys.Stdio.write_out("ready\n")?
+            }
+            if !more { break () }
+        }
+    }
+    0u8
+}
