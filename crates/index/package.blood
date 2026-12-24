@@ -1,0 +1,14 @@
+/// `ws.index`: the project file index, its watcher, fuzzy ranking, project search and the readers
+/// that work on a project's files without the interface.
+Package {
+    name: "ws.index"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    // No native symbol of its own: this only lets the watcher's caller provide `std.os.Libc`.
+    ffi: Ffi { symbols: [] }
+    test_caps: [.Clock, .Env, .Fs, .Scheduler]
+}

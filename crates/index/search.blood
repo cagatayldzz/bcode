@@ -1,0 +1,382 @@
+namespace ws.index
+
+/// The largest file searched.
+const MAX_SEARCH_FILE_BYTES: u64 = 2097152
+/// The most bytes one replacement plan may hold, old and new text together.
+const MAX_REPLACEMENT_BYTES: u64 = 67108864
+/// The most matches kept for the list; all are counted.
+const MAX_RESULTS: u64 = 10000
+
+/// The search pattern and path filters of one request.
+pub struct SearchOptions {
+    pub query: str = ""
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub regex: bool = false
+    /// Comma-separated globs a file must match; empty lets every file through.
+    pub include: str = ""
+    /// Comma-separated globs that leave a file out.
+    pub exclude: str = ""
+}
+
+/// A snippet of a line with the original location and highlight range.
+pub struct SearchMatch {
+    pub path: str
+    /// Zero-based.
+    pub line: u64
+    /// Columns in UTF-16 units in the original line.
+    pub column: u64
+    pub end_column: u64
+    pub preview: str
+    /// The bytes of `preview` that matched.
+    pub highlight_start: u64
+    pub highlight_end: u64
+}
+
+/// The shown matches and the full counts for the result header.
+pub struct SearchResults {
+    pub matches: Vec<SearchMatch>
+    pub occurrences: u64
+    pub files: u64
+}
+
+/// Why a search or replacement cannot run; `message` is shown to the user.
+pub struct SearchError { pub message: str }
+
+/// The text pattern and path filters, compiled once for all searched files.
+struct Query {
+    pattern: regex.Matcher
+    include: Vec<str>
+    exclude: Vec<str>
+}
+
+/// The query with every character that means something in a pattern escaped.
+fn escape_pattern(query: str) -> str {
+    let special = "\\.+*?()|[]{}^$$#&-~"
+    let out = ""
+    let at: u64 = 0
+    while at < query.len() {
+        let decoded = std.text.decode_char(query, at)
+        let piece: view str = query[at..at + decoded.len]
+        if special.contains(piece) { out.push("\\") }
+        out.push(piece)
+        at += decoded.len
+    }
+    out
+}
+
+/// Builds a literal or regular-expression query with the requested word and case rules.
+fn compile_query(options: SearchOptions) -> Query fails { SearchError } {
+    let source = if options.regex { options.query.clone() } else { escape_pattern(options.query) }
+    if options.whole_word { source = "\\b(?:$source)\\b" }
+    if !options.case_sensitive { source = "(?i)$source" }
+    let pattern = try { regex.Matcher.compile(source, regex.CompileOptions {})? } catch {
+        regex.Refused { why, .. } => fail SearchError { message: "Invalid pattern: $why" }
+    }
+    Query { pattern, include: path_globs(options.include)?, exclude: path_globs(options.exclude)? }
+}
+
+/// Expands comma-separated path filters to also match the contents of matching folders.
+fn path_globs(value: str) -> Vec<str> fails { SearchError } {
+    let globs: Vec<str> = []
+    for raw in value.split(",") {
+        let pattern = raw.trim()
+        if pattern.len() == 0 { continue }
+        while pattern.starts_with("./") { pattern = pattern[2..pattern.len()].clone() }
+        while pattern.ends_with("/") { pattern = pattern[0..pattern.len() - 1].clone() }
+        if pattern.contains("[") != pattern.contains("]") || pattern.contains("{") != pattern.contains("}") {
+            fail SearchError { message: "Invalid file filter: $pattern" }
+        }
+        if !pattern.contains("/") { pattern = "**/$pattern" }
+        globs.push("$pattern/**")
+        globs.push(pattern)
+    }
+    globs
+}
+
+/// Whether any of the globs matches the path; `*` stays inside one part of it.
+fn matches_glob(globs: [str], path: str) -> bool {
+    let data = std.bytes.of_str(path)
+    for pattern in globs {
+        if walk.glob_at_bytes(pattern, data.view_of(), walk.CaseMode.Sensitive) { return true }
+    }
+    false
+}
+
+/// The project's files that the include and exclude patterns let through, in path order. With an
+/// `index_dir` the list comes from the project index (the saved one when nothing changed); without it
+/// the tree is walked.
+fn search_files(query: Query, root: str, index_dir: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let index = match index_dir {
+        .Some(dir) => ProjectIndex.open(dir, root).index.duplicate()
+        .None => ProjectIndex.scan(root)
+    }
+    let paths: Vec<str> = []
+    for file in index.files {
+        if query.include.len() > 0 && !matches_glob(query.include, file.path) { continue }
+        if matches_glob(query.exclude, file.path) { continue }
+        paths.push(file.path.clone())
+    }
+    paths
+}
+
+/// The text of an eligible file; binary, oversized and unreadable files are skipped.
+fn searchable_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_regular_file(path) { return .None }
+    let data = try { read_prefix(path, MAX_SEARCH_FILE_BYTES + 1)? } catch { std.sys.IoError { .. } => return .None }
+    if data.len() > MAX_SEARCH_FILE_BYTES { return .None }
+    for byte in data.view_of() {
+        if byte == 0 { return .None }
+    }
+    try { .Some(data.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The non-overlapping matches of the pattern in a text. An empty match right where the one before
+/// it ended does not count.
+fn find_all(pattern: regex.Matcher, text: str) -> Vec<regex.Span> {
+    let data = std.bytes.of_str(text)
+    let found: Vec<regex.Span> = []
+    let from: u64 = 0
+    let previous_end: Option<u64> = .None
+    while from <= text.len() {
+        let .Some(span) = pattern.find_bytes_at(data.view_of(), from) else { break }
+        let repeated = span.lo == span.hi && previous_end == .Some(span.hi)
+        if !repeated {
+            found.push(regex.Span { lo: span.lo, hi: span.hi })
+            previous_end = .Some(span.hi)
+        }
+        if span.hi > span.lo {
+            from = span.hi
+        } else {
+            if span.hi >= text.len() { break }
+            from = span.hi + std.text.decode_char(text, span.hi).len
+        }
+    }
+    found
+}
+
+/// How many UTF-16 units a text takes.
+fn utf16_length(text: str) -> u64 {
+    let units: u64 = 0
+    for c: u32 in text.chars() { units += if c >= 0x10000 { 2 } else { 1 } }
+    units
+}
+
+/// The end of at most `count` characters from `start`.
+fn take_characters(text: str, start: u64, end: u64, count: u64) -> u64 {
+    let at = start
+    let taken: u64 = 0
+    while at < end && taken < count {
+        at += std.text.decode_char(text, at).len
+        taken += 1
+    }
+    at
+}
+
+/// A bounded snippet with both UTF-16 columns of the full match in the original line.
+fn preview_match(path: str, line: u64, content: str, start: u64, end: u64) -> SearchMatch {
+    // Up to thirteen characters before the match give it context.
+    let context_start = start
+    let taken: u64 = 0
+    while context_start > 0 && taken < 13 {
+        context_start = content.floor_char_boundary(context_start - 1)
+        taken += 1
+    }
+    let preview = if context_start > 0 { "…" } else { "" }
+    preview.push(std.text.trim_start(content[context_start..start].clone()))
+    let highlight_start = preview.len()
+    preview.push(content[start..take_characters(content, start, end, 160)])
+    let highlight_end = preview.len()
+    preview.push(content[end..take_characters(content, end, content.len(), 70)])
+    let column = utf16_length(content[0..start].clone())
+    SearchMatch {
+        path: path.clone()
+        line
+        column
+        end_column: column + utf16_length(content[start..end].clone())
+        preview
+        highlight_start
+        highlight_end
+    }
+}
+
+/// One line of a text without its ending, and where the next one starts.
+struct Line { content_end: u64, next: u64 }
+
+/// The line that starts at `start`.
+fn line_at(text: str, start: u64) -> Line {
+    let newline = try { text.find_from("\n", start)? } catch { NotFound {} => text.len() }
+    if newline >= text.len() { return Line { content_end: text.len(), next: text.len() } }
+    let end = if newline > start && text.byte(newline - 1) == 13 { newline - 1 } else { newline }
+    Line { content_end: end, next: newline + 1 }
+}
+
+/// Fails when the project folder is gone.
+fn require_folder(root: str) needs { std.sys.Fs } fails { SearchError } {
+    let present = try { follow_stat(root)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    if !present { fail SearchError { message: "The project folder is unavailable." } }
+}
+
+/// Searches the eligible files of a project. `cancelled` is asked before each file.
+pub fn search(root: str, options: SearchOptions, cancelled: () -> bool, index_dir: Option<str>) -> SearchResults needs { std.sys.Fs, std.sys.Env } fails { SearchError } {
+    require_folder(root)?
+    let results = SearchResults { matches: [], occurrences: 0, files: 0 }
+    if options.query.len() == 0 { return results }
+    let query = compile_query(options)?
+    for relative in search_files(query, root, index_dir) {
+        if cancelled() { break }
+        let path = join_below(root, relative)
+        let .Some(text) = searchable_text(path) else { continue }
+        let start: u64 = 0
+        let line: u64 = 0
+        let before = results.occurrences
+        while start < text.len() {
+            let span = line_at(text, start)
+            let content = text[start..span.content_end].clone()
+            for found in find_all(query.pattern, content) {
+                results.occurrences += 1
+                if results.matches.len() < MAX_RESULTS { results.matches.push(preview_match(path, line, content, found.lo, found.hi)) }
+            }
+            start = span.next
+            line += 1
+        }
+        if results.occurrences > before { results.files += 1 }
+    }
+    results
+}
+
+/// What is needed to show and safely write one file of a project-wide replacement.
+pub struct Replacement {
+    pub path: str
+    original: str
+    pub updated: str
+}
+
+/// The sentence shown when a replacement would hold too much text.
+const TOO_LARGE: str = "The replacement is too large. Limit the search to fewer files."
+
+/// Appends the replacement with `$$1`, `$$name`, `$${name}` and `$$$$` filled in from a match.
+fn expand_captures(replacement: str, captures: regex.Captures, line: str, mut out: str) {
+    let at: u64 = 0
+    while at < replacement.len() {
+        if replacement.byte(at) != 36 {
+            let decoded = std.text.decode_char(replacement, at)
+            out.push(replacement[at..at + decoded.len])
+            at += decoded.len
+            continue
+        }
+        if at + 1 < replacement.len() && replacement.byte(at + 1) == 36 {
+            out.push("$$")
+            at += 2
+            continue
+        }
+        let start = at + 1
+        let end = start
+        let after = start
+        if start < replacement.len() && replacement.byte(start) == 123 {
+            start += 1
+            end = try { replacement.find_from("}", start)? } catch { NotFound {} => replacement.len() }
+            after = if end < replacement.len() { end + 1 } else { start }
+            if end >= replacement.len() { end = start }
+        } else {
+            while end < replacement.len() && is_name_byte(replacement.byte(end)) { end += 1 }
+            after = end
+        }
+        if end == start {
+            // A dollar that names nothing stays as it is.
+            out.push("$$")
+            at += 1
+            continue
+        }
+        let name = replacement[start..end].clone()
+        let span = try { captures.get(std.num.parse_u64(name)?) } catch {
+            std.Malformed { .. } | std.Overflow {} => captures.name(name)
+        }
+        // A group that does not exist or did not match adds nothing.
+        if span is .Some(found) { out.push(line[found.lo..found.hi]) }
+        at = after
+    }
+}
+
+/// The value written in the case of the match: all capitals or all small letters.
+fn in_case_of(matched: str, move value: str) -> str {
+    let letters = false
+    let small = false
+    let capital = false
+    for c: u32 in matched.chars() {
+        if std.text.is_alphabetic(std.text.Char(c)) { letters = true }
+        if is_small(c) { small = true }
+        if is_capital(c) { capital = true }
+    }
+    if letters && !small { return std.text.upper(value) }
+    if letters && !capital { return std.text.lower(value) }
+    value
+}
+
+/// One line with every match replaced.
+fn replace_line(query: Query, options: SearchOptions, content: str, replacement: str, preserve_case: bool) -> str {
+    let out = ""
+    let copied: u64 = 0
+    for found in find_all(query.pattern, content) {
+        out.push(content[copied..found.lo])
+        let value = ""
+        if options.regex {
+            if query.pattern.captures_at(content, found.lo) is .Some(captures) { expand_captures(replacement, captures, content, mut value) }
+        } else {
+            value.push(replacement)
+        }
+        if preserve_case { value = in_case_of(content[found.lo..found.hi].clone(), move value) }
+        out.push(value)
+        copied = found.hi
+    }
+    out.push(content[copied..content.len()])
+    out
+}
+
+/// The replacement text of one file, without modifying it; `.None` when nothing would change.
+fn replace_file(path: str, query: Query, options: SearchOptions, replacement: str, preserve_case: bool) -> Option<Replacement> needs { std.sys.Fs } fails { SearchError } {
+    let .Some(original) = searchable_text(path) else { return .None }
+    let updated = ""
+    let start: u64 = 0
+    while start < original.len() {
+        let line = line_at(original, start)
+        updated.push(replace_line(query, options, original[start..line.content_end].clone(), replacement, preserve_case))
+        updated.push(original[line.content_end..line.next])
+        if updated.len() > MAX_REPLACEMENT_BYTES { fail SearchError { message: TOO_LARGE.clone() } }
+        start = line.next
+    }
+    if updated == original { return .None }
+    .Some(Replacement { path: path.clone(), original, updated })
+}
+
+/// Prepares the changes and disk versions that the confirmation will review.
+pub fn replacement_plan(root: str, options: SearchOptions, replacement: str, preserve_case: bool, index_dir: Option<str>) -> Vec<Replacement> needs { std.sys.Fs, std.sys.Env } fails { SearchError } {
+    let plan: Vec<Replacement> = []
+    if options.query.len() == 0 { return plan }
+    let query = compile_query(options)?
+    let bytes: u64 = 0
+    for relative in search_files(query, root, index_dir) {
+        let .Some(edit) = replace_file(join_below(root, relative), query, options, replacement, preserve_case)? else { continue }
+        bytes += edit.original.len() + edit.updated.len()
+        if bytes > MAX_REPLACEMENT_BYTES { fail SearchError { message: TOO_LARGE.clone() } }
+        plan.push(edit)
+    }
+    plan
+}
+
+/// Replaces one reviewed file only while its path and contents still match the search snapshot. The
+/// write is atomic and keeps the file's permissions.
+pub fn apply_replacement(root: str, edit: Replacement) needs { std.sys.Fs } fails { SearchError } {
+    let changed = "The file changed since the replacement was prepared. Search again."
+    try {
+        let inside = below(std.sys.Fs.resolve(root)?, std.sys.Fs.resolve(edit.path)?) is .Some(_)
+        if std.sys.Fs.stat(edit.path)?.kind != std.sys.FileKind.File || !inside || std.sys.Fs.read_text(edit.path)? != edit.original {
+            fail SearchError { message: changed.clone() }
+        }
+        std.sys.Fs.write(edit.path, std.bytes.of_str(edit.updated))?
+    } catch {
+        std.sys.IoError { .. } => fail SearchError { message: "The file could not be replaced." }
+        std.Malformed { .. } => fail SearchError { message: changed.clone() }
+        SearchError { message } => fail SearchError { message }
+    }
+}

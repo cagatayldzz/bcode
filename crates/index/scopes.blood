@@ -1,0 +1,47 @@
+namespace ws.index
+
+/// The most headers returned; the outermost are kept.
+pub const MAX_SCOPES: u64 = 4
+
+/// The indices of the lines that open the blocks the line `first_visible` is inside, outermost first.
+/// Found from indentation alone, so that it works for any language: what sticky scroll keeps in sight.
+pub fn enclosing_lines(lines: [str], first_visible: u64) -> Vec<u64> {
+    // A blank first line belongs to the block of the text that follows it.
+    let start = first_visible
+    while start < lines.len() && lines[start].trim().len() == 0 { start += 1 }
+    if start >= lines.len() { return [] }
+    let inside = indent_width(lines[start])
+
+    let found: Vec<u64> = []
+    let index = std.num.min(first_visible, lines.len())
+    while index > 0 && inside > 0 {
+        index -= 1
+        if opens_no_block(lines[index].trim()) || indent_width(lines[index]) >= inside { continue }
+        inside = indent_width(lines[index])
+        found.push(index)
+    }
+    found.reverse()
+    found.truncate(MAX_SCOPES)
+    found
+}
+
+/// The width of a line's leading white space; a tab counts as four columns, so mixed files still nest.
+fn indent_width(line: str) -> u64 {
+    let width: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == 32 { width += 1 } else if line.byte(i) == 9 { width += 4 } else { break }
+    }
+    width
+}
+
+/// Whether a line cannot be the header of a block: blank, a lone bracket (the header is the line
+/// above it) or a comment.
+fn opens_no_block(line: str) -> bool {
+    for start in ["//", "/*", "*", "--", "<!--"] {
+        if line.starts_with(start) { return true }
+    }
+    for c: u32 in line.chars() {
+        if !(c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' || c == ';' || c == ',') { return false }
+    }
+    true
+}

@@ -1,0 +1,101 @@
+namespace ws.index
+
+/// The name of a kind, for the summary.
+fn kind_label(kind: PackageKind) -> str {
+    match kind {
+        .Cargo => "Cargo"
+        .Node => "Node"
+        .Python => "Python"
+        .Go => "Go"
+    }
+}
+
+/// Each package as `path=name:kind[dependencies];`.
+fn summary_of(packages: [ProjectPackage]) -> str {
+    let out = ""
+    for package in packages {
+        let used = std.text.join(package.dependencies.slice(0, package.dependencies.len()), ",")
+        let kind = kind_label(package.kind)
+        out.push("${package.path}=${package.name}:$kind[$used];")
+    }
+    out
+}
+
+/// The dependencies of the package of this name.
+fn edges(packages: [ProjectPackage], name: str) -> str {
+    for package in packages {
+        if package.name == name { return std.text.join(package.dependencies.slice(0, package.dependencies.len()), ",") }
+    }
+    "missing"
+}
+
+test "packages of every kind are found by reading manifests" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/.git")?
+        write_file(root, "Cargo.toml", "[workspace]\nmembers = [\"crates/core\"]\n")?
+        write_file(root, "crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n")?
+        write_file(root, "web/package.json", r#"{"name":"@acme/web","scripts":{"postinstall":"echo should never run"}}"#)?
+        write_file(root, "tools/pyproject.toml", "[project]\nname = \"tools\"\n")?
+        write_file(root, "svc/go.mod", "module example.com/svc\n\ngo 1.22\n")?
+        let packages = discover(root)
+        assert packages.len() == 4
+        let summary = summary_of(packages)
+        assert summary.contains("crates/core=core:Cargo")
+        assert summary.contains("web=@acme/web:Node")
+        assert summary.contains("tools=tools:Python")
+        assert summary.contains("svc=example.com/svc:Go")
+    }
+}
+
+test "ignored folders and broken manifests are skipped and same names stay apart" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/.git")?
+        write_file(root, ".gitignore", "node_modules/\n")?
+        write_file(root, "node_modules/left-pad/package.json", r#"{"name":"left-pad"}"#)?
+        write_file(root, "a/package.json", r#"{"name":"utils"}"#)?
+        write_file(root, "b/package.json", r#"{"name":"utils"}"#)?
+        write_file(root, "broken/package.json", "{ not json")?
+        let packages = discover(root)
+        assert packages.len() == 2
+        assert packages[0].path == "a" && packages[1].path == "b"
+        for package in packages { assert package.name == "utils" }
+    }
+}
+
+test "dependencies between packages of the repository are the edges" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_file(root, "crates/core/Cargo.toml", "[package]\nname = \"core\"\n\n[dependencies]\nserde = \"1\"\n")?
+        write_file(root, "crates/app/Cargo.toml", "[package]\nname = \"app\"\n\n[dependencies]\ncore = { path = \"../core\" }\nserde = \"1\"\n\n[dev-dependencies.util]\npath = \"../util\"\n")?
+        write_file(root, "crates/util/Cargo.toml", "[package]\nname = \"util\"\n\n[dependencies]\ncore.workspace = true\n")?
+        write_file(root, "web/package.json", r#"{"name":"web","dependencies":{"@acme/ui":"1","react":"18"},"devDependencies":{"core":"1"}}"#)?
+        write_file(root, "ui/package.json", r#"{"name":"@acme/ui","dependencies":{"react":"18"}}"#)?
+        let packages = discover(root)
+        assert edges(packages, "app") == "core,util"
+        assert edges(packages, "util") == "core"
+        assert edges(packages, "core") == ""
+        // An external package, or one of another kind that shares a name, is not an edge.
+        assert edges(packages, "web") == "@acme/ui"
+        assert edges(packages, "@acme/ui") == ""
+    }
+}
+
+test "packages with the same name in nested folders are listed apart" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_file(root, "a/package.json", r#"{"name":"tool"}"#)?
+        write_file(root, "a/nested/package.json", r#"{"name":"tool"}"#)?
+        let packages = discover(root)
+        assert summary_of(packages) == "a=tool:Node[];a/nested=tool:Node[];"
+    }
+}

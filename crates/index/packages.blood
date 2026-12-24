@@ -1,0 +1,216 @@
+namespace ws.index
+
+/// How deep below the root a manifest is looked for; a monorepo keeps its packages near the top.
+pub const MAX_DEPTH: u64 = 5
+
+/// The most packages listed, so a repository full of vendored manifests cannot fill the list.
+pub const MAX_PACKAGES: u64 = 500
+
+/// The largest file read as a manifest.
+const LARGEST_MANIFEST: u64 = 1048576
+
+/// The tool a package is built with.
+@derive(Copy, std.Eq, std.Show)
+pub enum PackageKind { Cargo, Node, Python, Go }
+
+/// The manifest file of a kind of package.
+fn PackageKind.manifest(kind: PackageKind) -> str {
+    match kind {
+        .Cargo => "Cargo.toml"
+        .Node => "package.json"
+        .Python => "pyproject.toml"
+        .Go => "go.mod"
+    }
+}
+
+/// One package of a repository: where it is and what it is called.
+pub struct ProjectPackage {
+    /// The folder of the manifest, relative to the project root; empty for the root itself.
+    pub path: str
+    pub name: str
+    pub kind: PackageKind
+    /// The names of other packages of this repository it depends on, sorted: the dependency graph.
+    pub dependencies: Vec<str>
+}
+
+/// The number of parts of a path; the root has none.
+fn depth_of(path: str) -> u64 {
+    if path.len() == 0 { return 0 }
+    path.split("/").len()
+}
+
+/// The packages under `root`, shallowest first and then by path, found by reading manifests without
+/// running anything. Folders the project's Git ignore rules skip are not entered.
+pub fn discover(root: str) -> Vec<ProjectPackage> needs { std.sys.Fs } {
+    let options = walk.Options.new([root.clone()])
+    options.max_depth = MAX_DEPTH + 1
+    let walker = walk.Walk.new(options)
+    let found: Vec<ProjectPackage> = []
+    while found.len() < MAX_PACKAGES {
+        let .Some(entry) = walker.next() else { break }
+        let kind: PackageKind = match entry.name {
+            "Cargo.toml" => .Cargo
+            "package.json" => .Node
+            "pyproject.toml" => .Python
+            "go.mod" => .Go
+            _ => continue
+        }
+        // A manifest that is a virtual workspace (no name of its own) is not a package.
+        let .Some(text) = read_manifest(entry.path) else { continue }
+        let .Some(name) = manifest_name(text, kind) else { continue }
+        found.push(ProjectPackage { path: parent_folder(entry.rel), name, kind, dependencies: [] })
+    }
+    found.sort_by { (a: ProjectPackage, b: ProjectPackage) -> Ordering =>
+        let left = depth_of(a.path)
+        let right = depth_of(b.path)
+        if left != right { left.cmp(right) } else { compare_paths(a.path, b.path) }
+    }
+
+    // The edges are known once every package name is: a dependency counts only when it names another
+    // package of this repository of the same kind.
+    let edges: Vec<Vec<str>> = []
+    for package in found {
+        let used: Vec<str> = []
+        let manifest = join_below(join_below(root, package.path), package.kind.manifest())
+        if read_manifest(manifest) is .Some(text) {
+            for other in found {
+                if other.kind == package.kind && other.name != package.name && !used.contains(other.name) && depends_on(text, package.kind, other.name) {
+                    used.push(other.name.clone())
+                }
+            }
+        }
+        used.sort()
+        edges.push(used)
+    }
+    for i in 0..found.len() {
+        let used: Vec<str> = []
+        for name in edges[i] { used.push(name.clone()) }
+        found[i].dependencies = used
+    }
+    found
+}
+
+/// The text of a manifest, unless it is too large to be one.
+fn read_manifest(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if follow_stat(path)?.len > LARGEST_MANIFEST {
+            .None
+        } else {
+            .Some(std.sys.Fs.read_text(path)?)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Whether the manifest text lists `name` as a dependency. A malformed manifest only loses its edges.
+fn depends_on(text: str, kind: PackageKind, name: str) -> bool {
+    match kind {
+        .Node => {
+            let value = try { Option.Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(manifest) = value else { return false }
+            for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+                if manifest.get_view(section) is .Some(map) {
+                    if map.get_view(name) is .Some(_) { return true }
+                }
+            }
+            false
+        }
+        .Cargo => {
+            let inside = false
+            for raw in text.split("\n") {
+                let line = raw.trim()
+                if line.starts_with("[") {
+                    let header = trim_right_of(line[1..line.len()], 93).trim()
+                    // `[dependencies]`, `[dev-dependencies]`, `[target.x.dependencies]`, or one
+                    // table per dependency.
+                    inside = header.ends_with("dependencies")
+                    let parts = header.split(".")
+                    if parts[parts.len() - 1] == name && header.contains("dependencies.") { return true }
+                } else if inside && line.starts_with(name) {
+                    if line.len() == name.len() { return true }
+                    let next = line.byte(name.len())
+                    if next == 61 || next == 46 || next == 32 { return true }
+                }
+            }
+            false
+        }
+        .Python => {
+            for raw in text.split("\n") {
+                let line = trim_quotes(raw.trim())
+                if !line.starts_with(name) { continue }
+                if line.len() == name.len() { return true }
+                let next = line.byte(name.len())
+                if next == 32 || next == 61 || next == 60 || next == 62 || next == 126 || next == 33 || next == 91 || next == 59 || next == 94 { return true }
+            }
+            false
+        }
+        .Go => {
+            for raw in text.split("\n") {
+                let words = std.text.split_whitespace(raw)
+                if words.len() > 0 && words[0] == name { return true }
+                if words.len() > 1 && words[0] == "require" && words[1] == name { return true }
+            }
+            false
+        }
+    }
+}
+
+/// The text without any `byte` at its end.
+fn trim_right_of(text: str, byte: u8) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == byte { end -= 1 }
+    text[0..end].clone()
+}
+
+/// The text without quotes and commas at either end.
+fn trim_quotes(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && is_quote_or_comma(text.byte(start)) { start += 1 }
+    while end > start && is_quote_or_comma(text.byte(end - 1)) { end -= 1 }
+    text[start..end].clone()
+}
+
+/// Whether a byte is `"`, `'` or `,`.
+fn is_quote_or_comma(byte: u8) -> bool { byte == 34 || byte == 39 || byte == 44 }
+
+/// The name a manifest gives its package, read as plain text.
+fn manifest_name(text: str, kind: PackageKind) -> Option<str> {
+    match kind {
+        .Node => {
+            let value = try { Option.Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(manifest) = value else { return .None }
+            let .Some(name) = manifest.get_view("name") else { return .None }
+            name.as_str()
+        }
+        .Cargo => table_name(text, "package")
+        .Python => match table_name(text, "project") {
+            .Some(name) => .Some(name)
+            .None => table_name(text, "tool.poetry")
+        }
+        .Go => {
+            for raw in text.split("\n") {
+                let line = raw.trim()
+                if line.starts_with("module ") { return .Some(line[7..line.len()].trim()) }
+            }
+            .None
+        }
+    }
+}
+
+/// The `name = "…"` inside one `[table]` of a TOML file.
+fn table_name(text: str, table: str) -> Option<str> {
+    let inside = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            inside = trim_right_of(line[1..line.len()], 93).trim() == table
+        } else if inside && line.starts_with("name") {
+            let rest = line[4..line.len()].trim()
+            if rest.starts_with("=") { return .Some(trim_quotes(rest[1..rest.len()].trim())) }
+        }
+    }
+    .None
+}

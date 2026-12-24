@@ -1,0 +1,176 @@
+namespace ws.index
+
+/// The largest snippets file read, in bytes.
+const LARGEST_SNIPPETS_FILE: u64 = 262144
+
+/// One snippet. In a body `$$0` is where the cursor ends up, `$${1:text}` is text to replace (the
+/// first one is selected) and a tab is one level of indentation.
+pub struct Snippet {
+    /// The language it is for, as the editor names it (`rust`, `typescript`).
+    pub language: str
+    pub name: str
+    pub body: str
+}
+
+/// A built-in snippet.
+fn snippet(language: str, name: str, body: str) -> Snippet {
+    Snippet { language: language.clone(), name: name.clone(), body: body.clone() }
+}
+
+/// The snippets that come with the app.
+fn built_in_snippets() -> Vec<Snippet> {
+    [
+        snippet("rust", "Function", "fn $${1:name}() {\n\t$$0\n}")
+        snippet("rust", "Test", "#[test]\nfn $${1:name}() {\n\t$$0\n}")
+        snippet("rust", "Implementation", "impl $${1:Type} {\n\t$$0\n}")
+        snippet("javascript", "Function", "function $${1:name}() {\n\t$$0\n}")
+        snippet("javascript", "Arrow function", "const $${1:name} = () => {\n\t$$0\n};")
+        snippet("typescript", "Function", "function $${1:name}(): void {\n\t$$0\n}")
+        snippet("typescript", "Interface", "interface $${1:Name} {\n\t$$0\n}")
+        snippet("tsx", "Component", "export function $${1:Component}() {\n\treturn <div>$$0</div>;\n}")
+        snippet("python", "Function", "def $${1:name}():\n\t$$0")
+        snippet("python", "Class", "class $${1:Name}:\n\tdef __init__(self):\n\t\t$$0")
+        snippet("go", "Function", "func $${1:name}() {\n\t$$0\n}")
+        snippet("go", "Error check", "if err != nil {\n\t$${1:return err}\n}")
+        snippet("swift", "Function", "func $${1:name}() {\n\t$$0\n}")
+        snippet("bash", "If", "if $${1:condition}; then\n\t$$0\nfi")
+        snippet("html", "Document", "<!doctype html>\n<html lang=\"$${1:en}\">\n<head>\n\t<meta charset=\"utf-8\">\n</head>\n<body>\n\t$$0\n</body>\n</html>")
+    ]
+}
+
+/// Why the user's snippets could not be used; `message` is shown to the user.
+pub struct SnippetError { pub message: str }
+
+/// The snippets of a language: the user's first, then the built-in ones the user did not replace by
+/// name. A missing file adds nothing; a file that cannot be read or understood is an error, so the
+/// user learns why their snippets are not there.
+pub fn snippets_for(language: str, user_file: str) -> Vec<Snippet> needs { std.sys.Fs } fails { SnippetError } {
+    let found: Vec<Snippet> = []
+    for own in user_snippets(user_file)? {
+        if own.language == language { found.push(Snippet { language: own.language.clone(), name: own.name.clone(), body: own.body.clone() }) }
+    }
+    for built_in in built_in_snippets() {
+        if built_in.language != language { continue }
+        let replaced = false
+        for own in found {
+            if own.name == built_in.name { replaced = true }
+        }
+        if !replaced { found.push(Snippet { language: built_in.language.clone(), name: built_in.name.clone(), body: built_in.body.clone() }) }
+    }
+    found
+}
+
+/// The snippets of the user's file, `{"snippets": [{"language", "name", "body"}]}`.
+fn user_snippets(path: str) -> Vec<Snippet> needs { std.sys.Fs } fails { SnippetError } {
+    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+    if !present { return [] }
+    let data = try { read_prefix(path, LARGEST_SNIPPETS_FILE + 1)? } catch {
+        std.sys.IoError { .. } => fail SnippetError { message: "Could not read the snippets file." }
+    }
+    if data.len() > LARGEST_SNIPPETS_FILE { fail SnippetError { message: "The snippets file is larger than 256 KB." } }
+    let value = try { std.json.Value.parse_bytes(data.view_of())? } catch {
+        std.json.Bad { at, .. } => fail SnippetError { message: "The snippets file is not valid: byte $at." }
+    }
+    let .Some(entries) = value.get_view("snippets") else {
+        fail SnippetError { message: "The snippets file is not valid: there is no \"snippets\" list." }
+    }
+    if !entries.is_array() { fail SnippetError { message: "The snippets file is not valid: there is no \"snippets\" list." } }
+    let found: Vec<Snippet> = []
+    for i in 0..entries.len() {
+        let .Some(entry) = entries.at_view(i) else { continue }
+        found.push(Snippet {
+            language: snippet_field(entry, "language")?
+            name: snippet_field(entry, "name")?
+            body: snippet_field(entry, "body")?
+        })
+    }
+    found
+}
+
+/// One required text of an entry of the snippets file.
+fn snippet_field(entry: std.json.Value, name: str) -> str fails { SnippetError } {
+    if entry.get_view(name) is .Some(value) {
+        if value.as_str() is .Some(text) { return text }
+    }
+    fail SnippetError { message: "The snippets file is not valid: a snippet has no \"$name\" text." }
+}
+
+/// The text to insert for a body and the bytes of it to select.
+pub struct Expansion {
+    pub text: str
+    pub start: u64
+    pub end: u64
+}
+
+/// A `$$1` or `$${1:default}` found in a body.
+struct Placeholder {
+    number: u64
+    default_text: str
+    /// Bytes of the body the placeholder takes.
+    length: u64
+}
+
+/// Turns a body into the text to insert. Each new line starts with `indent`, the indentation of the
+/// line the snippet is inserted on, and each tab of the body becomes `unit`.
+pub fn expand(body: str, indent: str, unit: str) -> Expansion {
+    let text = ""
+    // The placeholder with the lowest number is selected; without one the cursor goes to `$$0`.
+    let lowest: u64 = 0
+    let first_start: u64 = 0
+    let first_end: u64 = 0
+    let last: Option<u64> = .None
+    let at: u64 = 0
+    while at < body.len() {
+        if placeholder(body, at) is .Some(found) {
+            let start = text.len()
+            text.push(found.default_text)
+            if found.number == 0 {
+                last = .Some(start)
+            } else if lowest == 0 || found.number < lowest {
+                lowest = found.number
+                first_start = start
+                first_end = text.len()
+            }
+            at += found.length
+            continue
+        }
+        let decoded = std.text.decode_char(body, at)
+        if decoded.c == '\n' {
+            text.push("\n")
+            text.push(indent)
+        } else if decoded.c == '\t' {
+            text.push(unit)
+        } else {
+            text.push(body[at..at + decoded.len])
+        }
+        at += decoded.len
+    }
+    if lowest == 0 {
+        let end = last ?? text.len()
+        return Expansion { text, start: end, end }
+    }
+    Expansion { text, start: first_start, end: first_end }
+}
+
+/// The placeholder that starts at `at`; other dollars are plain text.
+fn placeholder(body: str, at: u64) -> Option<Placeholder> {
+    if body.byte(at) != 36 || at + 1 >= body.len() { return .None }
+    if body.byte(at + 1) == 123 {
+        let close = try { body.find_from("}", at + 2)? } catch { NotFound {} => body.len() }
+        if close >= body.len() { return .None }
+        let inside: view str = body[at + 2..close]
+        let colon = try { inside.find(":")? } catch { NotFound {} => inside.len() }
+        let .Some(number) = placeholder_number(inside[0..colon]) else { return .None }
+        let default_text = if colon < inside.len() { inside[colon + 1..inside.len()].clone() } else { "" }
+        return .Some(Placeholder { number, default_text, length: close + 1 - at })
+    }
+    let end = at + 1
+    while end < body.len() && body.byte(end) >= 48 && body.byte(end) <= 57 { end += 1 }
+    let .Some(number) = placeholder_number(body[at + 1..end]) else { return .None }
+    .Some(Placeholder { number, default_text: "", length: end - at })
+}
+
+/// The number of a placeholder, when the text is one.
+fn placeholder_number(digits: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(digits)?) } catch { std.Malformed { .. } | std.Overflow {} => .None }
+}

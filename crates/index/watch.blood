@@ -1,0 +1,128 @@
+namespace ws.index
+
+/// The most groups of events one `drain` takes; the rest waits for the next call.
+const MAX_BATCHES: u64 = 64
+
+/// What arrived since the last look.
+pub struct Batch {
+    /// The changed paths, each once however often it changed.
+    pub paths: Vec<str> = []
+    /// Events were lost or cannot be trusted.
+    pub rescan: bool = false
+}
+
+/// Watches one project and owns its index. Watching stops with `close`.
+pub linear struct ProjectWatcher {
+    events: watch.Watch
+    /// The project folder as the system names it in events.
+    real: str
+    index: ProjectIndex
+    cache: str
+}
+
+/// Why a project cannot be watched.
+pub struct WatchFailed { pub reason: str }
+
+/// Starts watching `root`, then opens its index, so that nothing that changes in between is missed.
+pub fn ProjectWatcher.start(cache: str, root: str) -> ProjectWatcher needs { std.sys.Fs, std.sys.Env } fails { WatchFailed } {
+    let real = try { std.sys.Fs.resolve(root)? } catch {
+        std.sys.IoError { .. } => fail WatchFailed { reason: "the project folder is unavailable" }
+    }
+    let events = try { watch.Watch.open(watch.Config { ignore: [], coalesce_ms: 0, gitignore: false })? } catch {
+        std.sys.IoError { .. } => fail WatchFailed { reason: "the system does not report file changes" }
+    }
+    if events.attach(real) is .None {
+        events.close()
+        fail WatchFailed { reason: "the project folder cannot be watched" }
+    }
+    let opened = ProjectIndex.open(cache, root)
+    ProjectWatcher { events, real, index: opened.index.duplicate(), cache: cache.clone() }
+}
+
+/// Stops watching.
+pub fn ProjectWatcher.close(move watcher: ProjectWatcher) needs { std.sys.Fs } {
+    let ProjectWatcher { events, .. } = move watcher
+    events.close()
+}
+
+/// A copy of the index as of the last look.
+pub fn ProjectWatcher.index(watcher: ProjectWatcher) -> ProjectIndex {
+    watcher.index.duplicate()
+}
+
+/// Handles everything that arrived since the last call. Returns whether the files or the repository
+/// changed.
+pub fn ProjectWatcher.drain(mut watcher: ProjectWatcher) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let batch = Batch {}
+    let seen: Set<str> = Set.new()
+    let events: Vec<watch.Event> = []
+    // Bounded, so that a project that never stops changing cannot keep this call busy for ever.
+    for _ in 0..MAX_BATCHES {
+        let count = try { watcher.events.next_batch(mut events, 0)? } catch {
+            std.sys.IoError { .. } => {
+                batch.rescan = true
+                0
+            }
+        }
+        if count == 0 { break }
+        for event in events {
+            if seen.insert(event.path.clone()) { batch.paths.push(event.path.clone()) }
+        }
+        events.clear()
+    }
+    let overflows: Vec<watch.Overflow> = []
+    if watcher.events.take_overflow(mut overflows) > 0 { batch.rescan = true }
+    watcher.apply(batch)
+}
+
+/// The path below `folder`; `.None` when `path` is not inside it.
+fn below(folder: str, path: str) -> Option<str> {
+    if path == folder { return .Some("") }
+    if !path.starts_with(folder) || path.len() <= folder.len() || path.byte(folder.len()) != 47 { return .None }
+    .Some(path[folder.len() + 1..path.len()].clone())
+}
+
+/// Brings the index up to date with a batch. Changes of ignored files, such as a build writing its
+/// output, report nothing.
+pub fn ProjectWatcher.apply(mut watcher: ProjectWatcher, batch: Batch) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let rescan = batch.rescan
+    let repository = false
+    let folders: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let root = watcher.index.root()
+    for path in batch.paths {
+        let found = match below(watcher.real, path) {
+            .Some(value) => Option.Some(value)
+            .None => below(root, path)
+        }
+        let .Some(relative) = found else { continue }
+        if relative == ".git" || relative.starts_with(".git/") {
+            // Objects, logs and lock files come and go while nothing a person sees changes.
+            let noise = relative == ".git/objects" || relative.starts_with(".git/objects/") || relative == ".git/logs" || relative.starts_with(".git/logs/") || relative.ends_with(".lock")
+            if relative.ends_with("info/exclude") { rescan = true }
+            if !noise { repository = true }
+            continue
+        }
+        if leaf_name(relative) == ".gitignore" { rescan = true }
+        if watcher.index.known_folder(parent_folder(relative)) is .Some(folder) {
+            if seen.insert(folder.clone()) { folders.push(folder) }
+        }
+    }
+    let changed = false
+    if rescan {
+        let fresh = ProjectIndex.scan(root)
+        changed = fresh != watcher.index
+        watcher.index = fresh
+    } else {
+        // Every folder is read, also after one already reported a change.
+        folders.sort_by { (a: str, b: str) -> Ordering => compare_paths(a, b) }
+        for folder in folders {
+            if watcher.index.reread(folder) { changed = true }
+        }
+    }
+    if changed {
+        // The index is only a cache: a failed save means the next opening walks the tree.
+        try { watcher.index.save(watcher.cache)? } catch { std.sys.IoError { .. } => {} }
+    }
+    changed || repository || batch.rescan
+}

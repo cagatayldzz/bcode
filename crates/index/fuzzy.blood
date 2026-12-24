@@ -1,0 +1,118 @@
+namespace ws.index
+
+/// The score of a position where no match of the query so far can end.
+const NONE: i64 = -1000000000
+/// What every matched letter is worth.
+const MATCH: i64 = 1
+/// What a letter right after the previously matched one adds.
+const CONSECUTIVE: i64 = 6
+/// What a letter that starts a word adds.
+const WORD_START: i64 = 8
+/// What a letter in the file name adds.
+const IN_FILE_NAME: i64 = 3
+
+/// Whether a character separates words of a path.
+fn is_separator(c: u32) -> bool {
+    c == '/' || c == '\\' || c == '_' || c == '-' || c == '.' || c == ' '
+}
+
+/// The small form of a character.
+fn lower_scalar(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
+
+/// The capital form of a character.
+fn upper_scalar(c: u32) -> u32 { std.text.upper_char(std.text.Char(c)) }
+
+/// Whether a character is white space.
+fn is_space_scalar(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+/// Whether a character is a small letter.
+fn is_small(c: u32) -> bool { upper_scalar(c) != c }
+
+/// Whether a character is a capital letter.
+fn is_capital(c: u32) -> bool { lower_scalar(c) != c }
+
+/// What matching the letter at `index` of a path is worth, before the gap to the letter before it.
+fn gain(original: [u32], index: u64, file_name_start: u64) -> i64 {
+    let total = MATCH
+    if index == 0 || is_separator(original[index - 1]) || (is_small(original[index - 1]) && is_capital(original[index])) {
+        total += WORD_START
+    }
+    if index >= file_name_start { total += IN_FILE_NAME }
+    total
+}
+
+/// How well `query` matches `candidate`, or `.None` when its letters do not appear in order. A higher
+/// score is a better match. White space in the query and the case of both are ignored.
+pub fn score(query: str, candidate: str) -> Option<i64> {
+    let wanted: Vec<u32> = []
+    for c: u32 in query.chars() {
+        if !is_space_scalar(c) { wanted.push(lower_scalar(c)) }
+    }
+    if wanted.len() == 0 { return .Some(0) }
+    let original: Vec<u32> = []
+    let lower: Vec<u32> = []
+    let file_name_start: u64 = 0
+    for c: u32 in candidate.chars() {
+        original.push(c)
+        lower.push(lower_scalar(c))
+        if c == '/' { file_name_start = original.len() }
+    }
+    let count = original.len()
+    if wanted.len() > count { return .None }
+
+    // The score of each position as the place where the match of one more letter of the query ends.
+    let previous: Vec<i64> = []
+    for index in 0..count {
+        // Letters skipped before the first match cost a little, up to a limit.
+        if lower[index] == wanted[0] {
+            previous.push(gain(original, index, file_name_start) - std.num.min(index, 3).to_i64())
+        } else {
+            previous.push(NONE)
+        }
+    }
+    for letter in 1..wanted.len() {
+        let current: Vec<i64> = []
+        // The best earlier ending, with the skipped letters between it and here already taken off.
+        let best_gap = NONE
+        for index in 0..count {
+            if index >= 2 && previous[index - 2] > NONE {
+                best_gap = std.num.max(best_gap, previous[index - 2] + (index.to_i64() - 2))
+            }
+            let best = NONE
+            if index >= 1 && lower[index] == wanted[letter] {
+                if previous[index - 1] > NONE { best = previous[index - 1] + CONSECUTIVE }
+                if best_gap > NONE { best = std.num.max(best, best_gap - (index.to_i64() - 1)) }
+            }
+            current.push(if best > NONE { best + gain(original, index, file_name_start) } else { NONE })
+        }
+        previous = current
+    }
+    let best = NONE
+    for value in previous { best = std.num.max(best, value) }
+    if best <= NONE { return .None }
+    // A shorter path wins a tie.
+    .Some(best - count.to_i64() / 8)
+}
+
+/// A candidate that matched, while the matches are ordered.
+struct Ranked { score: i64, index: u64 }
+
+/// The indexes of the best `limit` candidates for `query`, best first; equal scores keep their order.
+/// An empty query keeps the first `limit` in their order.
+pub fn rank(query: str, candidates: [str], limit: u64) -> Vec<u64> {
+    let found: Vec<Ranked> = []
+    for index in 0..candidates.len() {
+        if score(query, candidates[index]) is .Some(value) { found.push(Ranked { score: value, index }) }
+    }
+    if query.trim().len() > 0 {
+        found.sort_by { (a: Ranked, b: Ranked) -> Ordering =>
+            if a.score != b.score { b.score.cmp(a.score) } else { a.index.cmp(b.index) }
+        }
+    }
+    let kept: Vec<u64> = []
+    for entry in found {
+        if kept.len() >= limit { break }
+        kept.push(entry.index)
+    }
+    kept
+}

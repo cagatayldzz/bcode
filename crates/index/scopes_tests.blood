@@ -1,0 +1,25 @@
+namespace ws.index
+
+test "the headers around a line are found outermost first without closed blocks" {
+    let text = ["impl Thing {", "  fn done() {", "    work();", "  }", "", "  // About run.", "  fn run()", "  {", "    if ready {", "", "      go();", "    }", "  }", "}"]
+    let found = enclosing_lines(text, 10)
+    assert found.len() == 3 && found[0] == 0 && found[1] == 6 && found[2] == 8
+    // A blank line belongs to the block of what follows it.
+    let blank = enclosing_lines(text, 9)
+    assert blank.len() == 3 && blank[0] == 0 && blank[1] == 6 && blank[2] == 8
+    assert enclosing_lines(text, 0).len() == 0
+    assert enclosing_lines(text, 100).len() == 0
+    assert enclosing_lines([], 0).len() == 0
+}
+
+test "deep nesting keeps the outermost headers" {
+    let lines: Vec<str> = []
+    let indent = ""
+    for depth in 0..8u64 {
+        lines.push("${indent}level $depth")
+        indent.push("\t")
+    }
+    let found = enclosing_lines(lines, 7)
+    assert found.len() == MAX_SCOPES
+    for i in 0..found.len() { assert found[i] == i }
+}

@@ -1,0 +1,105 @@
+namespace ws.index
+
+/// The rows of a table as one text: fields parted by `|`, rows by `;`.
+fn rows_of(text: str, delimiter: u32) -> str fails { StructuredError } {
+    let read = table(text, delimiter)?
+    let out = ""
+    for row in read.rows {
+        for field in row {
+            out.push(field)
+            out.push("|")
+        }
+        out.push(";")
+    }
+    out
+}
+
+/// The message of the error a tree reports, empty when it is read.
+fn tree_error(text: str) -> str {
+    try {
+        let _ = json_tree(text)?
+        ""
+    } catch { StructuredError { message } => message }
+}
+
+/// A text repeated `count` times.
+fn repeated(piece: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(piece) }
+    out
+}
+
+test "a document becomes a tree in order and bad input says why" {
+    let tree = json_tree(r#"{"a":[1,"two"],"b":{},"c":null}"#)?
+    let shown = ""
+    for node in tree.nodes {
+        let branch = if node.branch { "+" } else { "-" }
+        shown.push("${node.depth}${node.key}=${node.value}$branch;")
+    }
+    assert shown == "0={3}+;1a=[2]+;20=1-;21=\"two\"-;1b={0}-;1c=null-;"
+    assert tree_error("{").contains("Not valid JSON")
+    assert tree_error(repeated("[", 100000)).len() > 0
+    assert tree_error(repeated(" ", LARGEST_DOCUMENT + 1)).contains("too large")
+    let zeros = repeated("0,", MAX_NODES)
+    let wide = json_tree("[${zeros}0]")?
+    assert wide.truncated && wide.nodes.len() == MAX_NODES
+}
+
+test "delimited text keeps quoted fields and is cut at the limits" {
+    assert rows_of("\u{feff}name,note\r\n\"a, b\",\"say \"\"hi\"\"\nagain\"\nlast,", ',')? == "name|note|;a, b|say \"hi\"\nagain|;last||;"
+    assert !table("a,b", ',')?.truncated
+    assert rows_of("a\tb\n", '\t')? == "a|b|;"
+    let open = try {
+        let _ = table("\"open", ',')?
+        false
+    } catch { StructuredError { .. } => true }
+    assert open
+    assert table("", ',')?.rows.len() == 0
+    let long = table(repeated("x\n", MAX_ROWS + 1), ',')?
+    assert long.truncated && long.rows.len() == MAX_ROWS
+    let wide = table(repeated(",", MAX_COLUMNS), ',')?
+    assert wide.truncated && wide.rows[0].len() == MAX_COLUMNS
+}
+
+test "a final quoted empty field is kept with or without a line break" {
+    // Each pair must give the same records.
+    assert rows_of("\"\"", ',')? == "|;"
+    assert rows_of("\"\"\n", ',')? == "|;"
+    assert rows_of("header\n\"\"", ',')? == "header|;|;"
+    assert rows_of("header\n\"\"\n", ',')? == "header|;|;"
+    // The same holds for tab separated text, a byte order mark and CRLF endings.
+    assert rows_of("\u{feff}h\r\n\"\"", '\t')? == "h|;|;"
+    assert rows_of("\u{feff}h\r\n\"\"\r\n", '\t')? == "h|;|;"
+    // A trailing empty quoted field after a delimiter keeps its column, and empty input stays empty.
+    assert rows_of("a,\"\"", ',')? == "a||;"
+    assert rows_of("", ',')? == ""
+    assert rows_of("\n", ',')? == "|;"
+}
+
+test "binary files are told from text and shown in hexadecimal" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let binary = dir.join("a.bin")?
+        let text = dir.join("a.txt")?
+        std.sys.Fs.write(binary, [65u8, 0u8, 255u8])?
+        // A character cut where the sniffing stops is still text.
+        let long = repeated("a", 8 * 1024 - 1)
+        std.sys.write_text(text, "${long}é")?
+        assert is_binary_file(binary)
+        assert !is_binary_file(text)
+        assert !is_binary_file(dir.join("missing")?)
+        let start = read_start(binary)?
+        assert start.size == 3
+        let line = hex_line(start.bytes.view_of(), 0)
+        assert line.starts_with("00000000  41 00 ff ") && line.ends_with("  A..")
+        assert hex_line(start.bytes.view_of(), 1).starts_with("00000010")
+        let zeros: Vec<u8> = []
+        for _ in 0..MAX_HEX_BYTES + 100 { zeros.push(0) }
+        std.sys.Fs.write(binary, zeros)?
+        let cut = read_start(binary)?
+        assert cut.bytes.len() == MAX_HEX_BYTES && cut.size == MAX_HEX_BYTES + 100
+        assert Format.for_path("a.CSV") == .Some(.Table(','))
+        assert Format.for_path("a.rs") == .None
+    }
+}

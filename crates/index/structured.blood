@@ -1,0 +1,266 @@
+namespace ws.index
+
+/// Documents larger than this are not parsed into a tree or a table.
+pub const LARGEST_DOCUMENT: u64 = 1048576
+
+/// The most entries of a JSON tree.
+pub const MAX_NODES: u64 = 10000
+
+/// The most rows of a table.
+pub const MAX_ROWS: u64 = 5000
+
+/// The most columns of a table.
+pub const MAX_COLUMNS: u64 = 100
+
+/// How many bytes of a binary file the hexadecimal view shows.
+pub const MAX_HEX_BYTES: u64 = 262144
+
+/// How many bytes are read to tell text from binary.
+const SNIFF_BYTES: u64 = 8192
+
+/// The longest text of one value or cell in characters; the rest is replaced by an ellipsis.
+const MAX_TEXT: u64 = 200
+
+/// The deepest nesting of a JSON document that is read.
+const MAX_JSON_DEPTH: u64 = 128
+
+/// Which structured viewer a file has.
+@derive(Copy, std.Eq, std.Show)
+pub enum Format {
+    Json
+    /// A table with this delimiter.
+    Table(u32)
+}
+
+/// The viewer for a file name, by its extension.
+pub fn Format.for_path(path: str) -> Option<Format> {
+    let name = std.text.ascii_lower_str(leaf_name(path))
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != 46 { dot -= 1 }
+    // A name that only starts with a dot has no extension.
+    if dot <= 1 { return .None }
+    match name[dot..name.len()] {
+        "json" => .Some(.Json)
+        "csv" => .Some(.Table(','))
+        "tsv" | "tab" => .Some(.Table('\t'))
+        _ => .None
+    }
+}
+
+/// Why a structured view cannot be shown; `message` is shown to the user.
+pub struct StructuredError { pub message: str }
+
+/// One entry of a JSON tree, in document order.
+pub struct Node {
+    pub depth: u64
+    /// The member name or array index; empty for the document itself.
+    pub key: str
+    /// The value of a leaf, or the size of an object or array.
+    pub value: str
+    /// Whether it has entries under it.
+    pub branch: bool
+}
+
+/// The entries of a tree and whether some were left out.
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub truncated: bool
+}
+
+/// The rows of a table and whether some rows or columns were left out.
+pub struct Table {
+    pub rows: Vec<Vec<str>>
+    pub truncated: bool
+}
+
+/// Reads a JSON document into a flat tree.
+pub fn json_tree(text: str) -> Tree fails { StructuredError } {
+    if text.len() > LARGEST_DOCUMENT { fail StructuredError { message: "This document is too large for the tree view (1 MB limit)." } }
+    let data = std.bytes.of_str(text)
+    let value = try { std.json.decode_value_bytes(data.view_of(), MAX_JSON_DEPTH)? } catch {
+        std.json.Bad { at, expected, .. } => fail StructuredError { message: "Not valid JSON: expected $expected at byte $at." }
+    }
+    let tree = Tree { nodes: [], truncated: false }
+    push_node(mut tree, 0, "", value)
+    tree
+}
+
+/// Adds a value and everything under it; the parser's depth limit bounds the recursion.
+fn push_node(mut tree: Tree, depth: u64, key: str, value: std.json.Value) {
+    if tree.nodes.len() >= MAX_NODES {
+        tree.truncated = true
+        return
+    }
+    match value {
+        .Object { keys, values } => {
+            let count = std.buf.len(keys)
+            tree.nodes.push(Node { depth, key: shortened(key), value: "{$count}", branch: count > 0 })
+            for i in 0..count { push_node(mut tree, depth + 1, keys[i], values[i]) }
+        }
+        .List { items } => {
+            let count = std.buf.len(items)
+            tree.nodes.push(Node { depth, key: shortened(key), value: "[$count]", branch: count > 0 })
+            for i in 0..count { push_node(mut tree, depth + 1, "$i", items[i]) }
+        }
+        .Str { value: text } => {
+            let cut = shortened(text)
+            tree.nodes.push(Node { depth, key: shortened(key), value: "\"$cut\"", branch: false })
+        }
+        _ => { tree.nodes.push(Node { depth, key: shortened(key), value: value.encode(), branch: false }) }
+    }
+}
+
+/// Reads delimited text: fields may be quoted, a quote inside is doubled and a quoted field may hold
+/// line breaks.
+pub fn table(text: str, delimiter: u32) -> Table fails { StructuredError } {
+    if text.len() > LARGEST_DOCUMENT { fail StructuredError { message: "This document is too large for the table view (1 MB limit)." } }
+    let result = Table { rows: [], truncated: false }
+    let row: Vec<str> = []
+    let field = ""
+    let quoted = false
+    // Whether the current field was opened with a quote. A quoted empty field (`""`) decodes to no
+    // text, so the text alone cannot tell that a record exists at the end of the input.
+    let opened_with_quote = false
+    let at: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let start = at
+        at += decoded.len
+        if quoted {
+            if decoded.c == '"' {
+                if at < text.len() && text.byte(at) == 34 {
+                    at += 1
+                    field.push("\"")
+                } else {
+                    quoted = false
+                }
+            } else {
+                field.push(text[start..at])
+            }
+            continue
+        }
+        if decoded.c == '"' && field.len() == 0 {
+            quoted = true
+            opened_with_quote = true
+        } else if decoded.c == '\r' && at < text.len() && text.byte(at) == 10 {
+            continue
+        } else if decoded.c == '\n' {
+            opened_with_quote = false
+            push_field(mut result, mut row, mut field)
+            result.rows.push(std.mem.take(mut row))
+            if result.rows.len() >= MAX_ROWS && at < text.len() {
+                result.truncated = true
+                return result
+            }
+        } else if decoded.c == delimiter {
+            opened_with_quote = false
+            push_field(mut result, mut row, mut field)
+        } else {
+            field.push(text[start..at])
+        }
+    }
+    if quoted { fail StructuredError { message: "A quoted field is not closed." } }
+    // A final record without a line break still counts when its only content is a quoted empty field.
+    if row.len() > 0 || field.len() > 0 || opened_with_quote {
+        push_field(mut result, mut row, mut field)
+        result.rows.push(std.mem.take(mut row))
+    }
+    result
+}
+
+/// Ends a field of the current row, within the column limit.
+fn push_field(mut result: Table, mut row: Vec<str>, mut field: str) {
+    if row.len() < MAX_COLUMNS {
+        row.push(shortened(field))
+    } else {
+        result.truncated = true
+    }
+    field = ""
+}
+
+/// A text cut to what one row can show.
+fn shortened(text: str) -> str {
+    let at: u64 = 0
+    let characters: u64 = 0
+    while at < text.len() {
+        if characters == MAX_TEXT {
+            let start: view str = text[0..at]
+            return "$start…"
+        }
+        at += std.text.decode_char(text, at).len
+        characters += 1
+    }
+    text.clone()
+}
+
+/// Whether bytes are UTF-8.
+fn is_utf8(data: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(data)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+/// Whether a file is not text: its beginning holds a zero byte or is not UTF-8. A file that cannot be
+/// read is not called binary, so opening it reports why.
+pub fn is_binary_file(path: str) -> bool needs { std.sys.Fs } {
+    let data = try { read_prefix(path, SNIFF_BYTES)? } catch { std.sys.IoError { .. } => return false }
+    let start: [u8] = data.view_of()
+    for byte in start {
+        if byte == 0 { return true }
+    }
+    if is_utf8(start) { return false }
+    if start.len() < SNIFF_BYTES { return true }
+    // A character cut at the end of what was read is not a sign of anything.
+    let last = start.len() - 1
+    while last > start.len() - 4 && (start[last] & 0xc0) == 0x80 { last -= 1 }
+    let lead = start[last]
+    let width: u64 = if lead >= 0xf0 { 4 } else if lead >= 0xe0 { 3 } else if lead >= 0xc0 { 2 } else { 1 }
+    !(width > start.len() - last && is_utf8(start[0..last]))
+}
+
+/// The first bytes of a file and its whole size.
+pub struct FileStart {
+    pub bytes: std.bytes.Bytes
+    pub size: u64
+}
+
+/// Reads what the hexadecimal view shows of a file.
+pub fn read_start(path: str) -> FileStart needs { std.sys.Fs } fails { std.sys.IoError, StructuredError } {
+    let stat = follow_stat(path)?
+    if stat.kind != std.sys.FileKind.File { fail StructuredError { message: "Not a regular file." } }
+    FileStart { bytes: read_prefix(path, MAX_HEX_BYTES)?, size: stat.len }
+}
+
+/// The two hexadecimal digits of a byte.
+fn push_hex_byte(mut line: str, byte: u8) {
+    line.push(std.text.fmt_hex_u64(byte.to_u64(), 2))
+}
+
+/// One row of the hexadecimal view: the offset, sixteen bytes and the printable characters among
+/// them.
+pub fn hex_line(bytes: [u8], row: u64) -> str {
+    let offset = row * 16
+    let line = std.text.fmt_hex_u64(offset, 8)
+    line.push(" ")
+    for index in 0..16u64 {
+        if index == 8 { line.push(" ") }
+        if offset + index < bytes.len() {
+            line.push(" ")
+            push_hex_byte(mut line, bytes[offset + index])
+        } else {
+            line.push("   ")
+        }
+    }
+    line.push("  ")
+    for index in 0..16u64 {
+        if offset + index >= bytes.len() { break }
+        let byte = bytes[offset + index]
+        if byte >= 32 && byte < 127 {
+            std.text.push_char(mut line, std.text.Char(byte.to_u32()))
+        } else {
+            line.push(".")
+        }
+    }
+    line
+}

@@ -1,0 +1,47 @@
+namespace ws.index
+
+test "letters must appear in order" {
+    assert score("mrs", "src/main.rs").is_some()
+    assert score("smr", "src/main.rs").is_some()
+    assert score("rsm", "src/main.rs").is_none()
+}
+
+test "case is ignored" {
+    assert score("README", "docs/readme.md") == score("readme", "docs/README.md")
+    assert score("readme", "docs/README.md").is_some()
+}
+
+test "an empty query matches everything" {
+    assert score("", "anything") == .Some(0)
+    let kept = rank("  ", ["a", "b", "c"], 2)
+    assert kept.len() == 2 && kept[0] == 0 && kept[1] == 1
+}
+
+test "a query longer than the path does not match" {
+    assert score("abcdef", "abc").is_none()
+}
+
+test "the file name beats a match scattered over folders" {
+    assert rank("editor", ["crates/ui/src/workspace/entries.rs", "crates/ui/src/editor.rs", "docs/e/d/i/t/or.md"], 3)[0] == 1
+}
+
+test "consecutive letters and word starts win" {
+    assert rank("ps", ["src/project_settings.rs", "src/pull_request.rs", "src/previous_snapshot_state.rs"], 3)[0] == 0
+}
+
+test "a shorter path wins a tie" {
+    let kept = rank("lib", ["a/very/long/folder/name/lib.rs", "lib.rs"], 2)
+    assert kept.len() == 2 && kept[0] == 1 && kept[1] == 0
+}
+
+test "the limit cuts the list" {
+    assert rank("a", ["a.rs", "ab.rs", "abc.rs", "abcd.rs"], 2).len() == 2
+}
+
+test "a capital after a small letter starts a word" {
+    assert (score("fb", "FooBar.rs") ?? 0) > (score("fb", "fabulous.rs") ?? 0)
+}
+
+test "non matching paths are left out" {
+    assert rank("zzz", ["a.rs", "b.rs"], 5).len() == 0
+}

@@ -1,0 +1,188 @@
+namespace ws.index
+
+test "the index lists the files the ignore rules let through" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let root = project.path()
+        write_file(root, "src/main.rs", "fn main() {}")?
+        write_file(root, "README.md", "hello")?
+        write_file(root, ".gitignore", "target/\n*.log\n")?
+        write_file(root, "target/debug/app", "binary")?
+        write_file(root, "run.log", "log")?
+        write_file(root, ".git/config", "[core]")?
+        let index = ProjectIndex.scan(root)
+        assert names_of(index) == ".gitignore README.md src/main.rs "
+        for file in index.files {
+            if file.path == "README.md" { assert file.size == 5 }
+        }
+    }
+}
+
+test "a saved index is used again while nothing changed" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let cache = std.test.TempDir.new()?
+        defer cache.close_quiet()
+        let root = project.path()
+        write_file(root, "a.txt", "a")?
+        write_file(root, "src/b.txt", "b")?
+        let first = ProjectIndex.open(cache.path(), root)
+        assert !first.from_cache
+        let second = ProjectIndex.open(cache.path(), root)
+        assert second.from_cache
+        assert second.index == first.index
+    }
+}
+
+test "a new or deleted file makes the saved index stale" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let cache = std.test.TempDir.new()?
+        defer cache.close_quiet()
+        let root = project.path()
+        write_file(root, "src/a.txt", "a")?
+        let _ = ProjectIndex.open(cache.path(), root)
+        tick()
+        write_file(root, "src/new.txt", "n")?
+        let after_create = ProjectIndex.open(cache.path(), root)
+        assert !after_create.from_cache
+        assert names_of(after_create.index) == "src/a.txt src/new.txt "
+        tick()
+        std.sys.Fs.remove("$root/src/a.txt")?
+        let after_delete = ProjectIndex.open(cache.path(), root)
+        assert !after_delete.from_cache
+        assert names_of(after_delete.index) == "src/new.txt "
+    }
+}
+
+test "a changed ignore file makes the saved index stale" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let cache = std.test.TempDir.new()?
+        defer cache.close_quiet()
+        let root = project.path()
+        write_file(root, "keep.txt", "k")?
+        write_file(root, "drop.txt", "d")?
+        write_file(root, "pkg/.gitignore", "")?
+        let _ = ProjectIndex.open(cache.path(), root)
+        tick()
+        // An edit in place does not move the folder's time, only the ignore file's.
+        write_file(root, ".gitignore", "drop.txt\n")?
+        let reopened = ProjectIndex.open(cache.path(), root)
+        assert !reopened.from_cache
+        assert names_of(reopened.index) == ".gitignore keep.txt pkg/.gitignore "
+    }
+}
+
+test "a damaged or foreign saved index is ignored" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let other = std.test.TempDir.new()?
+        defer other.close_quiet()
+        let cache = std.test.TempDir.new()?
+        defer cache.close_quiet()
+        let root = project.path()
+        write_file(root, "a.txt", "a")?
+        let index = ProjectIndex.scan(root)
+        index.save(cache.path())?
+        assert ProjectIndex.load(cache.path(), root) is .Some(_)
+        assert ProjectIndex.load(cache.path(), other.path()) is .None
+        let file = ProjectIndex.cache_file(cache.path(), root)
+        let bytes = std.sys.Fs.read(file)?
+        std.sys.Fs.write(file, bytes.slice(0, bytes.len() / 2))?
+        assert ProjectIndex.load(cache.path(), root) is .None
+        std.sys.write_text(file, "garbage")?
+        assert ProjectIndex.load(cache.path(), root) is .None
+        // Opening still works and repairs it.
+        assert names_of(ProjectIndex.open(cache.path(), root).index) == "a.txt "
+        assert ProjectIndex.load(cache.path(), root) is .Some(_)
+    }
+}
+
+test "paths join the project folder" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let root = project.path()
+        write_file(root, "src/a.rs", "")?
+        let paths = ProjectIndex.scan(root).paths()
+        assert paths.len() == 1 && paths[0] == "$root/src/a.rs"
+    }
+}
+
+test "saving again and again leaves one good index and no stray files" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let cache = std.test.TempDir.new()?
+        defer cache.close_quiet()
+        let root = project.path()
+        for number in 0..50u64 { write_file(root, "src/file$number.rs", "x")? }
+        let index = ProjectIndex.scan(root)
+        for _ in 0..20u64 {
+            index.save(cache.path())?
+            assert ProjectIndex.open(cache.path(), root).index.files.len() == 50
+        }
+        assert ProjectIndex.load(cache.path(), root) is .Some(_)
+        assert std.sys.Fs.list(cache.path())?.len() == 1
+    }
+}
+
+test "info describes the saved index and tells when it is stale" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let cache = std.test.TempDir.new()?
+        defer cache.close_quiet()
+        let root = project.path()
+        write_file(root, "src/a.txt", "12345")?
+        write_file(root, "b.txt", "123")?
+        let missing = ProjectIndex.info(cache.path(), root)
+        assert !missing.saved && !missing.fresh
+        assert missing.files == 0 && missing.total_bytes == 0 && missing.saved_bytes == 0
+        assert missing.saved_at is .None
+        assert missing.path == ProjectIndex.cache_file(cache.path(), root)
+
+        let _ = ProjectIndex.open(cache.path(), root)
+        let ready = ProjectIndex.info(cache.path(), root)
+        assert ready.saved && ready.fresh
+        assert ready.files == 2 && ready.total_bytes == 8
+        assert ready.saved_bytes > 0 && ready.saved_at is .Some(_)
+
+        tick()
+        write_file(root, "new.txt", "x")?
+        let stale = ProjectIndex.info(cache.path(), root)
+        assert stale.saved && !stale.fresh
+        // Reading the saved index does not walk the tree.
+        assert stale.files == 2
+    }
+}
+
+test "rebuild walks again and remove deletes the saved index" {
+    provide { std.sys.Host } {
+        let project = std.test.TempDir.new()?
+        defer project.close_quiet()
+        let cache = std.test.TempDir.new()?
+        defer cache.close_quiet()
+        let root = project.path()
+        write_file(root, "a.txt", "a")?
+        let _ = ProjectIndex.open(cache.path(), root)
+        write_file(root, "b.txt", "b")?
+        let rebuilt = ProjectIndex.rebuild(cache.path(), root)?
+        assert names_of(rebuilt) == "a.txt b.txt "
+        let info = ProjectIndex.info(cache.path(), root)
+        assert info.saved && info.fresh
+        assert info.files == 2
+
+        assert ProjectIndex.remove(cache.path(), root)?
+        assert !ProjectIndex.info(cache.path(), root).saved
+        // Nothing is left to remove, and opening makes a new one.
+        assert !ProjectIndex.remove(cache.path(), root)?
+        assert names_of(ProjectIndex.open(cache.path(), root).index) == "a.txt b.txt "
+    }
+}

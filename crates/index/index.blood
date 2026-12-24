@@ -1,0 +1,431 @@
+namespace ws.index
+
+/// The first bytes of a saved index.
+const MAGIC: str = "VKIX"
+
+/// The version of the saved format.
+const VERSION: u64 = 1
+
+/// The file that Git keeps its own ignore rules in.
+const GIT_EXCLUDE: str = ".git/info/exclude"
+
+/// One file of the project.
+@derive(std.Eq)
+pub struct FileEntry {
+    /// The path below the project folder.
+    pub path: str
+    pub size: u64
+    /// Nanoseconds since 1970 when the file last changed.
+    pub modified: i64
+}
+
+/// A folder or ignore file whose change means the files may have changed.
+@derive(std.Eq)
+struct Stamp {
+    path: str
+    /// Its time of change; -1 when it is not there.
+    time: i64
+}
+
+/// The files of a project, in path order, and what to check to know whether they are still the files
+/// there: every file that Git's ignore rules let through.
+@derive(std.Eq)
+pub struct ProjectIndex {
+    root: str
+    /// Every file, by path below the project folder.
+    pub files: Vec<FileEntry>
+    stamps: Vec<Stamp>
+}
+
+/// What is known about the saved index of a project, for showing it and deciding whether to rebuild it.
+pub struct IndexInfo {
+    /// Where the index is kept.
+    pub path: str
+    /// There is a saved index that can be read.
+    pub saved: bool
+    /// The folders and ignore files are as they were when it was made, so it is used as it is.
+    pub fresh: bool
+    /// How many files it lists, and how many bytes they add up to.
+    pub files: u64
+    pub total_bytes: u64
+    /// The size of the saved index itself.
+    pub saved_bytes: u64
+    /// When the index was saved, in nanoseconds since 1970.
+    pub saved_at: Option<i64>
+}
+
+/// An index that was opened, and where it came from.
+pub struct Opened {
+    pub index: ProjectIndex
+    /// The saved index was still right and no walk was needed.
+    pub from_cache: bool
+}
+
+/// The time of change of a file or folder in nanoseconds since 1970; -1 when it is not there.
+fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
+    try { follow_stat(path)?.modified.ns } catch { std.sys.IoError { .. } => -1 }
+}
+
+/// A walk of a folder that leaves out what Git ignores, and Git's own folder. A `depth` of 0 walks
+/// the whole tree.
+fn index_walker(folder: str, depth: u64) -> walk.Walk needs { std.sys.Fs, std.sys.Env } {
+    let options = walk.Options.new([folder.clone()])
+    options.hidden = true
+    options.gitignore = walk.GitIgnorePolicy.Always
+    options.global_ignore = walk.resolve_global_ignore_env()
+    options.max_depth = depth
+    walk.Walk.new(options)
+}
+
+/// Everything one walk found below `folder`, a path relative to the project folder.
+struct Found {
+    files: Vec<FileEntry>
+    folders: Vec<Stamp>
+}
+
+/// Walks `folder` of the project (empty for all of it) down to `depth` levels.
+fn collect(root: str, folder: str, depth: u64) -> Found needs { std.sys.Fs, std.sys.Env } {
+    let found = Found { files: [], folders: [] }
+    let walker = index_walker(join_below(root, folder), depth)
+    loop {
+        let .Some(entry) = walker.next() else { break }
+        let info = try { Option.Some(std.sys.Fs.stat(entry.path)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(stat) = info else { continue }
+        let path = join_below(folder, entry.rel)
+        if entry.kind == std.sys.FileKind.Dir {
+            found.folders.push(Stamp { path, time: stat.modified.ns })
+        } else {
+            found.files.push(FileEntry { path, size: stat.len, modified: stat.modified.ns })
+        }
+    }
+    found
+}
+
+/// Where the stamp of `path` is, or where it belongs.
+struct Position { at: u64, found: bool }
+
+/// Binary search of the ordered stamps.
+fn stamp_position(stamps: [Stamp], path: str) -> Position {
+    let low: u64 = 0
+    let high = stamps.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match compare_paths(stamps[middle].path, path) {
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+            .Equal => { return Position { at: middle, found: true } }
+        }
+    }
+    Position { at: low, found: false }
+}
+
+/// Records a folder's or ignore file's time of change, keeping the list in order.
+fn set_stamp(mut stamps: Vec<Stamp>, path: str, time: i64) {
+    let position = stamp_position(stamps, path)
+    if position.found {
+        stamps[position.at].time = time
+    } else {
+        // The position is never past the end, so the insertion cannot fail.
+        try { stamps.insert(position.at, Stamp { path: path.clone(), time })? } catch { std.NotFound { .. } => {} }
+    }
+}
+
+/// Puts files into path order.
+fn sort_files(mut files: Vec<FileEntry>) {
+    files.sort_by { (a: FileEntry, b: FileEntry) -> Ordering => compare_paths(a.path, b.path) }
+}
+
+/// Walks the project and builds its index.
+pub fn ProjectIndex.scan(root: str) -> ProjectIndex needs { std.sys.Fs, std.sys.Env } {
+    let found = collect(root, "", 0)
+    let stamps: Vec<Stamp> = []
+    stamps.push(Stamp { path: "", time: stamp_of(root) })
+    for folder in found.folders { stamps.push(Stamp { path: folder.path.clone(), time: folder.time }) }
+    for file in found.files {
+        if leaf_name(file.path) == ".gitignore" { stamps.push(Stamp { path: file.path.clone(), time: file.modified }) }
+    }
+    stamps.push(Stamp { path: GIT_EXCLUDE.clone(), time: stamp_of(join_below(root, GIT_EXCLUDE)) })
+    stamps.sort_by { (a: Stamp, b: Stamp) -> Ordering => compare_paths(a.path, b.path) }
+    let files: Vec<FileEntry> = []
+    for file in found.files { files.push(FileEntry { path: file.path.clone(), size: file.size, modified: file.modified }) }
+    sort_files(mut files)
+    ProjectIndex { root: root.clone(), files, stamps }
+}
+
+/// The index of the project: the saved one if it is still right, else a new walk, saved for next
+/// time. A failure to save is not an error: the index is only a cache.
+pub fn ProjectIndex.open(cache_dir: str, root: str) -> Opened needs { std.sys.Fs, std.sys.Env } {
+    if ProjectIndex.load(cache_dir, root) is .Some(saved) {
+        if saved.is_fresh() { return Opened { index: saved.duplicate(), from_cache: true } }
+    }
+    let index = ProjectIndex.scan(root)
+    try { index.save(cache_dir)? } catch { std.sys.IoError { .. } => {} }
+    Opened { index, from_cache: false }
+}
+
+/// A copy of the index, for a caller that keeps it beside the original.
+pub fn ProjectIndex.duplicate(index: ProjectIndex) -> ProjectIndex {
+    let files: Vec<FileEntry> = []
+    for file in index.files { files.push(FileEntry { path: file.path.clone(), size: file.size, modified: file.modified }) }
+    let stamps: Vec<Stamp> = []
+    for stamp in index.stamps { stamps.push(Stamp { path: stamp.path.clone(), time: stamp.time }) }
+    ProjectIndex { root: index.root.clone(), files, stamps }
+}
+
+/// The nearest folder at or above `relative` that the index lists, which is where a change below it
+/// shows.
+fn ProjectIndex.known_folder(index: ProjectIndex, relative: str) -> Option<str> {
+    let folder = relative.clone()
+    loop {
+        if stamp_position(index.stamps, folder).found { return .Some(folder) }
+        if folder.len() == 0 { return .None }
+        folder = parent_folder(folder)
+    }
+}
+
+/// The direct child of `folder` that `path` is or is below; `.None` when it is not below the folder.
+fn child_of(folder: str, path: str) -> Option<str> {
+    let start: u64 = 0
+    if folder.len() > 0 {
+        if !path.starts_with(folder) || path.len() <= folder.len() || path.byte(folder.len()) != 47 { return .None }
+        start = folder.len() + 1
+    }
+    if path.len() <= start { return .None }
+    let end = start
+    while end < path.len() && path.byte(end) != 47 { end += 1 }
+    .Some(path[0..end].clone())
+}
+
+/// Reads one listed folder again: its own files, folders that are new (with all they hold) and
+/// folders that are gone. Returns whether the index changed. Ignored files and folders are left out
+/// as in a full walk.
+fn ProjectIndex.reread(mut index: ProjectIndex, folder: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let target = folder.clone()
+    loop {
+        let directory = join_below(index.root, target)
+        let is_dir = try { follow_stat(directory)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir { break }
+        // Its parent reports it as gone.
+        if target.len() == 0 { return false }
+        target = parent_folder(target)
+    }
+    let before = index.duplicate()
+    set_stamp(mut index.stamps, target, stamp_of(join_below(index.root, target)))
+
+    let listed = collect(index.root, target, 1)
+    let present: Set<str> = Set.new()
+    let added: Vec<str> = []
+    let files: Vec<FileEntry> = []
+    for file in listed.files {
+        let _ = present.insert(file.path.clone())
+        files.push(FileEntry { path: file.path.clone(), size: file.size, modified: file.modified })
+    }
+    for child in listed.folders {
+        let _ = present.insert(child.path.clone())
+        if !stamp_position(index.stamps, child.path).found { added.push(child.path.clone()) }
+    }
+
+    // Forget the folder's own files, and everything below what is no longer in it.
+    for file in before.files {
+        if parent_folder(file.path) == target { continue }
+        if child_of(target, file.path) is .Some(child) {
+            if !present.contains(child) { continue }
+        }
+        files.push(FileEntry { path: file.path.clone(), size: file.size, modified: file.modified })
+    }
+    // Ignore files are stamped besides the folders; a stamp for Git's own rules is below a folder
+    // that is never listed.
+    let stamps: Vec<Stamp> = []
+    for stamp in index.stamps {
+        if stamp.path != GIT_EXCLUDE {
+            if child_of(target, stamp.path) is .Some(child) {
+                if !present.contains(child) { continue }
+            }
+        }
+        stamps.push(Stamp { path: stamp.path.clone(), time: stamp.time })
+    }
+    index.stamps = stamps
+
+    for file in listed.files {
+        if leaf_name(file.path) == ".gitignore" { set_stamp(mut index.stamps, file.path, file.modified) }
+    }
+    for new in added {
+        set_stamp(mut index.stamps, new, stamp_of(join_below(index.root, new)))
+        let inside = collect(index.root, new, 0)
+        for child in inside.folders { set_stamp(mut index.stamps, child.path, child.time) }
+        for file in inside.files {
+            if leaf_name(file.path) == ".gitignore" { set_stamp(mut index.stamps, file.path, file.modified) }
+            files.push(FileEntry { path: file.path.clone(), size: file.size, modified: file.modified })
+        }
+    }
+    sort_files(mut files)
+    index.files = files
+
+    // A folder's time of change alone is not a change of what is listed.
+    if before.files != index.files || before.stamps.len() != index.stamps.len() { return true }
+    for i in 0..index.stamps.len() {
+        if before.stamps[i].path != index.stamps[i].path { return true }
+    }
+    false
+}
+
+/// Whether the folders and ignore files are as they were when the index was made.
+pub fn ProjectIndex.is_fresh(index: ProjectIndex) -> bool needs { std.sys.Fs } {
+    for stamp in index.stamps {
+        if stamp_of(join_below(index.root, stamp.path)) != stamp.time { return false }
+    }
+    true
+}
+
+/// The project folder that owns the indexed entries.
+pub fn ProjectIndex.root(index: ProjectIndex) -> str { index.root.clone() }
+
+/// The full paths of the files, in path order.
+pub fn ProjectIndex.paths(index: ProjectIndex) -> Vec<str> {
+    let paths: Vec<str> = []
+    for file in index.files { paths.push(join_below(index.root, file.path)) }
+    paths
+}
+
+/// What the saved index of `root` looks like now. Reads the saved file and checks it against the
+/// folders; it does not walk the tree.
+pub fn ProjectIndex.info(cache_dir: str, root: str) -> IndexInfo needs { std.sys.Fs } {
+    let path = ProjectIndex.cache_file(cache_dir, root)
+    let info = IndexInfo { path: path.clone(), saved: false, fresh: false, files: 0, total_bytes: 0, saved_bytes: 0, saved_at: .None }
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        info.saved_bytes = stat.len
+        info.saved_at = .Some(stat.modified.ns)
+    } catch { std.sys.IoError { .. } => {} }
+    if ProjectIndex.load(cache_dir, root) is .Some(index) {
+        info.saved = true
+        info.fresh = index.is_fresh()
+        info.files = index.files.len()
+        for file in index.files { info.total_bytes += file.size }
+    }
+    info
+}
+
+/// Walks the project again whatever the saved index says, saves the result and returns it.
+pub fn ProjectIndex.rebuild(cache_dir: str, root: str) -> ProjectIndex needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let index = ProjectIndex.scan(root)
+    index.save(cache_dir)?
+    index
+}
+
+/// Deletes the saved index of `root`. Returns whether there was one.
+pub fn ProjectIndex.remove(cache_dir: str, root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = ProjectIndex.cache_file(cache_dir, root)
+    if !std.sys.Fs.exists(path)? { return false }
+    std.sys.Fs.remove(path)?
+    true
+}
+
+/// Where the index of `root` is kept inside `cache_dir`.
+pub fn ProjectIndex.cache_file(cache_dir: str, root: str) -> str {
+    let name = std.text.fmt_hex_u64(fnv(root), 16)
+    "$cache_dir/$name.idx"
+}
+
+/// A hash that names the same file in every run (FNV-1a).
+@overflow(wrap)
+fn fnv(text: str) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() {
+        hash = (hash ^ text.byte(i).to_u64()) * 0x00000100000001b3
+    }
+    hash
+}
+
+/// Appends a text with its length, so it can be read without delimiters.
+fn put_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+/// Saves the file list and what is needed to reject a stale cache. Written beside the file and moved
+/// over it, so that a crash never leaves half an index, under a name of this call's own.
+pub fn ProjectIndex.save(index: ProjectIndex, cache_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let out = std.bytes.Bytes.with_capacity(64 + index.files.len() * 48)
+    out.push_str(MAGIC)
+    out.push_u32_le(VERSION.to_u32())
+    put_text(mut out, index.root)
+    out.push_u32_le(index.stamps.len().to_u32())
+    for stamp in index.stamps {
+        put_text(mut out, stamp.path)
+        out.push_u64_le(stamp.time.to_u64())
+    }
+    out.push_u32_le(index.files.len().to_u32())
+    for file in index.files {
+        put_text(mut out, file.path)
+        out.push_u64_le(file.size)
+        out.push_u64_le(file.modified.to_u64())
+    }
+    std.sys.Fs.write_atomic(ProjectIndex.cache_file(cache_dir, index.root), out.view_of())?
+}
+
+/// The saved format is short or damaged.
+struct Damaged {}
+
+/// A position in the bytes of a saved index.
+struct Reader { at: u64 }
+
+/// The next `width` bytes as a little-endian number.
+fn Reader.number(mut reader: Reader, data: [u8], width: u64) -> u64 fails { Damaged } {
+    if data.len() - reader.at < width { fail Damaged {} }
+    let value: u64 = 0
+    for i in 0..width {
+        value = value | (data[reader.at + i].to_u64() << (8 * i))
+    }
+    reader.at += width
+    value
+}
+
+/// The next length-prefixed text.
+fn Reader.text(mut reader: Reader, data: [u8]) -> str fails { Damaged } {
+    let length = reader.number(data, 4)?
+    if data.len() - reader.at < length { fail Damaged {} }
+    let text = try { std.text.from_utf8_slice(data[reader.at..reader.at + length])? } catch {
+        std.Malformed { .. } => fail Damaged {}
+    }
+    reader.at += length
+    text
+}
+
+/// Reads the whole saved format.
+fn decode_index(data: [u8], root: str) -> ProjectIndex fails { Damaged } {
+    if data.len() < 4 { fail Damaged {} }
+    for i in 0..4u64 {
+        if data[i] != MAGIC.byte(i) { fail Damaged {} }
+    }
+    let reader = Reader { at: 4 }
+    if reader.number(data, 4)? != VERSION { fail Damaged {} }
+    if reader.text(data)? != root { fail Damaged {} }
+    let stamps: Vec<Stamp> = []
+    let stamp_count = reader.number(data, 4)?
+    for _ in 0..stamp_count {
+        let path = reader.text(data)?
+        let time = reader.number(data, 8)?.to_i64()
+        stamps.push(Stamp { path, time })
+    }
+    let files: Vec<FileEntry> = []
+    let file_count = reader.number(data, 4)?
+    for _ in 0..file_count {
+        let path = reader.text(data)?
+        let size = reader.number(data, 8)?
+        let modified = reader.number(data, 8)?.to_i64()
+        files.push(FileEntry { path, size, modified })
+    }
+    if reader.at != data.len() { fail Damaged {} }
+    ProjectIndex { root: root.clone(), files, stamps }
+}
+
+/// The saved index of `root`; `.None` when there is none, it is damaged, or it belongs to another
+/// version or folder.
+pub fn ProjectIndex.load(cache_dir: str, root: str) -> Option<ProjectIndex> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(ProjectIndex.cache_file(cache_dir, root))? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    try { .Some(decode_index(data.view_of(), root)?) } catch { Damaged {} => .None }
+}

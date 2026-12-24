@@ -757,79 +757,79 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/index/tests/fuzzy.rs` (#13)
 
-- [ ] letters_must_appear_in_order
-- [ ] case_is_ignored
-- [ ] an_empty_query_matches_everything
-- [ ] a_query_longer_than_the_path_does_not_match
-- [ ] the_file_name_beats_a_match_scattered_over_folders
-- [ ] consecutive_letters_and_word_starts_win
-- [ ] a_shorter_path_wins_a_tie
-- [ ] the_limit_cuts_the_list
-- [ ] a_capital_after_a_small_letter_starts_a_word
-- [ ] non_matching_paths_are_left_out
+- [x] letters_must_appear_in_order
+- [x] case_is_ignored
+- [x] an_empty_query_matches_everything
+- [x] a_query_longer_than_the_path_does_not_match
+- [x] the_file_name_beats_a_match_scattered_over_folders
+- [x] consecutive_letters_and_word_starts_win
+- [x] a_shorter_path_wins_a_tie
+- [x] the_limit_cuts_the_list
+- [x] a_capital_after_a_small_letter_starts_a_word
+- [x] non_matching_paths_are_left_out
 
 ## `crates/index/tests/highlight.rs` (#13)
 
-- [ ] the_runs_cover_the_whole_text_newlines_included
-- [ ] dotenv_names_comments_keywords_and_addresses_have_their_roles
-- [ ] a_carriage_return_is_not_part_of_a_value_or_an_address
-- [ ] gitignore_marks_only_a_hash_at_the_start_of_a_line
-- [ ] a_slice_is_cut_at_the_edges_and_still_covers_its_range
-- [ ] an_oversized_text_is_left_plain_instead_of_costing_time
-- [ ] languages_are_found_by_file_name
-- [ ] dockerfile_instructions_stages_and_variables_have_their_roles
-- [ ] a_continued_dockerfile_line_does_not_start_a_new_instruction
-- [ ] a_word_that_only_starts_like_an_instruction_is_plain
-- [ ] dockerfiles_are_found_by_file_name
-- [ ] dockerfile_runs_cover_any_text_even_without_a_final_newline_or_with_carriage_returns
-- [ ] a_gitignore_pattern_marks_wildcards_and_negation_as_keywords_and_names_as_entities
-- [ ] a_dotenv_equals_sign_is_a_keyword_and_a_quoted_value_is_one_string
-- [ ] a_dockerfile_quoted_string_is_a_value
-- [ ] a_gitignore_class_is_a_constant_and_an_escape_is_plain
-- [ ] a_dotenv_value_ends_at_its_closing_quote_or_a_comment_and_the_rest_is_a_comment
+- [x] the_runs_cover_the_whole_text_newlines_included
+- [x] dotenv_names_comments_keywords_and_addresses_have_their_roles
+- [x] a_carriage_return_is_not_part_of_a_value_or_an_address
+- [x] gitignore_marks_only_a_hash_at_the_start_of_a_line
+- [x] a_slice_is_cut_at_the_edges_and_still_covers_its_range
+- [x] an_oversized_text_is_left_plain_instead_of_costing_time
+- [x] languages_are_found_by_file_name
+- [x] dockerfile_instructions_stages_and_variables_have_their_roles
+- [x] a_continued_dockerfile_line_does_not_start_a_new_instruction
+- [x] a_word_that_only_starts_like_an_instruction_is_plain
+- [x] dockerfiles_are_found_by_file_name
+- [x] dockerfile_runs_cover_any_text_even_without_a_final_newline_or_with_carriage_returns
+- [x] a_gitignore_pattern_marks_wildcards_and_negation_as_keywords_and_names_as_entities
+- [x] a_dotenv_equals_sign_is_a_keyword_and_a_quoted_value_is_one_string
+- [x] a_dockerfile_quoted_string_is_a_value
+- [x] a_gitignore_class_is_a_constant_and_an_escape_is_plain
+- [x] a_dotenv_value_ends_at_its_closing_quote_or_a_comment_and_the_rest_is_a_comment
 
 ## `crates/index/tests/packages.rs` (#13)
 
-- [ ] packages_of_every_kind_are_found_by_reading_manifests
-- [ ] ignored_folders_and_broken_manifests_are_skipped_and_same_names_stay_apart
-- [ ] dependencies_between_packages_of_the_repository_are_the_edges
-- [ ] packages_with_the_same_name_in_nested_folders_are_listed_apart
+- [x] packages_of_every_kind_are_found_by_reading_manifests
+- [x] ignored_folders_and_broken_manifests_are_skipped_and_same_names_stay_apart
+- [x] dependencies_between_packages_of_the_repository_are_the_edges
+- [x] packages_with_the_same_name_in_nested_folders_are_listed_apart
 
 ## `crates/index/tests/project_index.rs` (#13)
 
-- [ ] the_index_lists_the_files_the_ignore_rules_let_through
-- [ ] a_saved_index_is_used_again_while_nothing_changed
-- [ ] a_new_or_deleted_file_makes_the_saved_index_stale
-- [ ] a_changed_ignore_file_makes_the_saved_index_stale
-- [ ] a_damaged_or_foreign_saved_index_is_ignored
-- [ ] paths_join_the_project_folder
-- [ ] saving_from_several_threads_at_once_leaves_one_good_index_and_no_stray_files
-- [ ] info_describes_the_saved_index_and_tells_when_it_is_stale
-- [ ] rebuild_walks_again_and_remove_deletes_the_saved_index
+- [x] the_index_lists_the_files_the_ignore_rules_let_through
+- [x] a_saved_index_is_used_again_while_nothing_changed
+- [x] a_new_or_deleted_file_makes_the_saved_index_stale
+- [x] a_changed_ignore_file_makes_the_saved_index_stale
+- [x] a_damaged_or_foreign_saved_index_is_ignored
+- [x] paths_join_the_project_folder
+- ~~saving_from_several_threads_at_once_leaves_one_good_index_and_no_stray_files~~ replaced: repeated saves in one thread; `std.sys.Fs.write_atomic` names each temporary file itself
+- [x] info_describes_the_saved_index_and_tells_when_it_is_stale
+- [x] rebuild_walks_again_and_remove_deletes_the_saved_index
 
 ## `crates/index/tests/scopes.rs` (#13)
 
-- [ ] the_headers_around_a_line_are_found_outermost_first_without_closed_blocks
-- [ ] deep_nesting_keeps_the_outermost_headers
+- [x] the_headers_around_a_line_are_found_outermost_first_without_closed_blocks
+- [x] deep_nesting_keeps_the_outermost_headers
 
 ## `crates/index/tests/snippets.rs` (#13)
 
-- [ ] the_users_snippets_come_first_and_replace_built_in_ones_of_the_same_name
-- [ ] a_body_is_indented_and_its_first_placeholder_is_selected
+- [x] the_users_snippets_come_first_and_replace_built_in_ones_of_the_same_name
+- [x] a_body_is_indented_and_its_first_placeholder_is_selected
 
 ## `crates/index/tests/structured.rs` (#13)
 
-- [ ] a_document_becomes_a_tree_in_order_and_bad_input_says_why
-- [ ] delimited_text_keeps_quoted_fields_and_is_cut_at_the_limits
-- [ ] a_final_quoted_empty_field_is_kept_with_or_without_a_line_break
-- [ ] binary_files_are_told_from_text_and_shown_in_hexadecimal
+- [x] a_document_becomes_a_tree_in_order_and_bad_input_says_why
+- [x] delimited_text_keeps_quoted_fields_and_is_cut_at_the_limits
+- [x] a_final_quoted_empty_field_is_kept_with_or_without_a_line_break
+- [x] binary_files_are_told_from_text_and_shown_in_hexadecimal
 
 ## `crates/index/tests/watch.rs` (#13)
 
-- [ ] edits_renames_and_new_folders_match_a_full_walk
-- [ ] ignored_output_and_git_noise_change_nothing
-- [ ] dropped_events_and_new_ignore_rules_walk_the_whole_tree
-- [ ] events_from_the_system_arrive
+- [x] edits_renames_and_new_folders_match_a_full_walk
+- [x] ignored_output_and_git_noise_change_nothing
+- [x] dropped_events_and_new_ignore_rules_walk_the_whole_tree
+- [x] events_from_the_system_arrive
 
 ## `crates/language/tests/formatter.rs` (#15)
 
@@ -1515,11 +1515,11 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 - [ ] only_exact_marks_are_opened_once
 - [ ] a_message_put_back_is_folded_again
 
-## `crates/ui/tests/project_search.rs` (#28)
+## `crates/ui/tests/project_search.rs` (#28; ported with #13 into `crates/index`)
 
-- [ ] finds_text_with_locations_and_respects_ignore_rules
-- [ ] search_applies_case_word_and_glob_filters_and_counts_each_match
-- [ ] replacement_expands_regex_captures_preserves_line_endings_and_refuses_stale_edits
+- [x] finds_text_with_locations_and_respects_ignore_rules
+- [x] search_applies_case_word_and_glob_filters_and_counts_each_match
+- [x] replacement_expands_regex_captures_preserves_line_endings_and_refuses_stale_edits
 
 ## `crates/ui/tests/project_state.rs` (#27)
 

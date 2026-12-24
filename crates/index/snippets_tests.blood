@@ -1,0 +1,43 @@
+namespace ws.index
+
+/// Whether the list holds a snippet of this name.
+fn has_snippet(found: [Snippet], name: str) -> u64 {
+    let count: u64 = 0
+    for one in found {
+        if one.name == name { count += 1 }
+    }
+    count
+}
+
+test "the users snippets come first and replace built in ones of the same name" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("snippets.json")?
+        assert has_snippet(snippets_for("rust", file)?, "Function") == 1
+        std.sys.write_text(file, r#"{"snippets":[{"language":"rust","name":"Function","body":"mine"},{"language":"go","name":"Other","body":"x"}]}"#)?
+        let found = snippets_for("rust", file)?
+        assert found[0].body == "mine"
+        assert has_snippet(found, "Function") == 1
+        for one in found { assert one.language == "rust" }
+        std.sys.write_text(file, "not json")?
+        let message = try {
+            let _ = snippets_for("rust", file)?
+            ""
+        } catch { SnippetError { message } => message }
+        assert message.contains("not valid")
+        assert snippets_for("cobol", dir.join("missing")?)?.len() == 0
+    }
+}
+
+test "a body is indented and its first placeholder is selected" {
+    let first = expand("fn $${1:name}() {\n\t$$0\n}", "  ", "    ")
+    assert first.text == "fn name() {\n      \n  }"
+    assert first.text[first.start..first.end] == "name"
+    // Without a placeholder the cursor goes to `$$0`, else to the end; other dollars stay.
+    let second = expand("echo $$HOME $$0 $${", "", "\t")
+    assert second.text == "echo $$HOME  $${"
+    assert second.start == 11 && second.end == 11
+    let third = expand("é", "", "")
+    assert third.start == 2 && third.end == 2
+}

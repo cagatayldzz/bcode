@@ -1,0 +1,181 @@
+namespace ws.index
+
+/// Texts longer than this are not classified: they are not configuration files.
+pub const MAX_HIGHLIGHT_BYTES: u64 = 1048576
+
+/// A language `Highlights` can be computed for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Language {
+    /// `KEY=value` lines and `#` comments.
+    Dotenv
+    /// Patterns, with `#` at the start of a line for a comment.
+    Gitignore
+    /// Instructions, variables and `#` comments; a line ending in `\` continues on the next one.
+    Dockerfile
+    /// Timestamped application output and severity markers.
+    Log
+}
+
+/// The language of a known line-based file name or extension.
+pub fn Language.for_file_name(name: str) -> Option<Language> {
+    let lower = std.text.ascii_lower_str(name)
+    if name == ".gitignore" {
+        .Some(.Gitignore)
+    } else if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
+        .Some(.Dotenv)
+    } else if lower == "dockerfile" || lower == "containerfile" || lower.starts_with("dockerfile.") || lower.ends_with(".dockerfile") {
+        .Some(.Dockerfile)
+    } else if lower.ends_with(".log") {
+        .Some(.Log)
+    } else {
+        .None
+    }
+}
+
+/// The name the editor knows the language by.
+pub fn Language.name(language: Language) -> str {
+    match language {
+        .Dotenv => "dotenv"
+        .Gitignore => "gitignore"
+        .Dockerfile => "dockerfile"
+        .Log => "log"
+    }
+}
+
+/// The line-based language of an editor language name.
+pub fn Language.from_name(name: str) -> Option<Language> {
+    match name {
+        "dotenv" => .Some(.Dotenv)
+        "gitignore" => .Some(.Gitignore)
+        "dockerfile" => .Some(.Dockerfile)
+        "log" => .Some(.Log)
+        _ => .None
+    }
+}
+
+/// What a run of text is, which the interface turns into a color.
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    Comment
+    /// The name before the `=` of a setting.
+    Name
+    /// `export`.
+    Keyword
+    /// A web address (underlined).
+    Link
+    /// A web address in a comment: the comment's color, underlined.
+    CommentLink
+    /// A Dockerfile instruction and the `AS` of a build stage.
+    Instruction
+    /// `$$NAME` or `$${NAME}`.
+    Variable
+    /// The value of a setting and a quoted string of a Dockerfile.
+    Value
+    /// A file or folder name of a `.gitignore` pattern.
+    Entity
+    /// The characters of a `[...]` class of a `.gitignore` pattern.
+    Constant
+    /// An error or fatal severity marker in a log.
+    Error
+    /// Text with no role.
+    Plain
+}
+
+/// A stretch of the text, as byte offsets, and what it is.
+@derive(Copy, std.Eq, std.Show)
+pub struct Run {
+    pub start: u64
+    pub end: u64
+    pub role: Role
+}
+
+/// The runs of one text: ordered, not overlapping, with no gap from byte 0 to the end of the text.
+pub struct Highlights {
+    /// The ordered runs of the whole text.
+    pub runs: Vec<Run>
+    length: u64
+}
+
+/// Collects styled spans in text order and fills the plain text between them.
+struct Builder {
+    runs: Vec<Run>
+    end: u64
+}
+
+/// Appends a role range and covers any text before it with the plain style.
+fn Builder.push(mut builder: Builder, start: u64, end: u64, role: Role) {
+    if start >= end || start < builder.end { return }
+    builder.plain_until(start)
+    builder.end = end
+    builder.runs.push(Run { start, end, role })
+}
+
+/// Extends plain coverage up to an offset.
+fn Builder.plain_until(mut builder: Builder, offset: u64) {
+    if offset <= builder.end { return }
+    let count = builder.runs.len()
+    if count > 0 && builder.runs[count - 1].role == .Plain {
+        builder.runs[count - 1].end = offset
+    } else {
+        builder.runs.push(Run { start: builder.end, end: offset, role: .Plain })
+    }
+    builder.end = offset
+}
+
+/// Classifies `text`. A text over `MAX_HIGHLIGHT_BYTES` is left plain.
+pub fn Highlights.compute(language: Language, text: str) -> Highlights {
+    let builder = Builder { runs: [], end: 0 }
+    if text.len() <= MAX_HIGHLIGHT_BYTES {
+        let tokens: Option<regex.Matcher> = if language == .Log { log_tokens() } else { .None }
+        let offset: u64 = 0
+        let continued = false
+        while offset < text.len() {
+            let next = try { text.find_from("\n", offset)? + 1 } catch { NotFound {} => text.len() }
+            let end = next
+            while end > offset && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) { end -= 1 }
+            let line = text[offset..end].clone()
+            match language {
+                .Dotenv => dotenv_line(line, offset, mut builder)
+                .Gitignore => gitignore_line(line, offset, mut builder)
+                .Dockerfile => { continued = dockerfile_line(line, offset, continued, mut builder) }
+                .Log => {
+                    if tokens is .Some(matcher) { log_line(matcher, line, offset, mut builder) }
+                }
+            }
+            offset = next
+        }
+    }
+    builder.plain_until(text.len())
+    let Builder { runs, .. } = move builder
+    Highlights { runs, length: text.len() }
+}
+
+/// The length of the text these were computed for.
+pub fn Highlights.text_len(highlights: Highlights) -> u64 { highlights.length }
+
+/// The runs inside `start..end`, cut at its edges. They cover the range completely; a part beyond
+/// the end of the text is plain. Finding the first run is a binary search, so drawing a screenful
+/// costs the same in a long file.
+pub fn Highlights.slice(highlights: Highlights, start: u64, end: u64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let low: u64 = 0
+    let high = highlights.runs.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if highlights.runs[middle].end <= start { low = middle + 1 } else { high = middle }
+    }
+    let cursor = start
+    for i in low..highlights.runs.len() {
+        let run = highlights.runs[i]
+        if run.start >= end { break }
+        let from = std.num.max(run.start, cursor)
+        let to = std.num.min(run.end, end)
+        if from > cursor { out.push(Run { start: cursor, end: from, role: .Plain }) }
+        if from < to {
+            out.push(Run { start: from, end: to, role: run.role })
+            cursor = to
+        }
+    }
+    if cursor < end { out.push(Run { start: cursor, end, role: .Plain }) }
+    out
+}

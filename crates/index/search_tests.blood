@@ -1,0 +1,59 @@
+namespace ws.index
+
+test "finds text with locations and respects ignore rules" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_file(root, ".gitignore", "ignored.txt\n")?
+        write_file(root, "source.rs", "first\n😀 Café NEEDLE here\n")?
+        write_file(root, "ignored.txt", "needle")?
+        std.sys.Fs.write("$root/binary", std.bytes.of_str("needle\0binary"))?
+        let results = search(root, SearchOptions { query: "needle" }, { => false }, .None)?
+        assert results.matches.len() == 1
+        assert results.matches[0].path == "$root/source.rs"
+        assert results.matches[0].line == 1 && results.matches[0].column == 8 && results.matches[0].end_column == 14
+        assert results.matches[0].preview == "😀 Café NEEDLE here"
+        assert results.matches[0].preview[results.matches[0].highlight_start..results.matches[0].highlight_end] == "NEEDLE"
+    }
+}
+
+test "search applies case word and glob filters and counts each match" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_file(root, "src/main.rs", "export EXPORT exports export\n")?
+        write_file(root, "src/generated.rs", "export\n")?
+        write_file(root, "readme.txt", "export\n")?
+        let options = SearchOptions { query: "export", case_sensitive: true, whole_word: true, include: "src/**", exclude: "*.generated.rs, generated.rs" }
+        let results = search(root, options, { => false }, .None)?
+        assert results.occurrences == 2 && results.files == 1
+        assert results.matches.len() == 2
+        assert results.matches[0].column == 0 && results.matches[1].column == 22
+    }
+}
+
+test "replacement expands regex captures preserves line endings and refuses stale edits" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let file = "$root/code.txt"
+        std.sys.write_text(file, "name: Ada\r\nname: Grace\r\n")?
+        let options = SearchOptions { query: "name: (\\w+)", regex: true }
+        let plan = replacement_plan(root, options, "$$1", false, .None)?
+        assert plan.len() == 1
+        assert plan[0].path == file
+        assert plan[0].updated == "Ada\r\nGrace\r\n"
+        apply_replacement(root, plan[0])?
+        assert std.sys.Fs.read_text(file)? == "Ada\r\nGrace\r\n"
+        std.sys.write_text(file, "External change\n")?
+        let refused = try {
+            apply_replacement(root, plan[0])?
+            false
+        } catch { SearchError { .. } => true }
+        assert refused
+        assert std.sys.Fs.read_text(file)? == "External change\n"
+    }
+}

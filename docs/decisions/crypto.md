@@ -37,3 +37,6 @@ checksum list. Reading the rest of the archive (manifest, hashes, other sections
   `allow_ffi: true`; nothing gets a wildcard grant.
 - Vendored code is unmodified, pinned by release and hash.
 - A change to a shim needs a test from the Blood side.
+- `ws.index` declares an empty symbol list and has no native code. Blood lets only such a package provide
+  `std.os.Libc`, which the file watcher's `drain` needs. It names `walk` and `watch`, Blood's own packages, with
+  `allow_ffi: true`.

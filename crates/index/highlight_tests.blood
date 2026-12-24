@@ -1,0 +1,229 @@
+namespace ws.index
+
+/// An environment file that has every kind of line.
+const ENV: str = "# a comment\nNEXT_PUBLIC_TOKEN=abc/def+ghi==\nexport MODE=production\n\n  ## Endpoint: https://test.example.cloud\nURL=https://www.example.com/path\n# OLD_KEY=https://old.example.com\r\nLAST=1"
+
+/// A Dockerfile with stages, continuations, quotes and variables.
+const DOCKERFILE: str = "# syntax=docker/dockerfile:1\nARG BUN_IMAGE=oven/bun:1.4.4-alpine\n\nFROM $${BUN_IMAGE} AS base\nWORKDIR /app\nENV NEXT_TELEMETRY_DISABLED=1\n\nfrom base as builder\nCOPY --from=builder /app/public ./public\nENV NODE_ENV=production \\\n    NEXT_TELEMETRY_DISABLED=1 \\\n    # a comment inside\n    PORT=3000 HOME=$$HOME_DIR\nONBUILD RUN echo \"$$USER\" \\$$ESCAPED\nCMD [\"bun\", \"server.js\"]"
+
+/// Whether the runs are contiguous, not empty and reach from `start` to `end`.
+fn covers(runs: [Run], start: u64, end: u64) -> bool {
+    let cursor = start
+    for run in runs {
+        if run.start != cursor || run.end <= run.start { return false }
+        cursor = run.end
+    }
+    cursor == end
+}
+
+/// The run that holds the first byte of `needle`.
+fn run_at(runs: [Run], text: str, needle: str) -> Run {
+    let offset = text.find(needle) ?? text.len()
+    for run in runs {
+        if run.start <= offset && offset < run.end { return run }
+    }
+    Run { start: 0, end: 0, role: .Plain }
+}
+
+/// The role at the first byte of `needle`.
+fn role_at(highlights: Highlights, text: str, needle: str) -> Role {
+    run_at(highlights.runs, text, needle).role
+}
+
+/// The text of the run at the first byte of `needle`.
+fn text_of(highlights: Highlights, text: str, needle: str) -> str {
+    let run = run_at(highlights.runs, text, needle)
+    text[run.start..run.end].clone()
+}
+
+test "the runs cover the whole text newlines included" {
+    let long = ""
+    for _ in 0..5000u64 { long.push("x") }
+    for text in [ENV.clone(), "", "\n", "\n\n", "KEY=1\n", long, "# only a comment"] {
+        let highlights = Highlights.compute(.Dotenv, text)
+        assert highlights.text_len() == text.len()
+        assert covers(highlights.runs, 0, text.len())
+        assert covers(Highlights.compute(.Gitignore, text).runs, 0, text.len())
+    }
+}
+
+test "dotenv names comments keywords and addresses have their roles" {
+    let h = Highlights.compute(.Dotenv, ENV)
+    assert role_at(h, ENV, "# a comment") == .Comment
+    assert role_at(h, ENV, "# OLD_KEY") == .Comment
+    assert text_of(h, ENV, "NEXT_PUBLIC_TOKEN") == "NEXT_PUBLIC_TOKEN"
+    assert role_at(h, ENV, "NEXT_PUBLIC_TOKEN") == .Name
+    assert role_at(h, ENV, "abc/def+ghi==") == .Value
+    assert role_at(h, ENV, "export") == .Keyword
+    assert role_at(h, ENV, "MODE") == .Name
+    assert role_at(h, ENV, "LAST") == .Name
+    assert role_at(h, ENV, "https://www.example.com") == .Link
+    assert text_of(h, ENV, "https://www.example.com") == "https://www.example.com/path"
+    assert role_at(h, ENV, "https://old.example.com") == .CommentLink
+    assert role_at(h, ENV, "https://test.example.cloud") == .CommentLink
+    assert text_of(h, ENV, "https://test.example.cloud") == "https://test.example.cloud"
+}
+
+test "a carriage return is not part of a value or an address" {
+    let text = "A=https://a.example\r\nB=2\r\n"
+    assert text_of(Highlights.compute(.Dotenv, text), text, "https://a.example") == "https://a.example"
+}
+
+test "gitignore marks only a hash at the start of a line" {
+    let text = "# header\n/build\nfile#not-a-comment\n  # indented is a pattern\n"
+    let h = Highlights.compute(.Gitignore, text)
+    assert role_at(h, text, "# header") == .Comment
+    assert role_at(h, text, "/build") == .Plain
+    assert role_at(h, text, "build") == .Entity
+    assert role_at(h, text, "#not-a-comment") == .Entity
+    assert role_at(h, text, "# indented") == .Entity
+}
+
+test "a slice is cut at the edges and still covers its range" {
+    let h = Highlights.compute(.Dotenv, ENV)
+    let start = ENV.find("URL=") ?? 0
+    for range in [(0u64, ENV.len()), (start, start + 3), (0u64, 5u64), (3u64, ENV.len() - 4), (start + 1, start + 2), (ENV.len(), ENV.len())] {
+        let runs = h.slice(range.0, range.1)
+        if range.0 == range.1 {
+            assert runs.len() == 0
+        } else {
+            assert covers(runs, range.0, range.1)
+        }
+    }
+    let past = h.slice(ENV.len() - 2, ENV.len() + 10)
+    assert past[past.len() - 1].end == ENV.len() + 10
+}
+
+test "an oversized text is left plain instead of costing time" {
+    let text = ""
+    for _ in 0..MAX_HIGHLIGHT_BYTES / 10 + 10 { text.push("KEY=value\n") }
+    let h = Highlights.compute(.Dotenv, text)
+    assert h.runs.len() == 1
+    assert h.runs[0] == Run { start: 0, end: text.len(), role: .Plain }
+}
+
+test "languages are found by file name" {
+    assert Language.for_file_name(".gitignore") == .Some(.Gitignore)
+    for name in [".env", ".env.local", ".env.production", "production.env"] {
+        assert Language.for_file_name(name) == .Some(.Dotenv)
+    }
+    for name in ["env", "main.rs", ".environment", "envfile", ".gitignore.bak"] {
+        assert Language.for_file_name(name) == .None
+    }
+    assert Language.from_name(Language.name(.Dotenv)) == .Some(.Dotenv)
+}
+
+test "dockerfile instructions stages and variables have their roles" {
+    let h = Highlights.compute(.Dockerfile, DOCKERFILE)
+    assert covers(h.runs, 0, DOCKERFILE.len())
+    assert role_at(h, DOCKERFILE, "# syntax") == .Comment
+    for pair in [("ARG", "ARG"), ("FROM $${", "FROM"), ("WORKDIR", "WORKDIR"), ("ENV NEXT", "ENV"), ("COPY", "COPY"), ("CMD", "CMD"), ("ONBUILD", "ONBUILD"), ("RUN echo", "RUN")] {
+        assert role_at(h, DOCKERFILE, pair.0) == .Instruction
+        assert text_of(h, DOCKERFILE, pair.0) == pair.1
+    }
+    assert role_at(h, DOCKERFILE, "from base") == .Instruction
+    assert role_at(h, DOCKERFILE, "AS base") == .Instruction
+    assert role_at(h, DOCKERFILE, "as builder") == .Instruction
+    assert text_of(h, DOCKERFILE, "$${BUN_IMAGE}") == "$${BUN_IMAGE}"
+    assert role_at(h, DOCKERFILE, "$${BUN_IMAGE}") == .Variable
+    assert text_of(h, DOCKERFILE, "$$HOME_DIR") == "$$HOME_DIR"
+    assert role_at(h, DOCKERFILE, "$$USER") == .Value
+    assert role_at(h, DOCKERFILE, "$$ESCAPED") == .Plain
+    assert role_at(h, DOCKERFILE, "--from=builder") == .Plain
+    assert role_at(h, DOCKERFILE, "oven/bun") == .Plain
+    assert role_at(h, DOCKERFILE, "base\nWORKDIR") == .Plain
+}
+
+test "a continued dockerfile line does not start a new instruction" {
+    let text = "ENV A=1 \\\n    RUN=2 \\\n    # note\n    COPY=3\nRUN ls\n"
+    let h = Highlights.compute(.Dockerfile, text)
+    assert role_at(h, text, "ENV") == .Instruction
+    assert role_at(h, text, "RUN=2") == .Plain
+    assert role_at(h, text, "COPY=3") == .Plain
+    assert role_at(h, text, "# note") == .Comment
+    assert role_at(h, text, "RUN ls") == .Instruction
+}
+
+test "a word that only starts like an instruction is plain" {
+    let text = "RUNNER x\nFROMAGE y\nCOPYRIGHT\n"
+    let h = Highlights.compute(.Dockerfile, text)
+    assert h.runs.len() == 1
+    assert h.runs[0] == Run { start: 0, end: text.len(), role: .Plain }
+}
+
+test "dockerfiles are found by file name" {
+    for name in ["Dockerfile", "dockerfile", "Dockerfile.dev", "Dockerfile.prod", "web.Dockerfile", "Containerfile"] {
+        assert Language.for_file_name(name) == .Some(.Dockerfile)
+    }
+    for name in ["docker-compose.yml", ".dockerignore", "Dockerfiles", "dockerfile-notes.md", "my-Dockerfile"] {
+        assert Language.for_file_name(name) == .None
+    }
+    assert Language.from_name(Language.name(.Dockerfile)) == .Some(.Dockerfile)
+}
+
+test "dockerfile runs cover any text even without a final newline or with carriage returns" {
+    for text in ["", "FROM x", "FROM x\r\nRUN y \\\r\n  z\r\n", "\\", "$$", "$${", "$${A", "$$$$A", "FROM \\\n"] {
+        assert covers(Highlights.compute(.Dockerfile, text).runs, 0, text.len())
+    }
+}
+
+test "a gitignore pattern marks wildcards and negation as keywords and names as entities" {
+    let text = "!keep.log\n*.log\nnode_modules/\n"
+    let h = Highlights.compute(.Gitignore, text)
+    assert role_at(h, text, "!keep") == .Keyword
+    assert role_at(h, text, "keep.log") == .Entity
+    assert role_at(h, text, "*.log") == .Keyword
+    assert role_at(h, text, ".log\nnode") == .Entity
+    assert role_at(h, text, "node_modules") == .Entity
+}
+
+test "a dotenv equals sign is a keyword and a quoted value is one string" {
+    let text = "DATABASE_URL=\"postgres://user:pass@localhost:5432/db\"\n"
+    let h = Highlights.compute(.Dotenv, text)
+    assert role_at(h, text, "=\"") == .Keyword
+    assert role_at(h, text, "\"postgres") == .Value
+    assert role_at(h, text, "5432") == .Value
+}
+
+test "a dockerfile quoted string is a value" {
+    let text = "CMD [\"node\", 'dist/index.js']\nRUN echo \"unclosed\n"
+    let h = Highlights.compute(.Dockerfile, text)
+    assert text_of(h, text, "\"node\"") == "\"node\""
+    assert role_at(h, text, "\"node\"") == .Value
+    assert role_at(h, text, "'dist") == .Value
+    assert role_at(h, text, "\"unclosed") == .Plain
+}
+
+test "a gitignore class is a constant and an escape is plain" {
+    let text = "[Tt]humbs.db\n\\#not-a-comment\ndir/**/x\n"
+    let h = Highlights.compute(.Gitignore, text)
+    assert role_at(h, text, "Tt") == .Constant
+    assert text_of(h, text, "Tt") == "Tt"
+    assert role_at(h, text, "[Tt") == .Plain
+    assert role_at(h, text, "humbs") == .Entity
+    assert role_at(h, text, "\\#") == .Plain
+    assert role_at(h, text, "#not") == .Plain
+    assert role_at(h, text, "not-a-comment") == .Entity
+    assert role_at(h, text, "**") == .Keyword
+    assert covers(h.runs, 0, text.len())
+}
+
+test "a dotenv value ends at its closing quote or a comment and the rest is a comment" {
+    let text = "A=1 # trailing\nB=\"x # kept\" # after quote\nC='y'\nD=https://e.com/#anchor\n"
+    let h = Highlights.compute(.Dotenv, text)
+    assert role_at(h, text, "1 #") == .Value
+    assert role_at(h, text, "# trailing") == .Comment
+    assert role_at(h, text, "# kept") == .Value
+    assert role_at(h, text, "# after quote") == .Comment
+    assert role_at(h, text, "'y'") == .Value
+    assert text_of(h, text, "https://e.com/#anchor") == "https://e.com/#anchor"
+}
+
+test "log severity markers and timestamps have their roles" {
+    let text = "2026-01-02T03:04:05Z ERROR request failed\n[warn] slow\n"
+    let h = Highlights.compute(.Log, text)
+    assert role_at(h, text, "2026") == .Comment
+    assert role_at(h, text, "ERROR") == .Error
+    assert role_at(h, text, "[warn]") == .Name
+    assert covers(h.runs, 0, text.len())
+}
