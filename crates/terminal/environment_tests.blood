@@ -1,0 +1,48 @@
+namespace ws.terminal
+
+/// A program with arguments, as the app starts an agent.
+fn agent() -> Launch {
+    Launch { program: "/usr/local/bin/agent", arguments: ["--flag", "value"] }
+}
+
+test "credentials are told from ordinary variables" {
+    for name in ["GITHUB_TOKEN", "npm_config_token", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE", "SSH_AUTH_SOCK", "EXAMPLE_API_KEY", "DB_PASSWORD", "GOOGLE_APPLICATION_CREDENTIALS", "KUBECONFIG"] {
+        assert ws.activity.is_credential_name(name)
+    }
+    for name in ["PATH", "HOME", "SHELL", "LANG", "EDITOR", "AWS_REGION", "AWS_DEFAULT_REGION", "TERM"] {
+        assert !ws.activity.is_credential_name(name)
+    }
+}
+
+test "an agent starts without the credentials it inherits" {
+    let launch = without_credentials(agent(), ["PATH", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"], [], [])
+    assert launch.program == "/usr/bin/env"
+    assert std.text.join(launch.arguments, " ") == "-u AWS_SECRET_ACCESS_KEY -u GITHUB_TOKEN /usr/local/bin/agent --flag value"
+}
+
+test "listed and granted variables stay" {
+    let launch = without_credentials(agent(), ["EXAMPLE_API_KEY", "GITHUB_TOKEN", "DEPLOY_TOKEN"], ["example_api_key"], ["DEPLOY_TOKEN"])
+    assert std.text.join(launch.arguments, " ") == "-u GITHUB_TOKEN /usr/local/bin/agent --flag value"
+}
+
+test "nothing changes without credentials or with an ambiguous program" {
+    let plain = without_credentials(agent(), ["PATH", "HOME"], [], [])
+    assert plain.program == agent().program && plain.arguments == agent().arguments
+    let odd = without_credentials(Launch { program: "A=b" }, ["GITHUB_TOKEN"], [], [])
+    assert odd.program == "A=b" && odd.arguments.len() == 0
+}
+
+test "a real process does not see the removed credential" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let script = Launch { program: "/bin/sh", arguments: ["-c", "printf '%s|%s' \"$${EXAMPLE_ACCESS_TOKEN-unset}\" \"$${EXAMPLE_PLAIN-unset}\""] }
+        let launch = without_credentials(script, ["EXAMPLE_ACCESS_TOKEN", "EXAMPLE_PLAIN"], [], [])
+        let arguments: Vec<str> = []
+        for argument in launch.arguments { arguments.push(argument.clone()) }
+        let output = ws.process.run(ws.process.Invocation {
+            program: launch.program.clone(),
+            arguments: move arguments,
+            environment: [ws.process.Variable { name: "EXAMPLE_ACCESS_TOKEN", value: "secret" }, ws.process.Variable { name: "EXAMPLE_PLAIN", value: "visible" }],
+        })?
+        assert output.stdout == "unset|visible"
+    }
+}

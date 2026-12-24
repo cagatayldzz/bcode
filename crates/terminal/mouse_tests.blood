@@ -1,0 +1,29 @@
+namespace ws.terminal
+
+/// An event without modifiers.
+fn event(button: MouseButton, action: MouseAction, column: u64, line: u64) -> MouseEvent {
+    MouseEvent { button, action, column, line }
+}
+
+test "SGR reports use one-based cells and tell press from release" {
+    assert encode_mouse(event(.Left, .Press, 4, 2), true) == .Some(text_bytes("\x1b[<0;5;3M"))
+    assert encode_mouse(event(.Left, .Release, 4, 2), true) == .Some(text_bytes("\x1b[<0;5;3m"))
+    assert encode_mouse(event(.Right, .Press, 0, 0), true) == .Some(text_bytes("\x1b[<2;1;1M"))
+}
+
+test "SGR reports wheel, motion and modifiers" {
+    assert encode_mouse(event(.WheelUp, .Press, 0, 0), true) == .Some(text_bytes("\x1b[<64;1;1M"))
+    assert encode_mouse(event(.WheelDown, .Press, 0, 0), true) == .Some(text_bytes("\x1b[<65;1;1M"))
+    assert encode_mouse(event(.Left, .Drag, 1, 1), true) == .Some(text_bytes("\x1b[<32;2;2M"))
+    assert encode_mouse(event(.None, .Move, 1, 1), true) == .Some(text_bytes("\x1b[<35;2;2M"))
+    let shifted = MouseEvent { button: .Left, action: .Press, column: 0, line: 0, modifiers: Modifiers { shift: true, control: true } }
+    assert encode_mouse(shifted, true) == .Some(text_bytes("\x1b[<20;1;1M"))
+}
+
+test "legacy reports are offset by 32 and stop at the coordinate limit" {
+    assert encode_mouse(event(.Left, .Press, 4, 2), false) == .Some([27u8, 91u8, 77u8, 32u8, 37u8, 35u8])
+    assert encode_mouse(event(.Right, .Release, 4, 2), false) == .Some([27u8, 91u8, 77u8, 35u8, 37u8, 35u8])
+    let .Some(last) = encode_mouse(event(.Left, .Press, 222, 0), false) else { std.test.fail_msg("no report"); return }
+    assert last[4] == 255u8
+    assert encode_mouse(event(.Left, .Press, 223, 0), false) == .None
+}

@@ -1,0 +1,79 @@
+/// Reads clipboard requests (OSC 52) from the program's output, which the emulator does not report.
+namespace ws.terminal
+
+/// The longest request that is kept; a longer one is dropped.
+const MAX_CLIPBOARD_BYTES: u64 = 4194304
+
+/// Where the scan is inside an escape sequence.
+@derive(Copy, Eq)
+enum ScanState {
+    Ground
+    Escape
+    Body
+    /// An escape inside the body, which ends it when a backslash follows.
+    BodyEscape
+}
+
+/// Collects the body of one operating system command across reads.
+struct ClipboardScan {
+    state: ScanState = .Ground
+    body: std.bytes.Bytes
+}
+
+/// An idle scan.
+fn ClipboardScan.new() -> ClipboardScan {
+    ClipboardScan { body: std.bytes.Bytes.new() }
+}
+
+/// Follows one byte of output; a finished request adds its text to `found`.
+fn ClipboardScan.step(mut scan: ClipboardScan, byte: u8, mut found: Vec<str>) {
+    match scan.state {
+        .Ground => { if byte == 27u8 { scan.state = .Escape } }
+        .Escape => {
+            // `ESC ]` starts an operating system command.
+            if byte == 93u8 {
+                scan.body.clear()
+                scan.state = .Body
+            } else if byte != 27u8 {
+                scan.state = .Ground
+            }
+        }
+        .Body => {
+            if byte == 7u8 {
+                scan.finish(mut found)
+            } else if byte == 27u8 {
+                scan.state = .BodyEscape
+            } else if byte == 24u8 || byte == 26u8 || scan.body.len() >= MAX_CLIPBOARD_BYTES {
+                // Cancelled, or too long.
+                scan.state = .Ground
+            } else {
+                scan.body.push_byte(byte)
+            }
+        }
+        .BodyEscape => {
+            if byte == 92u8 {
+                scan.finish(mut found)
+            } else {
+                scan.state = .Ground
+                scan.step(byte, mut found)
+            }
+        }
+    }
+}
+
+/// Decodes a finished command when it stores text on the clipboard: `52;<targets>;<base64>`.
+fn ClipboardScan.finish(mut scan: ClipboardScan, mut found: Vec<str>) {
+    scan.state = .Ground
+    let text = std.text.from_utf8_lossy(scan.body.view_of())
+    scan.body.clear()
+    let parts = std.text.split(text, ";")
+    // A `?` asks to read the clipboard, which is never answered.
+    if parts.len() != 3 || parts[0] != "52" || parts[2] == "?" { return }
+    let decoded: Option<str> = try {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]).view_of(), std.enc.Base64.Standard)?
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if decoded is .Some(value) { found.push(value.clone()) }
+}

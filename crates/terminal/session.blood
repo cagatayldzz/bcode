@@ -1,0 +1,782 @@
+/// Owns the PTY, the terminal emulator and the child process, and reports what happens in them.
+namespace ws.terminal
+
+/// The history a session keeps when nothing else is asked for.
+pub const DEFAULT_SCROLLBACK: u64 = 10000
+
+/// The most history a session keeps: every line costs memory for as long as the session lives.
+pub const MAX_SCROLLBACK: u64 = 100000
+
+/// History the emulator keeps beyond the limit, so that its own page rounding never leaves less.
+const SCROLLBACK_SPARE: u64 = 1024
+
+/// The version of the app, as programs in the terminal are told it.
+const TERM_PROGRAM_VERSION: str = "0.1.0"
+
+/// The most output one `pump` takes, so that a flood does not starve its caller.
+const READ_BUDGET: u64 = 1048576
+
+/// The most output that is still read after the program ended.
+const DRAIN_BUDGET: u64 = 16777216
+
+/// How long the last output of an ended program is waited for, in nanoseconds.
+const DRAIN_WAIT_NS: u64 = 10000000
+
+/// The longest wait while there is input the program has not taken yet, in nanoseconds.
+const INPUT_WAIT_NS: u64 = 5000000
+
+/// The most bytes given to the emulator between two looks at its notifications.
+const FEED_CHUNK: u64 = 4096
+
+/// How long a screen update may be held back for a program that is drawing a frame.
+const SYNC_LIMIT_NS: u64 = 150000000
+
+/// How long a directory refresh waits for more requests, in nanoseconds.
+const DIRECTORY_DELAY_NS: u64 = 300000000
+
+/// How long a question to the system about a shell may take; the answer is only a convenience.
+const PROBE_NS: u64 = 2000000000
+
+/// One environment variable given to the shell.
+pub struct Variable { name: str, value: str }
+
+/// What a session tells its owner.
+@derive(Eq, Show)
+pub enum SessionEvent {
+    /// The screen changed.
+    Wakeup
+    /// The program rang the terminal bell.
+    Bell
+    /// The program set a window title.
+    Title(str)
+    /// The shell's working directory, after a refresh was asked for.
+    Directory(str)
+    /// The program asked to put text on the clipboard (OSC 52).
+    ClipboardStore(str)
+    /// The program ended, with its exit code (128 plus the signal when one ended it).
+    Exit(Option<i32>)
+}
+
+/// How to start a session.
+pub struct SessionOptions {
+    /// A program and its arguments; `.None` starts the user's login shell.
+    program: Option<Launch> = .None
+    /// Empty keeps the caller's own directory.
+    working_directory: str = ""
+    /// The initial colors used to answer terminal color queries.
+    palette: Option<Palette> = .None
+    /// Variables added to the shell's environment, such as the user's secrets.
+    environment: Vec<Variable> = []
+    /// How many lines of history to keep; `.None` keeps `DEFAULT_SCROLLBACK`. Never more than
+    /// `MAX_SCROLLBACK`.
+    scrollback: Option<u64> = .None
+    /// The folder `install_shell_integration` filled; empty leaves the shell as it is.
+    integration: str = ""
+}
+
+/// Terminal modes that change how input is encoded.
+@derive(Copy, Eq, Show)
+pub struct Modes {
+    app_cursor: bool
+    bracketed_paste: bool
+    /// The program wants button presses and releases.
+    mouse_click: bool
+    /// The program also wants motion while a button is held.
+    mouse_drag: bool
+    /// The program also wants motion with no button held.
+    mouse_motion: bool
+    /// Mouse reports use the SGR encoding.
+    sgr_mouse: bool
+    /// The program runs on the alternate screen (a pager or editor), which has no history.
+    alt_screen: bool
+    /// The wheel is sent as arrow keys on the alternate screen when the mouse is not reported.
+    alternate_scroll: bool
+    /// The program wants to know when the terminal gains or loses focus.
+    focus_reporting: bool
+}
+
+/// Whether the program asked to receive mouse events.
+pub fn Modes.mouse_reporting(m: Modes) -> bool {
+    m.mouse_click || m.mouse_drag || m.mouse_motion
+}
+
+/// Where the viewport is in the history and how large it is, for selections.
+@derive(Copy, Eq, Show)
+pub struct Viewport { top: u64, columns: u64, rows: u64 }
+
+/// A position in the history and screen: a row counted from the oldest line, and a column.
+@derive(Copy, Eq, Show)
+pub struct Position { row: u64, column: u64 }
+
+/// What the title of the foreground program said about its work.
+@derive(Copy)
+struct Activity { group: u32, working: bool }
+
+/// A running program attached to a pseudo-terminal. Its owner calls `pump` to move output to the
+/// screen and `close` when done.
+pub linear struct Session {
+    pty: pty.Pty
+    term: vt.Terminal
+    /// The most history lines shown.
+    limit: u64
+    /// Lines scrolled back from the bottom.
+    offset: u64 = 0
+    /// Lines that ever entered the history, to keep a scrolled view in place.
+    pushed: u64 = 0
+    /// What the shell integration reported.
+    log: CommandLog
+    /// The values given to the shell, removed from exported output.
+    secrets: Vec<str>
+    child: u32
+    activity: Option<Activity> = .None
+    timer: std.time.Timer
+    /// Input the program has not taken yet, and how much of it is sent.
+    input: std.bytes.Bytes
+    sent: u64 = 0
+    eof: bool = false
+    exited: bool = false
+    /// The screen changed and the owner was not told yet.
+    unshown: bool = false
+    sync_since: Option<u64> = .None
+    directory_due: Option<u64> = .None
+    clipboard: ClipboardScan
+}
+
+/// The variables every shell starts with.
+fn child_environment() -> Vec<Variable> needs { std.sys.Env } {
+    let variables: Vec<Variable> = [
+        // Do not advertise the terminal that launched the app to child programs.
+        Variable { name: "TERM_PROGRAM", value: ws.product.NAME.clone() },
+        Variable { name: "TERM_PROGRAM_VERSION", value: TERM_PROGRAM_VERSION.clone() },
+        Variable { name: "TERM", value: "xterm-256color" },
+        Variable { name: "COLORTERM", value: "truecolor" },
+    ]
+    // Apps started from Finder have no locale, which leaves shells unable to type or show non-ASCII text.
+    let has_locale = false
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) && value.len() > 0 { has_locale = true }
+    }
+    if !has_locale { variables.push(Variable { name: "LANG", value: "en_US.UTF-8" }) }
+    variables
+}
+
+/// Starts the program in a terminal of `columns` by `lines` cells.
+pub fn Session.spawn(options: SessionOptions, columns: u64, lines: u64) -> Session needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let width = std.num.max(columns, 2)
+    let height = std.num.max(lines, 1)
+    let program = ""
+    let arguments: Vec<str> = []
+    if options.program is .Some(launch) {
+        program = launch.program.clone()
+        for argument in launch.arguments { arguments.push(argument.clone()) }
+    } else {
+        program = std.sys.Env.var("SHELL") ?? "/bin/zsh"
+        arguments.push("-l")
+    }
+    // The caller's variables come first so the terminal's own (`TERM` and friends) override them.
+    let environment: Vec<Variable> = []
+    let secrets: Vec<str> = []
+    for variable in options.environment {
+        environment.push(Variable { name: variable.name.clone(), value: variable.value.clone() })
+        secrets.push(variable.value.clone())
+    }
+    for variable in child_environment() { environment.push(Variable { name: variable.name.clone(), value: variable.value.clone() }) }
+    let log = CommandLog {}
+    if options.integration.len() > 0 {
+        let shell = if options.program is .Some(_) { program.clone() } else { std.sys.Env.var("SHELL") ?? program.clone() }
+        let key = new_nonce()
+        for variable in integration_environment(shell, options.integration, key, environment) {
+            environment.push(Variable { name: variable.name.clone(), value: variable.value.clone() })
+        }
+        log.nonce = key.clone()
+    }
+    let overlay: Vec<(str, str)> = []
+    for variable in environment { overlay.push((variable.name.clone(), variable.value.clone())) }
+    let size = pty.WinSize.new(height.to_u16(), width.to_u16())
+    let child = pty.Pty.spawn(program, arguments.view_of(), pty.SpawnOptions { cwd: options.working_directory.clone(), env: .Overlay(move overlay), size })?
+    // Without this a large paste could block while the program waits for its output to be read.
+    if child.wait_handle().as_raw_fd() is .Some(fd) {
+        let _nonblocking: bool = try { std.os.fcntl_nonblocking(fd, true)?; true } catch { std.os.Errno { .. } => false }
+    }
+    let limit = std.num.min(options.scrollback ?? DEFAULT_SCROLLBACK, MAX_SCROLLBACK)
+    let scrollback: vt.Scrollback = if limit == 0 { .Disabled } else { .Lines(limit + SCROLLBACK_SPARE) }
+    let term = vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(height, width), scrollback, color_scheme: .Dark })
+    let palette = options.palette ?? Palette.dark()
+    term.set_palette(palette.for_emulator())
+    // The wheel scrolls pagers on the alternate screen unless a program switches it off.
+    term.feed_str("\x1b[?1007h")
+    let id = child.process_id().raw()
+    Session {
+        pty: move child,
+        term: move term,
+        limit,
+        log: move log,
+        secrets: move secrets,
+        child: id,
+        timer: std.time.Timer.start(),
+        input: std.bytes.Bytes.new(),
+        clipboard: ClipboardScan.new(),
+    }
+}
+
+/// Stops the program if it still runs and releases the terminal. May take a few seconds when the
+/// program ignores the hangup.
+pub fn Session.close(move s: Session) needs { pty.PtySys, std.os.Libc } {
+    let Session { pty: child, .. } = move s
+    let _status = child.close()
+}
+
+/// Moves what the program wrote to the screen, waiting at most `wait_ns` for something to happen, and
+/// returns the events.
+pub fn Session.pump(mut s: Session, wait_ns: u64) -> Vec<SessionEvent> needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, ws.activity.Log } {
+    let events: Vec<SessionEvent> = []
+    s.flush()
+    let wait = wait_ns
+    if s.sent < s.input.len() { wait = std.num.min(wait, INPUT_WAIT_NS) }
+    if s.directory_due is .Some(due) {
+        let now = s.timer.elapsed_ns()
+        wait = std.num.min(wait, if due > now { due - now } else { 0 })
+    }
+    if !s.eof {
+        s.read(wait, READ_BUDGET, mut events)
+    } else if wait > 0 && !s.exited {
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(wait, DRAIN_WAIT_NS)))
+    }
+    let ended: Option<Option<i32>> = .None
+    if !s.exited && s.pty.try_wait() is .Some(status) {
+        // What the program wrote just before it ended is still on its way.
+        if !s.eof { s.read(DRAIN_WAIT_NS, DRAIN_BUDGET, mut events) }
+        s.exited = true
+        ended = .Some(match status {
+            .Exited(code) => .Some(code.to_i32())
+            .Signaled(signal) => .Some(128 + signal.to_i32())
+            .Unknown => .None
+        })
+    }
+    s.wake(ended is .Some(_), mut events)
+    if s.directory_due is .Some(due) && s.timer.elapsed_ns() >= due {
+        s.directory_due = .None
+        if s.current_directory() is .Some(directory) { events.push(.Directory(directory.clone())) }
+    }
+    if ended is .Some(code) { events.push(.Exit(code)) }
+    events
+}
+
+/// Reads until nothing is ready, the output ends or `budget` bytes were taken.
+fn Session.read(mut s: Session, wait_ns: u64, budget: u64, mut events: Vec<SessionEvent>) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, ws.activity.Log } {
+    let wait = wait_ns
+    let total: u64 = 0
+    while total < budget {
+        let chunk = std.bytes.Bytes.new()
+        let got: Option<u64> = try { .Some(s.pty.read_within(mut chunk, std.time.nanos(wait))?) } catch {
+            std.sys.IoError { kind, path: _ } => match kind {
+                .TimedOut | .WouldBlock => .None
+                _ => .Some(0)
+            }
+        }
+        let .Some(count) = got else { break () }
+        if count == 0 {
+            s.eof = true
+            break ()
+        }
+        total += count
+        s.consume(chunk.view_of(), mut events)
+        s.flush()
+        wait = 0
+    }
+}
+
+/// Gives output to the emulator and handles what it reports.
+fn Session.consume(mut s: Session, data: [u8], mut events: Vec<SessionEvent>) needs { std.sys.Clock, std.sys.Process, std.sys.Env, ws.activity.Log } {
+    let copied: Vec<str> = []
+    for i in 0..data.len() { s.clipboard.step(data[i], mut copied) }
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + FEED_CHUNK, data.len())
+        s.term.feed(data[at..end])
+        s.keep_view()
+        s.handle_events(mut events)
+        at = end
+    }
+    for text in copied { events.push(.ClipboardStore(text.clone())) }
+    s.unshown = true
+}
+
+/// Turns the emulator's notifications into events and replies.
+fn Session.handle_events(mut s: Session, mut events: Vec<SessionEvent>) needs { std.sys.Clock, std.sys.Process, std.sys.Env, ws.activity.Log } {
+    let reported: Vec<vt.Event> = []
+    s.term.drain_events(mut reported)
+    for event in reported {
+        match event {
+            .Bell => events.push(.Bell)
+            .Title(title) => {
+                // Marks of the shell integration arrive as titles and end here.
+                if !s.log.observe(title, s.timer.elapsed_ns()) {
+                    s.observe_title(title)
+                    events.push(.Title(title.clone()))
+                }
+            }
+            // Replies the program asked for, such as cursor position reports.
+            .Reply(bytes) => s.input.push_bytes(bytes.view_of())
+            _ => {}
+        }
+    }
+}
+
+/// Reports a screen change, held back while the program is in the middle of a frame.
+fn Session.wake(mut s: Session, ending: bool, mut events: Vec<SessionEvent>) needs { std.sys.Clock } {
+    if !s.unshown { return }
+    if s.term.modes.sync_output && !ending {
+        let now = s.timer.elapsed_ns()
+        let since = s.sync_since ?? now
+        s.sync_since = .Some(since)
+        if now - since < SYNC_LIMIT_NS { return }
+    }
+    s.sync_since = .None
+    s.unshown = false
+    events.push(.Wakeup)
+}
+
+/// Sends as much of the waiting input as the program takes now.
+fn Session.flush(mut s: Session) needs { pty.PtySys, std.os.Libc } {
+    while s.sent < s.input.len() {
+        let bytes = s.input.view_of()
+        let written: Option<u64> = try { .Some(s.pty.write_some(bytes[s.sent..bytes.len()])?) } catch {
+            std.sys.IoError { kind, path: _ } => match kind {
+                .WouldBlock => .Some(0)
+                // The program is gone, so the input has no reader.
+                _ => .None
+            }
+        }
+        let .Some(count) = written else { break () }
+        if count == 0 { return }
+        s.sent += count
+    }
+    s.input.clear()
+    s.sent = 0
+}
+
+/// Sends input typed by the user, which returns the view to the live output.
+pub fn Session.write(mut s: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    s.report(bytes)
+    s.offset = 0
+}
+
+/// Sends a report the program asked for, such as a mouse event, without leaving the history view.
+pub fn Session.report(mut s: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    s.input.push_bytes(bytes)
+    s.flush()
+}
+
+/// Stops the program and everything it started. The exit is reported by a later `pump`.
+pub fn Session.terminate(mut s: Session) needs { pty.PtySys } fails { std.sys.IoError } {
+    if s.exited { return }
+    try { s.pty.signal(.Kill)? } catch {
+        std.sys.IoError { kind, path } => {
+            // A program that ended by itself needs no signal.
+            if s.pty.try_wait() is .None { fail std.sys.io(kind, path) }
+        }
+    }
+}
+
+/// The history lines that can be shown; the alternate screen has none.
+fn Session.history_size(s: Session) -> u64 {
+    if s.term.modes.screen is .Alternate { return 0 }
+    std.num.min(s.term.primary.scrollback_len(), s.limit)
+}
+
+/// The lines that ever entered the history.
+fn Session.total_pushed(s: Session) -> u64 {
+    s.term.primary.evicted_rows + s.term.primary.scrollback_len()
+}
+
+/// Keeps a scrolled view on the same lines while new output arrives.
+fn Session.keep_view(mut s: Session) {
+    let now = s.total_pushed()
+    if s.offset > 0 && now > s.pushed { s.offset += now - s.pushed }
+    s.pushed = now
+    s.offset = std.num.min(s.offset, s.history_size())
+}
+
+/// The commands the shell ran, oldest first. Empty without shell integration.
+pub fn Session.commands(s: Session) -> Vec<CommandRecord> {
+    s.log.list()
+}
+
+/// Scrolls the history view; positive lines go back in time. Returns whether the viewport changed.
+pub fn Session.scroll(mut s: Session, lines: i64) -> bool {
+    let target = if lines >= 0 {
+        s.offset + std.num.min(lines.to_u64(), MAX_SCROLLBACK)
+    } else {
+        let down = std.num.min((0 - std.num.max(lines, -1000000000)).to_u64(), MAX_SCROLLBACK)
+        if down >= s.offset { 0 } else { s.offset - down }
+    }
+    s.scroll_to(target)
+}
+
+/// Moves to a history offset. Returns whether the viewport changed.
+pub fn Session.scroll_to(mut s: Session, offset: u64) -> bool {
+    let previous = s.offset
+    s.offset = std.num.min(offset, s.history_size())
+    s.offset != previous
+}
+
+/// Scrolls the history view by one screen. Returns whether the viewport changed.
+pub fn Session.scroll_page(mut s: Session, up: bool) -> bool {
+    let page = s.term.rows().to_i64()
+    s.scroll(if up { page } else { 0 - page })
+}
+
+/// Erases the scrollback history and returns to the live screen.
+pub fn Session.clear_history(mut s: Session) {
+    s.term.clear_scrollback()
+    s.offset = 0
+    s.pushed = s.total_pushed()
+    s.unshown = true
+}
+
+/// Resizes the terminal and the PTY. Returns whether the size changed.
+pub fn Session.resize(mut s: Session, columns: u64, lines: u64) -> bool needs { pty.PtySys } {
+    let width = std.num.max(columns, 2)
+    let height = std.num.max(lines, 1)
+    if s.term.cols() == width && s.term.rows() == height { return false }
+    if width > s.term.cols() && s.term.modes.screen is .Primary { s.unwrap_prompt_padding() }
+    s.term.resize(height, width)
+    s.pushed = s.total_pushed()
+    s.offset = std.num.min(s.offset, s.history_size())
+    s.unshown = true
+    // A program that already ended has no use for its new size.
+    let _told: bool = try { s.pty.resize(pty.WinSize.new(height.to_u16(), width.to_u16()))?; true } catch { std.sys.IoError { .. } => false }
+    true
+}
+
+/// Cuts soft wraps caused by a shell's inverse-video end-of-line prompt marker.
+///
+/// The spaces after the marker can wrap before zsh writes the next prompt at column zero. Ordinary
+/// spacing inside formatted output keeps its soft wrap so the emulator can reflow it.
+fn Session.unwrap_prompt_padding(mut s: Session) {
+    let columns = s.term.primary.cols
+    let total = s.term.primary.scrollback_len() + s.term.primary.rows
+    for row in 0..total {
+        if !row_wraps(s.term.primary, row) || raw_cell(s.term.primary, row, columns - 1).codepoint() > 32u32 { continue }
+        let marked = false
+        let column = columns - 1
+        while column > 0 {
+            column -= 1
+            let cell = raw_cell(s.term.primary, row, column)
+            let character = cell.codepoint()
+            if character > 32u32 {
+                // 37 `%` and 35 `#`.
+                let style = cell_style(s.term.primary, row, cell)
+                marked = (character == 37u32 || character == 35u32) && (style.attrs & vt.ATTR_REVERSE) != 0u16
+                break ()
+            }
+        }
+        if marked {
+            let at = s.term.primary.pages.locate(row)
+            let page = at.page_id.to_u64()
+            let index = at.row_in_page.to_u64()
+            let meta = std.buf.get<vt.RowMeta>(s.term.primary.pages.pages[page].meta, index)
+            let cut = vt.RowMeta { id: meta.id, gen: meta.gen, flags: meta.flags & ~vt.ROW_WRAP, used_cols: meta.used_cols }
+            std.buf.set<vt.RowMeta>(mut s.term.primary.pages.pages[page].meta, index, cut)
+        }
+    }
+}
+
+/// Snapshot of the terminal modes used for input encoding.
+pub fn Session.modes(s: Session) -> Modes {
+    let modes = s.term.modes
+    Modes {
+        app_cursor: modes.app_cursor,
+        bracketed_paste: modes.bracketed_paste,
+        mouse_click: modes.mouse_tracking is .Normal,
+        mouse_drag: modes.mouse_tracking is .Button,
+        mouse_motion: modes.mouse_tracking is .Any,
+        sgr_mouse: modes.mouse_encoding is .Sgr,
+        alt_screen: modes.screen is .Alternate,
+        alternate_scroll: modes.alt_scroll,
+        focus_reporting: modes.focus_events,
+    }
+}
+
+/// Updates the colors reported to programs that ask the terminal.
+pub fn Session.set_palette(mut s: Session, palette: Palette) {
+    s.term.set_palette(palette.for_emulator())
+}
+
+/// The current screen, colored with `palette`.
+pub fn Session.snapshot(s: Session, palette: Palette) -> Snapshot {
+    match s.term.modes.screen {
+        .Primary => screen_snapshot(s.term.primary, s.offset, s.history_size(), s.term.modes.cursor_visible, palette)
+        .Alternate => screen_snapshot(s.term.alt, 0, 0, s.term.modes.cursor_visible, palette)
+    }
+}
+
+/// Builds the snapshot of one screen scrolled back by `offset` lines.
+fn screen_snapshot(screen: vt.Screen, offset: u64, history: u64, cursor_visible: bool, palette: Palette) -> Snapshot {
+    let cursor: Option<Cursor> = .None
+    if cursor_visible && screen.cursor.visible && screen.cursor.row + offset < screen.rows {
+        let shape: CursorShape = match screen.cursor.shape {
+            .Block => .Block
+            .Underline => .Underline
+            .Bar => .Beam
+        }
+        cursor = .Some(Cursor { line: screen.cursor.row + offset, column: std.num.min(screen.cursor.col, screen.cols - 1), shape })
+    }
+    let snapshot = Snapshot { cursor, columns: screen.cols, scrolled: offset, history_size: history, hyperlinks: Map.new() }
+    let top = screen.scrollback_len() - offset
+    for line in 0..screen.rows {
+        let row = top + line
+        let glyphs: Vec<Glyph> = []
+        for column in 0..screen.cols {
+            let cell = raw_cell(screen, row, column)
+            if cell_link(screen, row, column) is .Some(link) { snapshot.hyperlinks.insert(cell_key(line, column), link.clone()) }
+            if is_spacer(cell) {
+                // The wide character before it already fills both cells.
+                glyphs.push(Glyph { text: "", width: 0, foreground: palette.foreground, background: .None })
+                continue
+            }
+            let style = cell_style(screen, row, cell)
+            let background = palette.resolve(style.bg(), palette.background)
+            let glyph = Glyph {
+                text: if (style.attrs & vt.ATTR_HIDDEN) != 0u16 { " " } else { cell_text(screen, row, cell) },
+                width: if cell.width() is .Wide { 2 } else { 1 },
+                foreground: palette.resolve(style.fg(), palette.foreground),
+                background: if background != palette.background { .Some(background) } else { .None },
+                bold: (style.attrs & vt.ATTR_BOLD) != 0u16,
+                italic: (style.attrs & vt.ATTR_ITALIC) != 0u16,
+                underline: !(style.underline() is .None),
+                strikeout: (style.attrs & vt.ATTR_STRIKE) != 0u16,
+            }
+            if (style.attrs & vt.ATTR_REVERSE) != 0u16 { glyph.invert(palette) }
+            if (style.attrs & vt.ATTR_DIM) != 0u16 { glyph.foreground = glyph.foreground.faint_on(glyph.background ?? palette.background) }
+            if cursor is .Some(at) && at.shape == .Block && at.line == line && at.column == column { glyph.invert(palette) }
+            glyphs.push(move glyph)
+        }
+        let widths: Vec<u64> = []
+        snapshot.lines.push(spans(glyphs, mut widths))
+        snapshot.widths.push(move widths)
+        snapshot.wrapped.push(row_wraps(screen, row))
+    }
+    snapshot
+}
+
+/// Where the viewport is in the history, without building a snapshot.
+pub fn Session.selection_viewport(s: Session) -> Viewport {
+    Viewport { top: s.history_size() - std.num.min(s.offset, s.history_size()), columns: s.term.cols(), rows: s.term.rows() }
+}
+
+/// The selected cells of the history and screen, with an exclusive end column.
+pub fn Session.selection_text(s: Session, start: Position, end: Position) -> str {
+    let history = s.history_size()
+    let rows = history + s.term.rows()
+    let columns = s.term.cols()
+    let from = std.num.min(start.row, rows) * columns + std.num.min(start.column, columns)
+    let to = std.num.min(std.num.min(end.row, rows) * columns + std.num.min(end.column, columns), rows * columns)
+    if from >= to { return "" }
+    let text = match s.term.modes.screen {
+        .Primary => range_text(s.term.primary, s.term.primary.scrollback_len() - history, from, to)
+        .Alternate => range_text(s.term.alt, 0, from, to)
+    }
+    while text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    text
+}
+
+/// The history and the screen as text, with secrets removed, ready to be saved. Wrapped rows are joined.
+pub fn Session.redacted_text(s: Session) -> str {
+    let all = Position { row: s.history_size() + s.term.rows(), column: 0 }
+    let text = std.text.trim_end(s.selection_text(Position { row: 0, column: 0 }, all))
+    redact("$text\n", s.secrets)
+}
+
+/// The cells of the line `line`, counted from the top of the live screen.
+fn Session.cells_at(s: Session, line: i64) -> Vec<RowCell> {
+    match s.term.modes.screen {
+        .Primary => row_cells(s.term.primary, (s.term.primary.scrollback_len().to_i64() + line).to_u64())
+        .Alternate => row_cells(s.term.alt, line.to_u64())
+    }
+}
+
+/// Finds `query` in the whole buffer, history included, oldest hit first.
+pub fn Session.find(s: Session, query: str, case_sensitive: bool) -> Vec<Match> {
+    let folded = fold_query(query, case_sensitive)
+    let hits: Vec<Match> = []
+    let history = s.history_size().to_i64()
+    let total = history + s.term.rows().to_i64()
+    for i in 0..total {
+        let line = i - history
+        for cells in find_in_row(s.cells_at(line), folded, case_sensitive) { hits.push(Match { line, start: cells.start, end: cells.end }) }
+    }
+    hits
+}
+
+/// Regular expression matches throughout the buffer, including scrollback.
+pub fn Session.find_regex(s: Session, query: str, case_sensitive: bool) -> Vec<Match> fails { regex.Refused } {
+    let pattern = regex.Matcher.compile(if case_sensitive { query.clone() } else { "(?i)$query" }, regex.CompileOptions {})?
+    let hits: Vec<Match> = []
+    let history = s.history_size().to_i64()
+    let total = history + s.term.rows().to_i64()
+    for i in 0..total {
+        let line = i - history
+        for cells in find_regex_in_row(s.cells_at(line), pattern) { hits.push(Match { line, start: cells.start, end: cells.end }) }
+    }
+    hits
+}
+
+/// The hits on the visible screen, with `current` marked.
+pub fn Session.highlights(s: Session, query: str, case_sensitive: bool, current: Option<Match>) -> Vec<Highlight> {
+    let folded = fold_query(query, case_sensitive)
+    let found: Vec<Highlight> = []
+    for row in 0..s.term.rows() {
+        let line = row.to_i64() - s.offset.to_i64()
+        for cells in find_in_row(s.cells_at(line), folded, case_sensitive) {
+            let marked = match current {
+                .Some(hit) => hit == Match { line, start: cells.start, end: cells.end }
+                .None => false
+            }
+            found.push(Highlight { line: row, start: cells.start, end: cells.end, current: marked })
+        }
+    }
+    found
+}
+
+/// Scrolls so `hit` is on screen, in the middle when it was out of view. Returns whether the viewport
+/// moved.
+pub fn Session.reveal(mut s: Session, hit: Match) -> bool {
+    let lines = s.term.rows().to_i64()
+    let row = hit.line + s.offset.to_i64()
+    if row >= 0 && row < lines { return false }
+    let target = std.num.clamp(lines / 2 - hit.line, 0, s.history_size().to_i64())
+    s.offset = target.to_u64()
+    true
+}
+
+/// Asks for the shell's working directory; requests close together give one `Directory` event. A request
+/// never postpones one already waiting, so a steady stream of requests is still answered.
+pub fn Session.refresh_directory(mut s: Session) needs { std.sys.Clock } {
+    if s.directory_due is .None { s.directory_due = .Some(s.timer.elapsed_ns() + DIRECTORY_DELAY_NS) }
+}
+
+/// The shell's working directory right now. Blocks briefly, so it is meant for moments like quitting,
+/// not for every frame.
+pub fn Session.current_directory(s: Session) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, ws.activity.Log } {
+    let output = probe("/usr/sbin/lsof", ["-a", "-p", "${s.child}", "-d", "cwd", "-Fn"])?
+    for line in std.text.lines(output) {
+        if !line.starts_with("n") { continue }
+        let path = line[1..line.len()].clone()
+        let is_dir = try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        return if is_dir { .Some(path) } else { .None }
+    }
+    .None
+}
+
+/// What a short look at the system printed, or `.None` when it failed.
+fn probe(program: str, move arguments: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    let invocation = ws.process.Invocation { program: program.clone(), arguments: move arguments, timeout_ns: PROBE_NS, routine: true }
+    try {
+        let output = ws.process.run(invocation)?
+        if output.success { .Some(output.stdout.clone()) } else { .None }
+    } catch {
+        ws.process.Failure.NotStarted { .. } | ws.process.Failure.TimedOut { .. } | ws.process.Failure.Cancelled => .None
+    }
+}
+
+/// The process group that has the terminal's foreground, the shell's own included.
+fn Session.terminal_group(s: Session) -> Option<u32> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    if s.exited { return .None }
+    let output = probe("/bin/ps", ["-o", "tpgid=", "-p", "${s.child}"])?
+    let group: Option<u32> = try { .Some(std.num.parse_u32(output.trim())?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow => .None
+    }
+    match group {
+        .Some(id) => if id == 0u32 { .None } else { .Some(id) }
+        .None => .None
+    }
+}
+
+/// The process group that has taken control of the shell's terminal, whether it works or waits. An idle
+/// shell owns the foreground itself and gives `.None`.
+pub fn Session.foreground_group(s: Session) -> Option<u32> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    let group = s.terminal_group()?
+    if group == s.child { .None } else { .Some(group) }
+}
+
+/// Whether a job has taken control of the shell's terminal and is working.
+pub fn Session.has_foreground_job(s: Session) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    match s.foreground_group() {
+        .Some(group) => s.is_working(group)
+        .None => false
+    }
+}
+
+/// Whether the group reports its work in the title, as assistants that hold a conversation do.
+pub fn Session.is_conversation(s: Session, group: u32) -> bool {
+    match s.activity {
+        .Some(activity) => activity.group == group
+        .None => false
+    }
+}
+
+/// Whether the group counts as working: every group does unless its title says that it waits.
+pub fn Session.is_working(s: Session, group: u32) -> bool {
+    match s.activity {
+        .Some(activity) => activity.group != group || activity.working
+        .None => true
+    }
+}
+
+/// Updates the activity observation when the shell or foreground program changes its title.
+fn Session.observe_title(mut s: Session, title: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    // Codex and Claude Code show a standalone Braille frame while working. It disappears (Codex) or becomes
+    // a static mark such as "✳" (Claude Code) when the task ends, though the program keeps the foreground.
+    let working = false
+    for part in std.text.split_whitespace(title) {
+        let count: u64 = 0
+        let braille = false
+        for c in part.chars() {
+            count += 1
+            braille = c >= 0x2800 && c <= 0x28FF
+        }
+        if count == 1 && braille { working = true }
+    }
+    let idle = title.starts_with("✳")
+    let waiting = title.contains("[ ! ] Action Required") || title.contains("[ . ] Action Required")
+    if !working && !waiting && !idle && s.activity is .None { return }
+    let .Some(group) = s.terminal_group() else { return }
+    let tracked = s.is_conversation(group)
+    if working || waiting || idle || tracked { s.activity = .Some(Activity { group, working }) }
+}
+
+/// The name of the program that leads a process group, as a person would call it; `.None` when the
+/// system does not tell.
+pub fn program_name(group: u32) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } {
+    command_name(probe("/bin/ps", ["-o", "command=", "-p", "$group"])?)
+}
+
+/// The file of a command line word, without the dash of a login shell.
+fn file_of(word: str) -> str {
+    let parts = std.text.split(word, "/")
+    let name = parts[parts.len() - 1].clone()
+    while name.starts_with("-") { name = name[1..name.len()].clone() }
+    name
+}
+
+/// The program a command line runs. An interpreter is named after the script it was given.
+pub fn command_name(command: str) -> Option<str> {
+    let words = std.text.split_whitespace(command)
+    if words.len() == 0 { return .None }
+    let program = file_of(words[0])
+    for interpreter in ["node", "bun", "deno", "python", "python3", "ruby"] {
+        if program != interpreter { continue }
+        for i in 1..words.len() {
+            if words[i].starts_with("-") { continue }
+            if words[i].contains("/") {
+                let script = file_of(words[i])
+                return .Some(std.text.strip_suffix(script, ".js") ?? script)
+            }
+            break ()
+        }
+    }
+    if program.len() == 0 { .None } else { .Some(program) }
+}

@@ -1,0 +1,96 @@
+/// Reading the emulator's cells by absolute row, history included. Scrollback is never compressed
+/// here, so every page holds its cells.
+namespace ws.terminal
+
+/// The cell at an absolute row and column.
+fn raw_cell(screen: vt.Screen, row: u64, column: u64) -> vt.Cell {
+    let at = screen.pages.locate(row)
+    let page = at.page_id.to_u64()
+    vt.Cell.from_raw(std.buf.get<u64>(screen.pages.pages[page].cells, at.cell_off + column))
+}
+
+/// The style of a cell at an absolute row.
+fn cell_style(screen: vt.Screen, row: u64, cell: vt.Cell) -> vt.Style {
+    let page = screen.pages.locate(row).page_id.to_u64()
+    vt.resolve_cell_style(cell, screen.pages.pages[page].styles.get(cell.style_id()))
+}
+
+/// The explicit hyperlink of a cell at an absolute row and column.
+fn cell_link(screen: vt.Screen, row: u64, column: u64) -> Option<str> {
+    if !raw_cell(screen, row, column).has_hyperlink() { return .None }
+    let at = screen.pages.locate(row)
+    let page = at.page_id.to_u64()
+    match screen.pages.pages[page].links.get_for_cell((at.cell_off + column).to_u32()) {
+        .Some(link) => .Some(link.uri.clone())
+        .None => .None
+    }
+}
+
+/// The characters a cell shows: a space for a blank one.
+fn cell_text(screen: vt.Screen, row: u64, cell: vt.Cell) -> str {
+    let text = std.bytes.Bytes.new()
+    match cell.content() {
+        .Scalar(scalar) => { let _ = text.push_scalar(if scalar == 0 { 32u32 } else { scalar }) }
+        .Grapheme(index) => {
+            let page = screen.pages.locate(row).page_id.to_u64()
+            let scalars = screen.pages.pages[page].graphemes.get(index)
+            for i in 0..scalars.len() { let _ = text.push_scalar(scalars[i]) }
+        }
+        _ => text.push_byte(32u8)
+    }
+    std.text.from_utf8_lossy(text.view_of())
+}
+
+/// Whether the cell only fills the space of a wide character.
+fn is_spacer(cell: vt.Cell) -> bool {
+    match cell.width() {
+        .WideTail | .WideHead => true
+        _ => false
+    }
+}
+
+/// Whether the row continues on the next one.
+fn row_wraps(screen: vt.Screen, row: u64) -> bool {
+    screen.row_meta(row).is_wrapped()
+}
+
+/// The characters of one row with the cells they cover, without the fillers of wide characters.
+fn row_cells(screen: vt.Screen, row: u64) -> Vec<RowCell> {
+    let cells: Vec<RowCell> = []
+    for column in 0..screen.cols {
+        let cell = raw_cell(screen, row, column)
+        if is_spacer(cell) { continue }
+        let width: u64 = if cell.width() is .Wide { 2 } else { 1 }
+        // Combining marks do not take part in a search.
+        for character in cell_text(screen, row, cell).chars() {
+            cells.push(RowCell { character, column, width })
+            break ()
+        }
+    }
+    cells
+}
+
+/// The text of the cells `from..to`, counted in cells from the top of absolute row `first`. Wrapped rows
+/// are joined, and trailing blanks of a line are left out.
+fn range_text(screen: vt.Screen, first: u64, from: u64, to: u64) -> str {
+    let columns = screen.cols
+    let out = ""
+    let position = from
+    while position < to {
+        let row = position / columns
+        let row_end = (row + 1) * columns
+        let line = ""
+        while position < to && position < row_end {
+            let cell = raw_cell(screen, first + row, position % columns)
+            if !is_spacer(cell) { line.push(cell_text(screen, first + row, cell)) }
+            position += 1
+        }
+        if position == row_end && !row_wraps(screen, first + row) {
+            out.push(std.text.trim_end(line))
+            out.push("\n")
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}

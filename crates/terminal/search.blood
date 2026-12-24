@@ -1,0 +1,104 @@
+/// Finds text in terminal rows and reports the cell ranges to highlight.
+namespace ws.terminal
+
+/// A hit in the whole buffer. `line` counts from the top of the live screen, so history lines are
+/// negative.
+@derive(Copy, Eq, Show)
+pub struct Match {
+    line: i64
+    /// The first cell of the hit.
+    start: u64
+    /// One past the last cell of the hit.
+    end: u64
+}
+
+/// A hit on the visible screen, in viewport cells.
+@derive(Copy, Eq, Show)
+pub struct Highlight {
+    line: u64
+    start: u64
+    end: u64
+    /// The hit that find next/previous stopped on.
+    current: bool
+}
+
+/// A character and the cells it covers.
+@derive(Copy)
+struct RowCell { character: u32, column: u64, width: u64 }
+
+/// A half-open range of cells.
+@derive(Copy)
+struct Cells { start: u64, end: u64 }
+
+/// Appends a code point; one that is no character is left out.
+fn push_scalar(mut text: str, c: u32) {
+    if std.text.Char.check(c) is .Some(character) { std.text.push_char(mut text, character) }
+}
+
+/// The character in lower case unless the search is case-sensitive, so that the cell stays the same.
+fn fold(character: u32, case_sensitive: bool) -> u32 {
+    if case_sensitive { return character }
+    let one = ""
+    push_scalar(mut one, character)
+    for lowered in std.text.lower(one).chars() { return lowered }
+    character
+}
+
+/// The characters to compare.
+fn fold_query(query: str, case_sensitive: bool) -> Vec<u32> {
+    let folded: Vec<u32> = []
+    for c in query.chars() { folded.push(fold(c, case_sensitive)) }
+    folded
+}
+
+/// The non-overlapping hits of `query` in one row.
+fn find_in_row(row: Vec<RowCell>, query: Vec<u32>, case_sensitive: bool) -> Vec<Cells> {
+    let hits: Vec<Cells> = []
+    let index: u64 = 0
+    while query.len() > 0 && index + query.len() <= row.len() {
+        let same = true
+        for i in 0..query.len() {
+            if fold(row[index + i].character, case_sensitive) != query[i] {
+                same = false
+                break ()
+            }
+        }
+        if same {
+            let last = row[index + query.len() - 1]
+            hits.push(Cells { start: row[index].column, end: last.column + last.width })
+            index += query.len()
+        } else {
+            index += 1
+        }
+    }
+    hits
+}
+
+/// The non-empty regular expression matches of one row, translated from byte offsets back to cells.
+fn find_regex_in_row(row: Vec<RowCell>, pattern: regex.Matcher) -> Vec<Cells> {
+    // Byte boundaries are tracked separately because terminal columns and UTF-8 offsets differ.
+    let text = ""
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for cell in row {
+        starts.push(text.len())
+        push_scalar(mut text, cell.character)
+        ends.push(text.len())
+    }
+    let hits: Vec<Cells> = []
+    let spans = regex.find_all(pattern, text)
+    for n in 0..spans.len() {
+        let hit = spans[n]
+        if hit.lo == hit.hi { continue }
+        let first: Option<u64> = .None
+        let last: Option<u64> = .None
+        for i in 0..row.len() {
+            if first is .None && ends[i] > hit.lo { first = .Some(i) }
+            if starts[i] < hit.hi { last = .Some(i) }
+        }
+        let .Some(a) = first else { continue }
+        let .Some(b) = last else { continue }
+        hits.push(Cells { start: row[a].column, end: row[b].column + row[b].width })
+    }
+    hits
+}

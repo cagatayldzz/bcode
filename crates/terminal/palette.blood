@@ -1,0 +1,98 @@
+/// Terminal RGB colors and the ANSI palette used for indexed and faint text.
+namespace ws.terminal
+
+/// An sRGB color.
+@derive(Copy, Eq, Show)
+pub struct Rgb { r: u8, g: u8, b: u8 }
+
+/// The color with the given channels.
+pub fn Rgb.new(r: u8, g: u8, b: u8) -> Rgb { Rgb { r, g, b } }
+
+/// Packs the color as `0xRRGGBB`.
+pub fn Rgb.hex(c: Rgb) -> u32 {
+    (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
+/// The middle of two channels.
+fn blend(foreground: u8, background: u8) -> u8 {
+    ((foreground.to_u16() + background.to_u16()) / 2u16).to_u8()
+}
+
+/// Blends faint text toward the cell background for both light and dark themes.
+fn Rgb.faint_on(c: Rgb, background: Rgb) -> Rgb {
+    Rgb.new(blend(c.r, background.r), blend(c.g, background.g), blend(c.b, background.b))
+}
+
+/// Default colors plus the 16 ANSI colors.
+@derive(Copy, Eq, Show)
+pub struct Palette { foreground: Rgb, background: Rgb, ansi: [Rgb; 16] }
+
+/// The color of a `0xRRGGBB` value.
+fn rgb(value: u32) -> Rgb {
+    Rgb.new(((value >> 16u32) & 255u32).to_u8(), ((value >> 8u32) & 255u32).to_u8(), (value & 255u32).to_u8())
+}
+
+/// A muted, high-contrast palette for light terminal backgrounds.
+pub fn Palette.light() -> Palette {
+    Palette {
+        foreground: rgb(0x000000),
+        background: rgb(0xfafafa),
+        ansi: [
+            rgb(0x000000), rgb(0xb42332), rgb(0x1a7f37), rgb(0x8a6100), rgb(0x0969da), rgb(0x8250df), rgb(0x1b7c83), rgb(0x57606a),
+            rgb(0x6e7781), rgb(0xcf222e), rgb(0x116d2d), rgb(0x7d4e00), rgb(0x0550ae), rgb(0x6639ba), rgb(0x0a6970), rgb(0x24292f),
+        ],
+    }
+}
+
+/// The default palette of a session with no custom colors.
+pub fn Palette.dark() -> Palette {
+    Palette {
+        foreground: rgb(0xd4d4d4),
+        background: rgb(0x1c1c1e),
+        ansi: [
+            rgb(0x1c1c1e), rgb(0xf47067), rgb(0x7ed693), rgb(0xe8c07d), rgb(0x79b8ff), rgb(0xd2a8ff), rgb(0x76d6d1), rgb(0xd4d4d4),
+            rgb(0x6b6b70), rgb(0xff9189), rgb(0x9ee5a9), rgb(0xf2d099), rgb(0xa5d0ff), rgb(0xe2c5ff), rgb(0x9be5e2), rgb(0xffffff),
+        ],
+    }
+}
+
+/// A level of the 6x6x6 color cube.
+fn cube_level(value: u64) -> u8 {
+    if value == 0 { 0u8 } else { (55 + value * 40).to_u8() }
+}
+
+/// An ANSI color index as its palette entry, color cube entry or gray.
+fn Palette.indexed(p: Palette, index: u8) -> Rgb {
+    let i = index.to_u64()
+    if i < 16 { return p.ansi[i] }
+    if i < 232 {
+        let cube = i - 16
+        return Rgb.new(cube_level(cube / 36), cube_level(cube / 6 % 6), cube_level(cube % 6))
+    }
+    let gray = (8 + (i - 232) * 10).to_u8()
+    Rgb.new(gray, gray, gray)
+}
+
+/// A color of a cell as RGB; `fallback` stands for the default color.
+fn Palette.resolve(p: Palette, color: vt.Color, fallback: Rgb) -> Rgb {
+    match color {
+        .Default => fallback
+        .Indexed(index) => p.indexed(index)
+        .Rgb { r, g, b } => Rgb.new(r, g, b)
+    }
+}
+
+/// The same color in the emulator's type.
+fn emulator_rgb(c: Rgb) -> vt.Rgb {
+    vt.Rgb.new(c.r, c.g, c.b)
+}
+
+/// The palette the emulator answers color queries with.
+fn Palette.for_emulator(p: Palette) -> vt.Palette {
+    let palette = vt.Palette.default_dark()
+    for i in 0..16 { palette.base_ansi[i] = emulator_rgb(p.ansi[i]) }
+    palette.base_fg = emulator_rgb(p.foreground)
+    palette.base_bg = emulator_rgb(p.background)
+    palette.base_cursor = emulator_rgb(p.foreground)
+    palette
+}

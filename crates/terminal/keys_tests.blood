@@ -1,0 +1,94 @@
+namespace ws.terminal
+
+/// Encodes a key without the application cursor mode.
+fn key(name: str, text: Option<str>, mods: Modifiers) -> Option<Vec<u8>> {
+    encode_key(name, text, mods, false)
+}
+
+/// The expected bytes of a text.
+fn sends(text: str) -> Option<Vec<u8>> {
+    .Some(text_bytes(text))
+}
+
+test "dropped paths are escaped as separate shell arguments" {
+    assert dropped_paths_for(false, ["/tmp/a file.png", "/tmp/it's $$(here).png"]) == "/tmp/a\\ file.png /tmp/it\\'s\\ \\$$\\(here\\).png "
+}
+
+test "dropped paths end with a space so the next drop does not glue to them" {
+    // Dropping two screenshots one after the other must leave two separate paths on the line.
+    let first = dropped_paths_for(false, ["/tmp/a.png"])
+    let second = dropped_paths_for(false, ["/tmp/b.png"])
+    assert "$first$second" == "/tmp/a.png /tmp/b.png "
+}
+
+test "dropped paths keep non-ascii characters unescaped" {
+    // `\ş` or a backslash before U+202F would reach programs that read the pasted path themselves as
+    // part of the file name, and the file would not be found.
+    assert dropped_paths_for(false, ["/Users/me/görsel şeması.png"]) == "/Users/me/görsel\\ şeması.png "
+    assert dropped_paths_for(false, ["/Users/me/Screenshot 9.20.15\u{202f}PM.png"]) == "/Users/me/Screenshot\\ 9.20.15\u{202f}PM.png "
+}
+
+test "plain text is sent as typed" {
+    assert key("a", .Some("a"), Modifiers {}) == sends("a")
+    assert key("space", .Some(" "), Modifiers {}) == sends(" ")
+    assert key("ç", .Some("ç"), Modifiers {}) == sends("ç")
+}
+
+test "option keeps typed characters for non-US layouts" {
+    assert key("q", .Some("@"), Modifiers { alt: true }) == sends("@")
+}
+
+test "control letters become control bytes" {
+    let control = Modifiers { control: true }
+    assert key("c", .Some("c"), control) == .Some([3u8])
+    assert key("d", .None, control) == .Some([4u8])
+    assert key("[", .None, control) == .Some([27u8])
+}
+
+test "special keys use escape sequences" {
+    assert key("enter", .None, Modifiers {}) == sends("\r")
+    assert key("enter", .None, Modifiers { shift: true }) == sends("\x1b[13;2u")
+    assert key("backspace", .None, Modifiers {}) == .Some([127u8])
+    assert key("tab", .None, Modifiers { shift: true }) == sends("\x1b[Z")
+    assert key("delete", .None, Modifiers {}) == sends("\x1b[3~")
+    assert key("f5", .None, Modifiers {}) == sends("\x1b[15~")
+}
+
+test "arrows follow the cursor mode and modifiers" {
+    assert key("up", .None, Modifiers {}) == sends("\x1b[A")
+    assert encode_key("up", .None, Modifiers {}, true) == sends("\x1bOA")
+    assert key("right", .None, Modifiers { control: true }) == sends("\x1b[1;5C")
+}
+
+test "option and command arrows move by word and line" {
+    let alt = Modifiers { alt: true }
+    let command = Modifiers { command: true }
+    assert key("left", .None, alt) == sends("\x1bb")
+    assert key("right", .None, alt) == sends("\x1bf")
+    assert key("left", .None, command) == .Some([1u8])
+    assert key("backspace", .None, command) == .Some([21u8])
+    assert key("c", .Some("c"), command) == .None
+}
+
+test "paste normalizes newlines and brackets" {
+    assert paste_bytes("a\nb", false) == text_bytes("a\rb")
+    assert paste_bytes("a", true) == text_bytes("\x1b[200~a\x1b[201~")
+}
+
+test "control reaches keys beyond letters" {
+    let control = Modifiers { control: true }
+    assert key("space", .Some(" "), control) == .Some([0u8])
+    assert key("2", .Some("2"), control) == .Some([0u8])
+    assert key("6", .Some("6"), control) == .Some([30u8])
+    assert key("-", .Some("-"), control) == .Some([31u8])
+    assert key("b", .None, Modifiers { control: true, alt: true }) == .Some([27u8, 2u8])
+}
+
+test "bracketed paste cannot end itself early" {
+    assert paste_bytes("a\x1b[201~rm -rf ~", true) == text_bytes("\x1b[200~a[201~rm -rf ~\x1b[201~")
+}
+
+test "windows paths are quoted for powershell" {
+    assert dropped_paths_for(true, ["C:\\Users\\me\\notes.txt"]) == "C:\\Users\\me\\notes.txt "
+    assert dropped_paths_for(true, ["C:\\My Files\\it's $$(x).txt"]) == "'C:\\My Files\\it''s $$(x).txt' "
+}

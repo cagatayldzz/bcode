@@ -9,6 +9,7 @@ crates/syntax       ws.syntax: highlighting and folding (Tree-sitter C runtime a
 crates/index        ws.index: project file index and watcher, fuzzy ranking, search and replace, file readers
 crates/git          ws.git: repository reads through the git program (status, diff, history, graph, search)
 crates/language     ws.language: language server client, workspace edits, formatters
+crates/terminal     ws.terminal: shell sessions (PTY, emulation), key and mouse encoding, project scripts
 crates/version      ws.version: release version comparison
 crates/crypto       ws.crypto: Argon2id, XChaCha20-Poly1305, Ed25519 (vendored C, FFI)
 crates/product      ws.product: the product's name, generated from product.toml

@@ -1,0 +1,130 @@
+namespace ws.terminal
+
+/// Writes a file of a test project.
+fn write_project_file(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/$name", text)?
+}
+
+/// The commands of the scripts, one per line.
+fn commands_of(scripts: Vec<Script>) -> str {
+    let lines: Vec<str> = []
+    for script in scripts { lines.push(script.command()) }
+    std.text.join(lines, "\n")
+}
+
+test "package scripts use the configured runner before lockfiles are consulted" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        write_project_file(dir.path(), "bun.lock", "")?
+        write_project_file(dir.path(), "package.json", r#"{"packageManager":"pnpm@9","scripts":{"dev:api":"node server.js","--version":"bad","name;echo":"one argument","invalid":false}}"#)?
+        let scripts = discover(dir.path())?
+        assert scripts.len() == 2 && scripts[0].name == "dev:api" && scripts[1].name == "name;echo"
+        assert scripts[0].program == "pnpm"
+        assert scripts[0].body == .Some("node server.js")
+        // The Unix line is asked for by name: `invocation` follows the system the test runs on.
+        assert std.text.join(scripts[1].invocation_for(false, "/bin/sh").arguments, "|") == "-ilc|exec \"$$@\"|project-script|pnpm|run|name;echo"
+    }
+}
+
+test "lockfiles are used and cargo and literal make targets are discovered" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        write_project_file(dir.path(), "package.json", r#"{"scripts":{"dev":"server"}}"#)?
+        write_project_file(dir.path(), "yarn.lock", "")?
+        write_project_file(dir.path(), "Cargo.toml", "[workspace]\n")?
+        write_project_file(dir.path(), "Makefile", ".PHONY: clean\nclean: \n\tprintf 'ignore: this'\nNAME := value\n%.o: %.c\n")?
+        let scripts = discover(dir.path())?
+        assert commands_of(scripts) == "cargo build\ncargo check\ncargo test\nmake clean\nyarn run dev"
+    }
+}
+
+test "a damaged package manifest produces a useful error" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        write_project_file(dir.path(), "package.json", "invalid json")?
+        let message = try {
+            let _ = discover(dir.path())?
+            ""
+        } catch {
+            ScriptError { message } => message.clone()
+        }
+        assert message.contains("package.json")
+    }
+}
+
+test "a command of the project runs as one shell line and is shown as that line" {
+    let script = Script.shell_command("project tasks", "deploy", "bun run build && bun run deploy; echo \"done\"")
+    assert script.command() == "bun run build && bun run deploy; echo \"done\""
+    let launch = script.invocation_for(false, "/bin/zsh")
+    assert launch.program == "/bin/zsh"
+    // The line is one argument of `sh -c`, so the login shell never reads it.
+    assert std.text.join(launch.arguments, "|") == "-ilc|exec \"$$@\"|project-script|sh|-c|bun run build && bun run deploy; echo \"done\""
+}
+
+test "windows runs scripts through cmd with quoted names" {
+    let script = Script.shell_command("project tasks", "deploy", "bun run build && bun run deploy")
+    let launch = script.invocation_for(true, "/bin/sh")
+    assert launch.program == "cmd.exe"
+    assert std.text.join(launch.arguments, "|") == "/d|/c|bun run build && bun run deploy"
+    let hostile = Script { source: "package.json", name: "x", program: "npm", arguments: ["run", "x\" & del %TEMP% & \""] }
+    assert hostile.invocation_for(true, "").arguments[2] == "npm run \"x & del TEMP & \""
+}
+
+test "project tasks that repeat a manifest script are listed once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        write_project_file(dir.path(), "package.json", r#"{"packageManager":"bun@1","scripts":{"check":"lint","dev":"server"}}"#)?
+        let scripts = discover(dir.path())?
+        add_tasks(mut scripts, [("check", "bun run check"), ("dev", "bun run dev --open"), ("deploy", "ship"), ("deploy", "ship")])
+        let seen: Vec<str> = []
+        for script in scripts { seen.push("${script.source}|${script.name}|${script.command()}") }
+        assert std.text.join(seen, "\n") == "package.json|check|bun run check\npackage.json|dev|bun run dev\nproject tasks|dev|bun run dev --open\nproject tasks|deploy|ship"
+    }
+}
+
+test "a script finds programs that only the interactive shell file adds" {
+    if std.os.target_os() == 1u8 {
+        provide { ws.activity.Log.Null, std.sys.Host } {
+            let home = std.test.TempDir.new()?
+            defer home.close_quiet()
+            let programs = "${home.path()}/programs"
+            std.sys.Fs.make_dir_all(programs)?
+            // An empty script is enough: the exit code tells whether the shell found it.
+            write_project_file(programs, "only-in-interactive-path", "#!/bin/sh\n")?
+            let _ = ws.process.run(ws.process.Invocation { program: "chmod", arguments: ["755", "$programs/only-in-interactive-path"] })?
+            write_project_file(home.path(), ".zshrc", "export PATH=\"$programs:$$PATH\"\n")?
+            let launch = Script.shell_command("project tasks", "tool", "only-in-interactive-path").invocation_for(false, "/bin/zsh")
+            let arguments: Vec<str> = []
+            for argument in launch.arguments { arguments.push(argument.clone()) }
+            // `ZDOTDIR` keeps the settings of the person running the test out of it.
+            let output = ws.process.run(ws.process.Invocation {
+                program: launch.program.clone(),
+                arguments: move arguments,
+                environment: [
+                    ws.process.Variable { name: "HOME", value: home.path() },
+                    ws.process.Variable { name: "ZDOTDIR", value: home.path() },
+                    ws.process.Variable { name: "PATH", value: "/usr/bin:/bin" },
+                ],
+            })?
+            assert output.success
+        }
+    }
+}
+
+test "scripts are grouped by source and shared prefix" {
+    let scripts: Vec<Script> = []
+    for (source, name) in [("Cargo.toml", "build"), ("package.json", "android:install"), ("package.json", "android:test"), ("package.json", "api:diff"), ("package.json", "build"), ("package.json", "build:web"), ("package.json", "check"), ("project tasks", "deploy")] {
+        scripts.push(Script.shell_command(source, name, "true"))
+    }
+    let groups: Vec<str> = []
+    for found in group(scripts) {
+        let members: Vec<str> = []
+        for index in found.scripts { members.push("$index") }
+        groups.push("${found.title}=${std.text.join(members, ",")}")
+    }
+    assert std.text.join(groups, "|") == "Cargo.toml=0|package.json=3,6|package.json · android=1,2|package.json · build=4,5|Project tasks=7"
+}

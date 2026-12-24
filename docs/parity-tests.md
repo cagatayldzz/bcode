@@ -1176,107 +1176,107 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/terminal/tests/command_name.rs` (#12)
 
-- [ ] a_command_line_is_named_after_its_program
+- [x] a_command_line_is_named_after_its_program
 
 ## `crates/terminal/tests/dropped_files.rs` (#12)
 
-- [ ] dropped_file_paths_survive_shell_parsing_without_executing_their_contents
-- [ ] dropped_files_are_one_bracketed_paste_when_the_terminal_requests_it
+- [x] dropped_file_paths_survive_shell_parsing_without_executing_their_contents
+- [x] dropped_files_are_one_bracketed_paste_when_the_terminal_requests_it
 
 ## `crates/terminal/tests/environment.rs` (#12)
 
-- [ ] credentials_are_told_from_ordinary_variables
-- [ ] an_agent_starts_without_the_credentials_it_inherits
-- [ ] listed_and_granted_variables_stay
-- [ ] nothing_changes_without_credentials_or_with_an_ambiguous_program
-- [ ] a_real_process_does_not_see_the_removed_credential
+- [x] credentials_are_told_from_ordinary_variables
+- [x] an_agent_starts_without_the_credentials_it_inherits
+- [x] listed_and_granted_variables_stay
+- [x] nothing_changes_without_credentials_or_with_an_ambiguous_program
+- [x] a_real_process_does_not_see_the_removed_credential
 
 ## `crates/terminal/tests/keys.rs` (#12)
 
-- [ ] dropped_paths_are_escaped_as_separate_shell_arguments
-- [ ] dropped_paths_end_with_a_space_so_the_next_drop_does_not_glue_to_them
-- [ ] dropped_paths_keep_non_ascii_characters_unescaped
-- [ ] plain_text_is_sent_as_typed
-- [ ] option_keeps_typed_characters_for_non_us_layouts
-- [ ] control_letters_become_control_bytes
-- [ ] special_keys_use_escape_sequences
-- [ ] arrows_follow_the_cursor_mode_and_modifiers
-- [ ] option_and_command_arrows_move_by_word_and_line
-- [ ] paste_normalizes_newlines_and_brackets
-- [ ] control_reaches_keys_beyond_letters
-- [ ] bracketed_paste_cannot_end_itself_early
-- [ ] windows_paths_are_quoted_for_powershell
+- [x] dropped_paths_are_escaped_as_separate_shell_arguments
+- [x] dropped_paths_end_with_a_space_so_the_next_drop_does_not_glue_to_them
+- [x] dropped_paths_keep_non_ascii_characters_unescaped
+- [x] plain_text_is_sent_as_typed
+- [x] option_keeps_typed_characters_for_non_us_layouts
+- [x] control_letters_become_control_bytes
+- [x] special_keys_use_escape_sequences
+- [x] arrows_follow_the_cursor_mode_and_modifiers
+- [x] option_and_command_arrows_move_by_word_and_line
+- [x] paste_normalizes_newlines_and_brackets
+- [x] control_reaches_keys_beyond_letters
+- [x] bracketed_paste_cannot_end_itself_early
+- [x] windows_paths_are_quoted_for_powershell
 
 ## `crates/terminal/tests/mouse.rs` (#12)
 
-- [ ] sgr_reports_use_one_based_cells_and_tell_press_from_release
-- [ ] sgr_reports_wheel_motion_and_modifiers
-- [ ] legacy_reports_offset_by_32_and_stop_at_the_coordinate_limit
+- [x] sgr_reports_use_one_based_cells_and_tell_press_from_release
+- [x] sgr_reports_wheel_motion_and_modifiers
+- [x] legacy_reports_offset_by_32_and_stop_at_the_coordinate_limit
 
 ## `crates/terminal/tests/platform_smoke.rs` (#12)
 
-- [ ] output_and_the_exit_code_arrive
-- [ ] typed_input_reaches_the_program
-- [ ] folders_and_variables_are_passed_on
-- [ ] terminate_stops_the_program
-- [ ] a_dropped_path_is_read_by_the_default_shell
-- [ ] control_c_interrupts_the_running_program
+- [x] output_and_the_exit_code_arrive
+- [x] typed_input_reaches_the_program
+- [x] folders_and_variables_are_passed_on
+- [x] terminate_stops_the_program
+- [x] a_dropped_path_is_read_by_the_default_shell
+- [x] control_c_interrupts_the_running_program
 
 ## `crates/terminal/tests/project_scripts.rs` (#12)
 
-- [ ] discovers_package_scripts_with_the_configured_runner_before_consulting_lockfiles
-- [ ] uses_lockfiles_and_discovers_cargo_and_literal_make_targets
-- [ ] damaged_package_manifest_produces_a_useful_error
-- [ ] a_command_of_the_project_runs_as_one_shell_line_and_is_shown_as_that_line
-- [ ] windows_runs_scripts_through_cmd_with_quoted_names
-- [ ] project_tasks_that_repeat_a_manifest_script_are_listed_once
-- [ ] a_script_finds_programs_that_only_the_interactive_shell_file_adds
-- [ ] groups_scripts_by_source_and_shared_prefix
+- [x] discovers_package_scripts_with_the_configured_runner_before_consulting_lockfiles
+- [x] uses_lockfiles_and_discovers_cargo_and_literal_make_targets
+- [x] damaged_package_manifest_produces_a_useful_error
+- [x] a_command_of_the_project_runs_as_one_shell_line_and_is_shown_as_that_line
+- [x] windows_runs_scripts_through_cmd_with_quoted_names
+- [x] project_tasks_that_repeat_a_manifest_script_are_listed_once
+- [x] a_script_finds_programs_that_only_the_interactive_shell_file_adds
+- [x] groups_scripts_by_source_and_shared_prefix
 
 ## `crates/terminal/tests/session.rs` (#12)
 
-- [ ] scrolling_tracks_history_and_reports_viewport_changes
-- [ ] a_selection_keeps_its_anchor_when_the_viewport_scrolls
-- [ ] program_output_reaches_the_snapshot
-- [ ] faint_text_blends_with_its_cell_background
-- [ ] ansi_colors_follow_the_theme_and_true_colors_remain_unchanged
-- [ ] child_program_identifies_the_app_as_its_terminal
-- [ ] foreground_activity_returns_to_idle_when_the_shell_regains_control
-- [ ] a_title_can_report_task_completion_without_releasing_the_foreground
-- [ ] a_claude_code_title_reports_idle_and_working_states
-- [ ] links_are_resolved_from_terminal_cells
-- [ ] wrapped_file_paths_resolve_from_each_row
-- [ ] input_is_echoed_by_the_program
-- [ ] resize_changes_the_snapshot_size
-- [ ] background_color_queries_use_the_session_palette
-- [ ] reports_the_shell_working_directory
-- [ ] reads_the_shell_working_directory_on_demand
-- [ ] reads_the_directory_of_the_default_login_shell
-- [ ] programs_are_told_the_terminal_type_and_a_locale
-- [ ] mouse_and_screen_modes_follow_the_program
-- [ ] clearing_the_history_keeps_the_screen
-- [ ] text_that_wraps_is_marked_and_separate_lines_are_not
-- [ ] hyperlinks_report_the_cells_they_cover
-- [ ] clipboard_requests_from_programs_reach_the_interface
-- [ ] search_covers_history_and_ignores_case_unless_asked
-- [ ] revealing_a_hit_scrolls_to_it_and_highlights_mark_the_current_one
-- [ ] search_measures_wide_characters_in_cells
-- [ ] regex_search_handles_history_unicode_and_invalid_patterns
-- [ ] growing_keeps_a_prompt_that_followed_padded_row_on_its_own_line
-- [ ] repeated_resizes_reflow_padded_terminal_output_as_one_line
-- [ ] terminal_bell_is_reported_to_the_interface
-- [ ] a_finished_program_reports_its_exit_code
-- [ ] terminating_a_program_reports_a_signal_exit
-- [ ] history_is_bounded_by_the_requested_scrollback
-- [ ] a_flood_of_output_stays_within_the_scrollback
-- [ ] dropping_a_session_ends_its_shell
-- [ ] sustained_output_is_read_quickly_and_the_screen_is_intact
+- [x] scrolling_tracks_history_and_reports_viewport_changes
+- [x] a_selection_keeps_its_anchor_when_the_viewport_scrolls
+- [x] program_output_reaches_the_snapshot
+- [x] faint_text_blends_with_its_cell_background
+- [x] ansi_colors_follow_the_theme_and_true_colors_remain_unchanged
+- [x] child_program_identifies_the_app_as_its_terminal
+- [x] foreground_activity_returns_to_idle_when_the_shell_regains_control
+- [x] a_title_can_report_task_completion_without_releasing_the_foreground
+- [x] a_claude_code_title_reports_idle_and_working_states
+- [x] links_are_resolved_from_terminal_cells
+- [x] wrapped_file_paths_resolve_from_each_row
+- [x] input_is_echoed_by_the_program
+- [x] resize_changes_the_snapshot_size
+- [x] background_color_queries_use_the_session_palette
+- [x] reports_the_shell_working_directory
+- [x] reads_the_shell_working_directory_on_demand
+- [x] reads_the_directory_of_the_default_login_shell
+- [x] programs_are_told_the_terminal_type_and_a_locale
+- [x] mouse_and_screen_modes_follow_the_program
+- [x] clearing_the_history_keeps_the_screen
+- [x] text_that_wraps_is_marked_and_separate_lines_are_not
+- [x] hyperlinks_report_the_cells_they_cover
+- [x] clipboard_requests_from_programs_reach_the_interface
+- [x] search_covers_history_and_ignores_case_unless_asked
+- [x] revealing_a_hit_scrolls_to_it_and_highlights_mark_the_current_one
+- [x] search_measures_wide_characters_in_cells
+- [x] regex_search_handles_history_unicode_and_invalid_patterns
+- [x] growing_keeps_a_prompt_that_followed_padded_row_on_its_own_line
+- [x] repeated_resizes_reflow_padded_terminal_output_as_one_line
+- [x] terminal_bell_is_reported_to_the_interface
+- [x] a_finished_program_reports_its_exit_code
+- [x] terminating_a_program_reports_a_signal_exit
+- [x] history_is_bounded_by_the_requested_scrollback
+- [x] a_flood_of_output_stays_within_the_scrollback
+- [x] dropping_a_session_ends_its_shell (a session is linear, so it is closed instead of dropped)
+- [x] sustained_output_is_read_quickly_and_the_screen_is_intact
 
 ## `crates/terminal/tests/shell_integration.rs` (#12)
 
-- [ ] zsh_reports_commands_and_their_status
-- [ ] bash_reports_commands_and_their_status
-- [ ] tokens_keys_and_passwords_are_removed_from_text
+- [x] zsh_reports_commands_and_their_status
+- [x] bash_reports_commands_and_their_status
+- [x] tokens_keys_and_passwords_are_removed_from_text
 
 ## `crates/tracker/tests/services.rs` (#18)
 

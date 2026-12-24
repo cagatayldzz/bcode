@@ -1,0 +1,287 @@
+/// Discovers project commands without evaluating manifests or starting programs.
+namespace ws.terminal
+
+/// The largest manifest that is read.
+const MAX_MANIFEST_BYTES: u64 = 1048576
+
+/// A discovered project command with what is needed to start it.
+pub struct Script {
+    source: str
+    name: str
+    program: str
+    arguments: Vec<str>
+    body: Option<str> = .None
+}
+
+/// Why the scripts of a project could not be read; the message is shown to the user.
+pub struct ScriptError { message: str }
+
+/// A command a project lists itself (in the `tasks.json` of its config folder): one line for the shell,
+/// started only when the user picks it.
+pub fn Script.shell_command(source: str, name: str, command: str) -> Script {
+    Script { source: source.clone(), name: name.clone(), program: "sh", arguments: ["-c", command.clone()] }
+}
+
+/// The line of a shell command, when the script is one.
+fn Script.shell_line(s: Script) -> Option<str> {
+    if s.program == "sh" && s.arguments.len() == 2 && s.arguments[0] == "-c" { .Some(s.arguments[1].clone()) } else { .None }
+}
+
+/// The command shown and run for this task.
+pub fn Script.command(s: Script) -> str {
+    // A shell command is shown as the line it runs.
+    s.shell_line() ?? "${s.program} ${std.text.join(s.arguments, " ")}"
+}
+
+/// The program and arguments that run this command: through the interactive login shell for its `PATH`,
+/// or through `cmd.exe` on Windows.
+pub fn Script.invocation(s: Script, shell: str) -> Launch {
+    s.invocation_for(std.os.target_os() == 2u8, shell)
+}
+
+/// `Script.invocation` for the chosen system, so that both forms can be checked anywhere.
+pub fn Script.invocation_for(s: Script, windows: bool, shell: str) -> Launch {
+    if windows {
+        // `cmd.exe` finds the `.cmd` launchers of package managers, which cannot be started directly. It
+        // gets the line as written: a command of the project is already a line of its shell, and the words
+        // of a discovered script are quoted here.
+        let line = ""
+        if s.shell_line() is .Some(written) {
+            line = written.clone()
+        } else {
+            let words: Vec<str> = [quote_cmd(s.program)]
+            for argument in s.arguments { words.push(quote_cmd(argument)) }
+            line = std.text.join(words, " ")
+        }
+        return Launch { program: "cmd.exe", arguments: ["/d", "/c", move line] }
+    }
+    // Every script name stays a single literal argument: the login shell only runs `exec` with the words it
+    // is given. The shell is interactive as well as login: many people set their `PATH` in the interactive
+    // file (`.zshrc`, `.bashrc`), and a script has to find the same programs as a terminal does.
+    let arguments: Vec<str> = ["-ilc", "exec \"$$@\"", "project-script", s.program.clone()]
+    for argument in s.arguments { arguments.push(argument.clone()) }
+    Launch { program: shell.clone(), arguments: move arguments }
+}
+
+/// One word of a `cmd.exe` line. A script name comes from the project's manifest, so a character the
+/// shell would act on is put between quotes; the two that quoting does not disarm (`"` and `%`) are left
+/// out, and such a script fails instead of running something else.
+fn quote_cmd(word: str) -> str {
+    let kept = ""
+    let plain = true
+    for c in word.chars() {
+        // 34 `"`, 37 `%`; below 32 and 127..160 are control characters.
+        if c == 34 || c == 37 || c < 32 || (c >= 127 && c < 160) { continue }
+        push_scalar(mut kept, c)
+        let one = ""
+        push_scalar(mut one, c)
+        if !std.text.is_alphanumeric(c) && !"-_.:/\\@=+".contains(one) { plain = false }
+    }
+    if kept.len() > 0 && plain { kept } else { "\"$kept\"" }
+}
+
+/// Whether the text has a control character.
+fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+/// Whether the path is a regular file.
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// The text of a script manifest if present, keeping real filesystem errors.
+fn read_manifest(root: str, name: str) -> Option<str> needs { std.sys.Fs } fails { ScriptError } {
+    let path = "$root/$name"
+    let unreadable = "Could not read $name"
+    let found: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind, path: at } => match kind {
+            .NotFound => .None
+            _ => fail ScriptError { message: "$unreadable: ${std.sys.io(kind, at)}" }
+        }
+    }
+    let .Some(metadata) = found else { return .None }
+    if !(metadata.kind == .File) { fail ScriptError { message: "$unreadable: The manifest is not a regular file." } }
+    if metadata.len > MAX_MANIFEST_BYTES { fail ScriptError { message: "$unreadable: The manifest is too large." } }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, path: at } => fail ScriptError { message: "$unreadable: ${std.sys.io(kind, at)}" }
+        std.Malformed { .. } => fail ScriptError { message: "$unreadable: It is not UTF-8 text." }
+    }
+}
+
+/// The value of `key` in the members of a JSON object; the last one wins.
+fn member(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        if keys[i] == key { found = .Some(values[i].clone()) }
+    }
+    found
+}
+
+/// The package manager a project uses: the one its manifest names, else the one that wrote a lockfile.
+fn package_manager(root: str, named: Option<std.json.Value>) -> str needs { std.sys.Fs } {
+    if named is .Some(value) {
+        if value is .Str { value: text } {
+            for manager in ["bun", "pnpm", "yarn", "npm"] {
+                if text.starts_with("$manager@") { return manager.clone() }
+            }
+        }
+    }
+    for (lock, manager) in [("bun.lock", "bun"), ("bun.lockb", "bun"), ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm")] {
+        if is_file("$root/$lock") { return manager.clone() }
+    }
+    "npm"
+}
+
+/// The scripts of `package.json`.
+fn package_scripts(root: str, text: str, mut scripts: Vec<Script>) needs { std.sys.Fs } fails { ScriptError } {
+    let parsed: std.json.Value = try { std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 128)? } catch {
+        std.json.Bad { .. } => fail ScriptError { message: "Could not read package.json: It is not valid JSON." }
+    }
+    let .Object { keys, values } = parsed else { fail ScriptError { message: "package.json must contain a JSON object." } }
+    let manager = package_manager(root, member(keys, values, "packageManager"))
+    let .Some(entries) = member(keys, values, "scripts") else { return }
+    if entries is .Object { keys: names, values: bodies } {
+        for i in 0..names.len() {
+            let name = names[i].clone()
+            if bodies[i] is .Str { value: body } {
+                if name.len() == 0 || name.starts_with("-") || has_control(name) { continue }
+                scripts.push(Script { source: "package.json", name: name.clone(), program: manager.clone(), arguments: ["run", name.clone()], body: .Some(body.clone()) })
+            }
+        }
+    }
+}
+
+/// Whether a word names a literal make target.
+fn is_target(word: str) -> bool {
+    let first = true
+    for c in word.chars() {
+        let letter = c < 128 && (std.text.is_ascii_alpha(c.to_u8()) || std.text.is_ascii_digit(c.to_u8()))
+        // 95 `_`, 45 `-`, 46 `.`, 47 `/`.
+        if !letter && (first || (c != 95 && c != 45 && c != 46 && c != 47)) { return false }
+        first = false
+    }
+    !first
+}
+
+/// The targets of a Makefile, without repeats.
+fn make_targets(source: str, text: str, mut scripts: Vec<Script>) {
+    let seen: Set<str> = Set.new()
+    for line in std.text.split(text, "\n") {
+        // Recipes are indented.
+        if line.starts_with(" ") || line.starts_with("\t") { continue }
+        let parts = std.text.split(line, ":")
+        if parts.len() < 2 { continue }
+        let rest = line[parts[0].len() + 1..line.len()].clone()
+        // `NAME := value` and `NAME : = value` are variables.
+        if std.text.trim_start(rest).starts_with("=") || rest.starts_with(":=") { continue }
+        for target in std.text.split_whitespace(parts[0]) {
+            if is_target(target) && seen.insert(target.clone()) {
+                scripts.push(Script { source: source.clone(), name: target.clone(), program: "make", arguments: [target.clone()] })
+            }
+        }
+    }
+}
+
+/// Whether `a` sorts before `b`: by source, then by name.
+fn sorts_before(a: Script, b: Script) -> bool {
+    a.source < b.source || (a.source == b.source && a.name < b.name)
+}
+
+/// The script commands of the supported manifests in the project folder `root`.
+pub fn discover(root: str) -> Vec<Script> needs { std.sys.Fs } fails { ScriptError } {
+    let found: Vec<Script> = []
+    if read_manifest(root, "package.json")? is .Some(text) { package_scripts(root, text, mut found)? }
+    if is_file("$root/Cargo.toml") {
+        for name in ["build", "check", "test"] {
+            found.push(Script { source: "Cargo.toml", name: name.clone(), program: "cargo", arguments: [name.clone()] })
+        }
+    }
+    for source in ["GNUmakefile", "Makefile", "makefile"] {
+        let .Some(text) = read_manifest(root, source)? else { continue }
+        make_targets(source, text, mut found)
+        break ()
+    }
+    let sorted: Vec<Script> = []
+    for script in move found {
+        let at = sorted.len()
+        while at > 0 && sorts_before(script, sorted[at - 1]) { at -= 1 }
+        let _inserted: bool = try { std.Vec.insert(mut sorted, at, move script)?; true } catch { std.NotFound { .. } => false }
+    }
+    sorted
+}
+
+/// Adds the commands a project lists itself, as names and command lines, to the ones found in its
+/// manifests. A command already listed under the same name is left out: it would run the same thing, and
+/// the manifest's entry also knows its body.
+pub fn add_tasks(mut scripts: Vec<Script>, tasks: Vec<(str, str)>) {
+    for (name, command) in tasks {
+        // Both must match: the same name with another command is a different choice for the user.
+        let known = false
+        for script in scripts {
+            if script.name == name && script.command() == command.trim() { known = true }
+        }
+        if !known { scripts.push(Script.shell_command("project tasks", name, command)) }
+    }
+}
+
+/// One titled part of a list of scripts, as positions in that list.
+pub struct ScriptGroup { title: str, scripts: Vec<u64> }
+
+/// The part of a name before its first colon, when there is one.
+fn name_prefix(name: str) -> Option<str> {
+    let parts = std.text.split(name, ":")
+    if parts.len() < 2 || parts[0].len() == 0 { .None } else { .Some(parts[0].clone()) }
+}
+
+/// Where a script belongs: its source's position and the prefix it shares, empty for none.
+struct GroupKey { source: u64, prefix: str, scripts: Vec<u64> }
+
+/// Sorts a list of scripts into titled groups for a picker: one per source, and one more for each name
+/// prefix that several scripts of a source share (`android:test` and `android:release` go under
+/// `android`).
+pub fn group(scripts: Vec<Script>) -> Vec<ScriptGroup> {
+    // A name without a colon counts for itself, so that `build` and `build:web` make a pair.
+    let members: Map<str, u64> = Map.new()
+    for script in scripts {
+        let key = "${script.source}\n${name_prefix(script.name) ?? script.name.clone()}"
+        members.insert(key.clone(), (members.lookup(key) ?? 0) + 1)
+    }
+    // Sources keep the order they arrive in; inside one, the scripts without a group come first.
+    let sources: Vec<str> = []
+    let keys: Vec<GroupKey> = []
+    for index in 0..scripts.len() {
+        let origin = scripts[index].source.clone()
+        let source: u64 = 0
+        while source < sources.len() && sources[source] != origin { source += 1 }
+        if source == sources.len() { sources.push(origin.clone()) }
+        // A lone prefix gets no heading of its own: it would only add a line. The bare script of a prefix
+        // (`build` beside `build:web`) belongs with its variants.
+        let name = scripts[index].name.clone()
+        let prefix = ""
+        if name_prefix(name) is .Some(found) && (members.lookup("$origin\n$found") ?? 0) > 1 {
+            prefix = found.clone()
+        } else if (members.lookup("$origin\n$name") ?? 0) > 1 {
+            prefix = name.clone()
+        }
+        let at: u64 = 0
+        while at < keys.len() && (keys[at].source < source || (keys[at].source == source && keys[at].prefix < prefix)) { at += 1 }
+        if at < keys.len() && keys[at].source == source && keys[at].prefix == prefix {
+            keys[at].scripts.push(index)
+        } else {
+            let _inserted: bool = try { std.Vec.insert(mut keys, at, GroupKey { source, prefix: move prefix, scripts: [index] })?; true } catch { std.NotFound { .. } => false }
+        }
+    }
+    let groups: Vec<ScriptGroup> = []
+    for key in keys {
+        let source = if sources[key.source] == "project tasks" { "Project tasks" } else { sources[key.source].clone() }
+        let title = if key.prefix.len() > 0 { "$source · ${key.prefix}" } else { source.clone() }
+        let members_of: Vec<u64> = []
+        for index in key.scripts { members_of.push(index) }
+        groups.push(ScriptGroup { title: move title, scripts: move members_of })
+    }
+    groups
+}

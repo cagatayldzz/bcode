@@ -1,0 +1,85 @@
+/// Runs real zsh and bash shells with the integration and checks the command marks, that printed text
+/// cannot forge them, and that exported output is redacted.
+namespace ws.terminal
+
+/// An interactive shell with the integration and an empty home, so no settings of the person running the
+/// test apply.
+fn integrated_shell(program: str, move arguments: Vec<str>, home: str) -> Session needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let scripts = "$home/integration"
+    install_shell_integration("crates/terminal/shell", scripts)?
+    let options = SessionOptions {
+        program: .Some(Launch { program: program.clone(), arguments: move arguments }),
+        working_directory: home.clone(),
+        environment: [
+            Variable { name: "HOME", value: home.clone() },
+            Variable { name: "ZDOTDIR", value: home.clone() },
+            Variable { name: "API_TOKEN", value: "value-only-the-app-knows" },
+        ],
+        integration: move scripts,
+    }
+    Session.spawn(options, 100, 30)?
+}
+
+/// Pumps until `count` commands are recorded and the last has ended, keeping the titles seen.
+fn until_commands(mut s: Session, count: u64, mut titles: Vec<str>) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, ws.activity.Log } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < 15000000000 {
+        let commands = s.commands()
+        if commands.len() == count && commands[count - 1].status is .Some(_) { return }
+        for event in s.pump(20000000) {
+            if event is .Title(title) { titles.push(title.clone()) }
+        }
+    }
+}
+
+/// Types the commands one after another and checks what was recorded.
+fn check_shell(program: str, move arguments: Vec<str>) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, ws.activity.Log } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(program)? { return }
+    let home = std.test.TempDir.new()?
+    defer home.close_quiet()
+    let session = integrated_shell(program, move arguments, home.path())?
+    defer session.close()
+    let titles: Vec<str> = []
+    pump_for(mut session, 500000000)
+    session.write(text_bytes("echo one; echo two\r"))
+    until_commands(mut session, 1, mut titles)
+    session.write(text_bytes("false\r"))
+    until_commands(mut session, 2, mut titles)
+    // A forged mark and an ordinary title, printed by a program.
+    session.write(text_bytes("printf '\\033]2;si:guess:C:rm -rf /\\007\\033]2;plain title\\007'; echo key=$$SHELL_INTEGRATION_NONCE.\r"))
+    until_commands(mut session, 3, mut titles)
+    let commands = session.commands()
+    assert commands.len() == 3
+    assert commands[0].command == "echo one; echo two" && commands[0].status == .Some(0)
+    assert commands[1].command == "false" && commands[1].status == .Some(1)
+    assert commands[2].status == .Some(0)
+    for command in commands { assert !command.command.starts_with("rm -rf") }
+    assert titles.contains("plain title")
+    // Marks are not shown as titles.
+    for title in titles { assert !title.contains(":D:") }
+
+    session.write(text_bytes("echo $$API_TOKEN\r"))
+    until_commands(mut session, 4, mut titles)
+    let exported = session.redacted_text()
+    assert exported.contains("key=.") && exported.contains("[redacted]")
+    assert !exported.contains("value-only-the-app-knows")
+}
+
+test "zsh reports commands and their status" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        check_shell("/bin/zsh", ["-i"])?
+    }
+}
+
+test "bash reports commands and their status" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        check_shell("/bin/bash", ["--noprofile", "--norc", "-i"])?
+    }
+}
+
+test "tokens, keys and passwords are removed from text" {
+    let text = "export API_TOKEN=abc123\ncurl -H 'Authorization: Bearer abc.def' https://user:hunter2@host/x\nghp_0123456789abcdef plain\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\ndone\n"
+    let redacted = redact(text, [])
+    for secret in ["abc123", "abc.def", "hunter2", "ghp_0123456789", "AAAA"] { assert !redacted.contains(secret) }
+    assert redacted.contains("plain") && redacted.ends_with("done\n") && redacted.contains("https://user:[redacted]@host/x")
+}

@@ -1,0 +1,141 @@
+/// Command boundaries and exit status from the shell. A small script, loaded into zsh and bash, sends a
+/// mark before a command runs and another when it ends, as title sequences that carry a key only that
+/// shell was given. Titles with another key stay ordinary titles, so text that a program or a file prints
+/// cannot add commands to the history.
+namespace ws.terminal
+
+/// The most commands a session remembers.
+pub const MAX_COMMANDS: u64 = 500
+
+/// The most characters of one command that are kept.
+const MAX_COMMAND_CHARS: u64 = 4000
+
+/// What the scripts send instead of `;`, which would end the sequence early.
+const SEMICOLON: u32 = 0xF03B
+
+/// The script files, relative to the folder that holds them.
+const INTEGRATION_FILES: [str; 2] = ["zsh/.zshenv", "integration.bash"]
+
+/// One command the shell ran.
+pub struct CommandRecord {
+    /// Counts up through the session, so that a list can name its rows.
+    number: u64
+    command: str
+    /// The exit status; `.None` while it runs.
+    status: Option<i32>
+    /// How long it took, in nanoseconds; `.None` while it runs.
+    duration_ns: Option<u64>
+}
+
+/// The commands of one session and the key its marks have to carry.
+struct CommandLog {
+    nonce: str = ""
+    records: Vec<CommandRecord> = []
+    started_ns: Option<u64> = .None
+    next: u64 = 0
+}
+
+/// Takes a title if it is a mark of this session, at the session time `now_ns`. `false` leaves it to be
+/// shown as a title.
+fn CommandLog.observe(mut log: CommandLog, title: str, now_ns: u64) -> bool {
+    if log.nonce.len() == 0 { return false }
+    let prefix = "si:${log.nonce}:"
+    if !title.starts_with(prefix) { return false }
+    let mark = title[prefix.len()..title.len()].clone()
+    if mark.starts_with("C:") {
+        let command = ""
+        let count: u64 = 0
+        for c in mark[2..mark.len()].chars() {
+            if count == MAX_COMMAND_CHARS { break () }
+            count += 1
+            let character: u32 = if c == SEMICOLON { 59 } else { c }
+            // Control characters (C0, delete and C1) are left out.
+            if character < 32 || (character >= 127 && character < 160) { continue }
+            push_scalar(mut command, character)
+        }
+        if log.records.len() == MAX_COMMANDS {
+            let _dropped: bool = try { let _ = std.Vec.remove(mut log.records, 0)?; true } catch { std.NotFound { .. } => false }
+        }
+        log.next += 1
+        log.records.push(CommandRecord { number: log.next, command: move command, status: .None, duration_ns: .None })
+        log.started_ns = .Some(now_ns)
+    } else if mark.starts_with("D:") {
+        let count = log.records.len()
+        if count > 0 && log.started_ns is .Some(started) {
+            log.started_ns = .None
+            if parse_status(mark[2..mark.len()].clone()) is .Some(status) {
+                log.records[count - 1].status = .Some(status)
+                log.records[count - 1].duration_ns = .Some(now_ns - started)
+            }
+        }
+    }
+    true
+}
+
+/// The exit status in a mark, or `.None` when it is not a number.
+fn parse_status(text: str) -> Option<i32> {
+    try { .Some(std.num.parse_i32(text.trim())?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow => .None
+    }
+}
+
+/// The commands, oldest first.
+fn CommandLog.list(log: CommandLog) -> Vec<CommandRecord> {
+    let copy: Vec<CommandRecord> = []
+    for record in log.records {
+        copy.push(CommandRecord { number: record.number, command: record.command.clone(), status: record.status, duration_ns: record.duration_ns })
+    }
+    copy
+}
+
+/// Copies the integration scripts from `source` (the shipped `shell` folder) into `folder`, leaving files
+/// that already hold them alone.
+pub fn install_shell_integration(source: str, folder: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("$folder/zsh")?
+    for name in INTEGRATION_FILES {
+        let text = std.sys.Fs.read_text("$source/$name")?
+        let file = "$folder/$name"
+        let same = std.sys.Fs.exists(file)? && std.sys.Fs.read_text(file)? == text
+        if !same { std.sys.write_text(file, text)? }
+    }
+}
+
+/// A key that printed output cannot guess.
+fn new_nonce() -> str needs { std.sys.Random, std.sys.Clock } {
+    let made: Option<std.Uuid> = try { .Some(std.Uuid.v4()?) } catch { std.os.Errno { .. } => .None }
+    match made {
+        .Some(id) => "$id".replace("-", "")
+        // Without randomness from the system the marks are not accepted at all.
+        .None => ""
+    }
+}
+
+/// The value of `name` among `environment`, then among the app's own variables.
+fn inherited(name: str, environment: Vec<Variable>) -> Option<str> needs { std.sys.Env } {
+    for variable in environment {
+        if variable.name == name { return .Some(variable.value.clone()) }
+    }
+    std.sys.Env.var(name)
+}
+
+/// The variables that make the shell `shell` load the integration in `folder`; none for other shells.
+fn integration_environment(shell: str, folder: str, nonce: str, environment: Vec<Variable>) -> Vec<Variable> needs { std.sys.Env } {
+    let parts = std.text.split(shell, "/")
+    let name = parts[parts.len() - 1].clone()
+    let variables: Vec<Variable> = [Variable { name: "SHELL_INTEGRATION_NONCE", value: nonce.clone() }]
+    if name == "zsh" {
+        variables.push(Variable { name: "SHELL_INTEGRATION_ZDOTDIR", value: inherited("ZDOTDIR", environment) ?? "" })
+        variables.push(Variable { name: "ZDOTDIR", value: "$folder/zsh" })
+    } else if name == "bash" {
+        variables.push(Variable { name: "SHELL_INTEGRATION_SCRIPT", value: "$folder/integration.bash" })
+        let own = match inherited("PROMPT_COMMAND", environment) {
+            .Some(command) => ";$command"
+            .None => ""
+        }
+        variables.push(Variable { name: "PROMPT_COMMAND", value: ". \"$$SHELL_INTEGRATION_SCRIPT\"$own" })
+    } else {
+        return []
+    }
+    variables
+}

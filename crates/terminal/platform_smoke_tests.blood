@@ -1,0 +1,82 @@
+/// The terminal behaviour every supported system has to show through its own pseudo-terminal: output and
+/// exit code, typed input, working folders with spaces and non-ASCII names, added variables, and stopping a
+/// program. The Windows variants of gcode are left out: the port is macOS only.
+namespace ws.terminal
+
+/// A session of 200 by 20 cells running `script` in the system's own shell.
+fn smoke(script: str, directory: str, move environment: Vec<Variable>) -> Session needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let program: Option<Launch> = .Some(Launch { program: "/bin/sh", arguments: ["-c", script.clone()] })
+    Session.spawn(SessionOptions { program, working_directory: directory.clone(), environment: move environment }, 200, 20)?
+}
+
+test "output and the exit code arrive" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = smoke("echo ready; sleep 2; exit 3", "", [])?
+        defer session.close()
+        until_text(mut session, "ready")
+        assert until_exit(mut session).contains(.Exit(.Some(3)))
+    }
+}
+
+test "typed input reaches the program" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = smoke("read line; echo got:$$line; sleep 30", "", [])?
+        defer session.close()
+        session.write(text_bytes("hello\r"))
+        until_text(mut session, "got:hello")
+    }
+}
+
+test "folders and variables are passed on" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer temp.close_quiet()
+        let folder = "${temp.path()}/smoke dir ü"
+        std.sys.Fs.make_dir_all(folder)?
+        let session = smoke("pwd; echo value:$$SMOKE_VALUE; sleep 30", folder, [Variable { name: "SMOKE_VALUE", value: "kept" }])?
+        defer session.close()
+        until_text(mut session, "smoke dir ü")
+        until_text(mut session, "value:kept")
+    }
+}
+
+test "terminate stops the program" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer temp.close_quiet()
+        let session = smoke("echo started; sleep 3; echo late>late.txt", temp.path(), [])?
+        defer session.close()
+        until_text(mut session, "started")
+        session.terminate()?
+        pump_for(mut session, 5000000000)
+        assert !std.sys.Fs.exists("${temp.path()}/late.txt")?
+    }
+}
+
+test "a dropped path is read by the default shell" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer temp.close_quiet()
+        let folder = "${temp.path()}/drop dir ü"
+        std.sys.Fs.make_dir_all(folder)?
+        let file = "$folder/it's $$(a) file.txt"
+        std.sys.write_text(file, "dropped-ok")?
+        let argument = dropped_paths([file.clone()])
+        let session = smoke("cat $argument; sleep 30", "", [])?
+        defer session.close()
+        until_text(mut session, "dropped-ok")
+    }
+}
+
+test "control-C interrupts the running program" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        // The key is pressed only once the program that waits has shown that it runs.
+        let session = smoke("echo waiting; sleep 60", "", [])?
+        defer session.close()
+        until_text(mut session, "waiting")
+        let .Some(interrupt) = encode_key("c", .None, Modifiers { control: true }, false) else { std.test.fail_msg("no byte"); return }
+        session.write(interrupt.view_of())
+        // The program ends well before its own minute is over.
+        let _ = until_exit(mut session)
+    }
+}

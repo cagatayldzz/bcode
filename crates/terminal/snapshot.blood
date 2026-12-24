@@ -1,0 +1,255 @@
+/// The visible terminal cells, the cursor and runs of cells with matching styles.
+namespace ws.terminal
+
+/// A run of cells that share one style.
+pub struct Span {
+    text: str
+    foreground: Rgb
+    /// `.None` is the default background.
+    background: Option<Rgb>
+    bold: bool
+    italic: bool
+    underline: bool
+    strikeout: bool
+}
+
+/// How the cursor is drawn.
+@derive(Copy, Eq, Show)
+pub enum CursorShape {
+    /// Drawn by swapping the colors of its cell, so the snapshot already shows it.
+    Block
+    Underline
+    Beam
+}
+
+/// Where the cursor is, in viewport cells.
+@derive(Copy, Eq, Show)
+pub struct Cursor { line: u64, column: u64, shape: CursorShape }
+
+/// The visible screen, one list of spans per line.
+pub struct Snapshot {
+    lines: Vec<Vec<Span>> = []
+    cursor: Option<Cursor> = .None
+    columns: u64 = 0
+    /// Lines scrolled back from the bottom; `0` follows the live output.
+    scrolled: u64 = 0
+    /// Number of lines available above the live screen.
+    history_size: u64 = 0
+    /// Explicit OSC 8 hyperlink targets by viewport cell (see `cell_key`); most screens have none.
+    hyperlinks: Map<u64, str>
+    /// Whether each line continues on the next one because the text wrapped, not because of a newline.
+    wrapped: Vec<bool> = []
+    /// The cells each character of a line covers, in the order of its spans' characters.
+    widths: Vec<Vec<u64>> = []
+}
+
+/// A link under a cell and the cell range `start..end` it covers.
+pub struct LinkRange { target: str, start: u64, end: u64 }
+
+/// The key of a viewport cell in `hyperlinks`.
+fn cell_key(line: u64, column: u64) -> u64 {
+    (line << 32u64) | column
+}
+
+/// The explicit or plain link under a viewport cell.
+pub fn Snapshot.link_at(s: Snapshot, line: u64, column: u64) -> Option<str> {
+    match s.link_range_at(line, column) {
+        .Some(link) => .Some(link.target.clone())
+        .None => .None
+    }
+}
+
+/// A character of a logical line with the cells it covers.
+@derive(Copy)
+struct LineChar { character: u32, column: u64, width: u64 }
+
+/// The link under a viewport cell with the cells it covers on that line.
+pub fn Snapshot.link_range_at(s: Snapshot, line: u64, column: u64) -> Option<LinkRange> {
+    if s.hyperlinks.lookup(cell_key(line, column)) is .Some(link) {
+        let start = column
+        while start > 0 && s.same_link(line, start - 1, link) { start -= 1 }
+        let end = column + 1
+        while s.same_link(line, end, link) { end += 1 }
+        return .Some(LinkRange { target: link.clone(), start, end })
+    }
+    if line >= s.lines.len() { return .None }
+    // The logical line runs over every row joined to this one by wrapping.
+    let first = line
+    while first > 0 && s.wrapped[first - 1] { first -= 1 }
+    let last = line
+    while s.wrapped[last] && last + 1 < s.lines.len() { last += 1 }
+    let chars: Vec<LineChar> = []
+    let line_start: u64 = 0
+    let line_end: u64 = 0
+    let width: u64 = 0
+    for index in first..last + 1 {
+        if index == line { line_start = width }
+        let at: u64 = 0
+        let row: Vec<LineChar> = []
+        for span in s.lines[index] {
+            for c in span.text.chars() {
+                row.push(LineChar { character: c, column: 0, width: s.widths[index][at] })
+                at += 1
+            }
+        }
+        // A row that does not wrap ends at its last non-blank character.
+        let count = row.len()
+        if !s.wrapped[index] {
+            while count > 0 && is_blank(row[count - 1].character) { count -= 1 }
+        }
+        for i in 0..count {
+            chars.push(LineChar { character: row[i].character, column: width, width: row[i].width })
+            width += row[i].width
+        }
+        if index == line { line_end = width }
+    }
+    let target_column = line_start + column
+    if target_column >= line_end { return .None }
+    let begin: u64 = 0
+    while begin < chars.len() {
+        if is_blank(chars[begin].character) {
+            begin += 1
+            continue
+        }
+        let stop = begin
+        while stop < chars.len() && !is_blank(chars[stop].character) { stop += 1 }
+        if link_in_word(chars, begin, stop, target_column) is .Some(found) {
+            let from = if found.start > line_start { found.start - line_start } else { 0 }
+            let to = if found.end < line_end { found.end - line_start } else { line_end - line_start }
+            return .Some(LinkRange { target: found.target.clone(), start: from, end: to })
+        }
+        begin = stop
+    }
+    .None
+}
+
+/// Whether the cell carries the given explicit link.
+fn Snapshot.same_link(s: Snapshot, line: u64, column: u64, link: str) -> bool {
+    match s.hyperlinks.lookup(cell_key(line, column)) {
+        .Some(other) => other == link
+        .None => false
+    }
+}
+
+/// Whether the character separates words.
+fn is_blank(c: u32) -> bool {
+    match std.text.Char.check(c) {
+        .Some(character) => std.text.is_whitespace(character)
+        .None => false
+    }
+}
+
+/// The text of the characters `from..to`.
+fn text_of(chars: Vec<LineChar>, from: u64, to: u64) -> str {
+    let text = ""
+    for i in from..to { push_scalar(mut text, chars[i].character) }
+    text
+}
+
+/// The link inside the word `begin..stop`, when `column` falls on it. Columns are of the logical line.
+fn link_in_word(chars: Vec<LineChar>, begin: u64, stop: u64, column: u64) -> Option<LinkRange> {
+    // Where the link starts: at a web address anywhere in the word, or at a path after opening marks.
+    let prefix: Option<u64> = .None
+    for marker in ["https://", "http://"] {
+        for i in begin..stop {
+            if text_of(chars, i, stop).starts_with(marker) {
+                prefix = .Some(i)
+                break ()
+            }
+        }
+        if prefix is .Some(_) { break () }
+    }
+    if prefix is .None {
+        let i = begin
+        while i < stop && is_opening(chars[i].character) { i += 1 }
+        let rest = text_of(chars, i, stop)
+        if rest.starts_with("/") || rest.starts_with("./") || rest.starts_with("../") || rest.starts_with("~/") { prefix = .Some(i) }
+    }
+    let .Some(from) = prefix else { return .None }
+    let to = stop
+    while to > from && is_closing(chars[to - 1].character) { to -= 1 }
+    if to == from { return .None }
+    let start = chars[from].column
+    let end = chars[to - 1].column + chars[to - 1].width
+    if column < start || column >= end { return .None }
+    .Some(LinkRange { target: text_of(chars, from, to), start, end })
+}
+
+/// `(`, `[`, `{`, `<`, `"` and `'`.
+fn is_opening(c: u32) -> bool {
+    c == 40 || c == 91 || c == 123 || c == 60 || c == 34 || c == 39
+}
+
+/// `.`, `,`, `;`, `:`, `!`, `?`, `)`, `]`, `}`, `>`, `"` and `'`.
+fn is_closing(c: u32) -> bool {
+    c == 46 || c == 44 || c == 59 || c == 58 || c == 33 || c == 63 || c == 41 || c == 93 || c == 125 || c == 62 || c == 34 || c == 39
+}
+
+/// The text of one line without styling, with trailing blanks removed.
+pub fn Snapshot.line_text(s: Snapshot, line: u64) -> str {
+    if line >= s.lines.len() { return "" }
+    let text = ""
+    for span in s.lines[line] { text.push(span.text) }
+    std.text.trim_end(text)
+}
+
+/// The whole screen as text.
+pub fn Snapshot.text(s: Snapshot) -> str {
+    let lines: Vec<str> = []
+    for line in 0..s.lines.len() { lines.push(s.line_text(line)) }
+    std.text.join(lines, "\n")
+}
+
+/// A cell reduced to what rendering needs.
+struct Glyph {
+    /// The character and any combining marks; empty for the second cell of a wide character.
+    text: str
+    width: u64
+    foreground: Rgb
+    background: Option<Rgb>
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    strikeout: bool = false
+}
+
+/// Swaps foreground and background, as for inverse video and the cursor.
+fn Glyph.invert(mut g: Glyph, palette: Palette) {
+    let background = g.background ?? palette.background
+    g.background = .Some(g.foreground)
+    g.foreground = background
+}
+
+/// Whether two cells can share a draw run.
+fn Span.matches(s: Span, g: Glyph) -> bool {
+    s.foreground == g.foreground && s.background == g.background && s.bold == g.bold && s.italic == g.italic
+        && s.underline == g.underline && s.strikeout == g.strikeout
+}
+
+/// Groups a row of glyphs into spans of equal style, and lists the cells each character covers.
+fn spans(row: Vec<Glyph>, mut widths: Vec<u64>) -> Vec<Span> {
+    let result: Vec<Span> = []
+    for glyph in row {
+        if glyph.text.len() == 0 { continue }
+        let first = true
+        for _c in glyph.text.chars() {
+            widths.push(if first { glyph.width } else { 0 })
+            first = false
+        }
+        let count = result.len()
+        if count > 0 && result[count - 1].matches(glyph) {
+            result[count - 1].text.push(glyph.text)
+        } else {
+            result.push(Span {
+                text: glyph.text.clone(),
+                foreground: glyph.foreground,
+                background: glyph.background,
+                bold: glyph.bold,
+                italic: glyph.italic,
+                underline: glyph.underline,
+                strikeout: glyph.strikeout,
+            })
+        }
+    }
+    result
+}

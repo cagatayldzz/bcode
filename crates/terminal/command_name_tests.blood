@@ -1,0 +1,9 @@
+namespace ws.terminal
+
+test "a command line is named after its program" {
+    assert command_name("/usr/local/bin/helper --resume") == .Some("helper")
+    assert command_name("node /usr/local/bin/helper.js") == .Some("helper")
+    assert command_name("bun run dev") == .Some("bun")
+    assert command_name("-zsh") == .Some("zsh")
+    assert command_name("  ") == .None
+}

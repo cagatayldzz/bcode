@@ -1,0 +1,66 @@
+/// Encodes terminal mouse events in the reporting mode the child process asked for.
+namespace ws.terminal
+
+/// The mouse button (or wheel direction) of a mouse report.
+@derive(Copy, Eq, Show)
+pub enum MouseButton {
+    Left
+    Middle
+    Right
+    /// Motion with no button held.
+    None
+    WheelUp
+    WheelDown
+}
+
+/// What the mouse did.
+@derive(Copy, Eq, Show)
+pub enum MouseAction {
+    Press
+    Release
+    /// Motion with a button held.
+    Drag
+    /// Motion with no button held.
+    Move
+}
+
+/// A mouse event in zero-based terminal cells.
+@derive(Copy, Eq, Show)
+pub struct MouseEvent {
+    button: MouseButton
+    action: MouseAction
+    column: u64
+    line: u64
+    modifiers: Modifiers = Modifiers {}
+}
+
+/// Encodes a mouse event for programs that asked for mouse reporting.
+///
+/// `sgr` selects the SGR encoding (`CSI < ... M`), which has no coordinate limit; the legacy encoding
+/// cannot address cells past column or line 222 and gives `.None` there.
+pub fn encode_mouse(event: MouseEvent, sgr: bool) -> Option<Vec<u8>> {
+    let code: u64 = match event.button {
+        .Left => 0
+        .Middle => 1
+        .Right => 2
+        .None => 3
+        .WheelUp => 64
+        .WheelDown => 65
+    }
+    let moving = event.action == .Drag || event.action == .Move
+    if !sgr && event.action == .Release {
+        // The legacy encoding cannot say which button was released.
+        code = 3
+    } else if moving {
+        code += 32
+    }
+    if event.modifiers.shift { code += 4 }
+    if event.modifiers.alt { code += 8 }
+    if event.modifiers.control { code += 16 }
+    if sgr {
+        let last = if event.action == .Release { "m" } else { "M" }
+        return .Some(text_bytes("\x1b[<$code;${event.column + 1};${event.line + 1}$last"))
+    }
+    if event.column >= 223 || event.line >= 223 { return .None }
+    .Some([27u8, 91u8, 77u8, (32 + code).to_u8(), (33 + event.column).to_u8(), (33 + event.line).to_u8()])
+}

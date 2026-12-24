@@ -1,0 +1,17 @@
+/// `ws.terminal`: a shell session (PTY and terminal emulation), input encoding and project scripts.
+Package {
+    name: "ws.terminal"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ws.activity" }
+        Dep { name: "ws.process" }
+        Dep { name: "ws.product" }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random]
+    // No native code of its own: the PTY of `pty` reads and writes through libc, which only a package
+    // that declares FFI may wire up.
+    ffi: .Some { value: Ffi { symbols: [] } }
+}

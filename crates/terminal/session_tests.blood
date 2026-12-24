@@ -1,0 +1,563 @@
+namespace ws.terminal
+
+/// A session of 40 by 5 cells running `script` in `/bin/sh`.
+fn start(script: str) -> Session needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    Session.spawn(SessionOptions { program: .Some(Launch { program: "/bin/sh", arguments: ["-c", script.clone()] }) }, 40, 5)?
+}
+
+/// Pumps until the program ends and gives the events of that time.
+fn until_exit(mut s: Session) -> Vec<SessionEvent> needs { std.test.Asserts, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, ws.activity.Log } {
+    let seen: Vec<SessionEvent> = []
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < 20000000000 {
+        let ended = false
+        for event in s.pump(100000000) {
+            if event is .Exit(_) { ended = true }
+            seen.push(event.clone())
+        }
+        if ended { return seen }
+    }
+    std.test.fail_msg("the program did not exit")
+    seen
+}
+
+/// Pumps for up to `seconds` until the screen shows `text`; fails with what it shows instead.
+fn until_text(mut s: Session, text: str) needs { std.test.Asserts, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, ws.activity.Log } {
+    let timer = std.time.Timer.start()
+    loop {
+        let screen = s.snapshot(Palette.dark()).text()
+        if screen.contains(text) { return }
+        if timer.elapsed_ns() > 20000000000 {
+            std.test.fail_msg("the screen never showed $text:\n$screen")
+            return
+        }
+        let _ = s.pump(20000000)
+    }
+}
+
+/// Pumps for the given time.
+fn pump_for(mut s: Session, ns: u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, ws.activity.Log } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < ns { let _ = s.pump(10000000) }
+}
+
+/// The first span of a line that holds `text`.
+fn span_with(snapshot: Snapshot, line: u64, text: str) -> u64 needs { std.test.Asserts } {
+    for i in 0..snapshot.lines[line].len() {
+        if snapshot.lines[line][i].text.contains(text) { return i }
+    }
+    std.test.fail_msg("no span holds $text")
+    0
+}
+
+/// Thirty numbered lines, more than the screen holds.
+const THIRTY: str = "i=0; while [ $$i -lt 30 ]; do echo line$$i; i=$$((i + 1)); done"
+
+/// The same with a searchable word.
+const NEEDLES: str = "i=0; while [ $$i -lt 30 ]; do echo Needle$$i; i=$$((i + 1)); done"
+
+test "scrolling tracks history and reports viewport changes" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start(THIRTY)?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let history = session.snapshot(Palette.light()).history_size
+        assert history > 0
+        assert session.scroll_to(1000000)
+        assert session.snapshot(Palette.light()).scrolled == history
+        assert !session.scroll(1)
+        assert session.scroll_to(0)
+        assert !session.scroll_to(0)
+        assert session.snapshot(Palette.light()).scrolled == 0
+    }
+}
+
+test "a selection keeps its anchor when the viewport scrolls" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start(THIRTY)?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let top = session.selection_viewport().top
+        let end = Position { row: top + 3, column: 6 }
+        assert session.scroll(8)
+        let view = session.selection_viewport()
+        let begin = Position { row: view.top, column: 2 }
+        assert end.row >= view.top + view.rows
+        let lines = std.text.split(session.selection_text(begin, end), "\n")
+        assert lines[0] == "ne18"
+        assert lines[lines.len() - 1] == "line29"
+        assert lines.contains("line24")
+    }
+}
+
+test "program output reaches the snapshot" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf 'hello\\n\\033[31mred\\033[0m'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let snapshot = session.snapshot(Palette.light())
+        assert snapshot.line_text(0) == "hello"
+        assert snapshot.line_text(1).starts_with("red")
+        assert snapshot.lines[1][span_with(snapshot, 1, "red")].foreground != Palette.light().foreground
+    }
+}
+
+test "faint text blends with its cell background" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '\\033[2m59\\033[22m 60 \\033[41;2m61\\033[0m'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        for palette in [Palette.light(), Palette.dark()] {
+            let snapshot = session.snapshot(palette)
+            assert snapshot.lines[0][span_with(snapshot, 0, "59")].foreground.r == blend(palette.foreground.r, palette.background.r)
+            assert snapshot.lines[0][span_with(snapshot, 0, "60")].foreground == palette.foreground
+            assert snapshot.lines[0][span_with(snapshot, 0, "61")].foreground.r == blend(palette.foreground.r, palette.ansi[1].r)
+        }
+    }
+}
+
+test "ANSI colors follow the theme and true colors remain unchanged" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '\\033[31mred\\033[0m \\033[38;2;12;34;56;48;2;23;45;67mcustom\\033[0m'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        for palette in [Palette.light(), Palette.dark()] {
+            let snapshot = session.snapshot(palette)
+            assert snapshot.lines[0][span_with(snapshot, 0, "red")].foreground == palette.ansi[1]
+            let custom = span_with(snapshot, 0, "custom")
+            assert snapshot.lines[0][custom].foreground == Rgb.new(12, 34, 56)
+            assert snapshot.lines[0][custom].background == .Some(Rgb.new(23, 45, 67))
+        }
+    }
+}
+
+test "a child program identifies the app as its terminal" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '%s:%s' \"$$TERM_PROGRAM\" \"$$TERM_PROGRAM_VERSION\"")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        assert session.snapshot(Palette.light()).text().contains("${ws.product.NAME}:")
+    }
+}
+
+test "foreground activity returns to idle when the shell regains control" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = Session.spawn(SessionOptions { program: .Some(Launch { program: "/bin/sh", arguments: ["-i"] }) }, 80, 8)?
+        defer session.close()
+        session.write(text_bytes("set -m; printf 'shell-%s\\n' ready\n"))
+        until_text(mut session, "shell-ready")
+        assert !session.has_foreground_job()
+        check_foreground_activity(mut session)
+        session.write(text_bytes("exit\n"))
+        let _ = until_exit(mut session)
+    }
+}
+
+/// A silent job counts while it runs and no longer after it is interrupted.
+fn check_foreground_activity(mut session: Session) needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, ws.activity.Log } {
+    session.write(text_bytes("sleep 30\n"))
+    let timer = std.time.Timer.start()
+    while !session.has_foreground_job() && timer.elapsed_ns() < 5000000000 { pump_for(mut session, 20000000) }
+    // The foreground job is visible even when it is silent.
+    assert session.has_foreground_job()
+    session.write([3u8])
+    let interrupted = std.time.Timer.start()
+    while session.has_foreground_job() && interrupted.elapsed_ns() < 5000000000 { pump_for(mut session, 20000000) }
+    assert !session.has_foreground_job()
+}
+
+/// Pumps until the program sets the given title.
+fn until_title(mut s: Session, title: str) needs { std.test.Asserts, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, ws.activity.Log } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < 5000000000 {
+        for event in s.pump(20000000) {
+            if event == .Title(title.clone()) { return }
+        }
+    }
+    std.test.fail_msg("the program did not set the title $title")
+}
+
+test "a title can report task completion without releasing the foreground" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start(
+            "set -m\n/bin/sh -c 'printf \"\\033]0;⠋ Example | project\\007\"; read -r line; printf \"\\033]0;Example | project\\007\"; read -r line; printf \"\\033]0;⠙ Example | project\\007\"; read -r line; printf \"\\033]0;Example | project\\007\"; read -r line'\n/bin/sh -c 'printf \"\\033]0;Next command\\007\"; read -r line'\nprintf done",
+        )?
+        defer session.close()
+        for (title, busy) in [("⠋ Example | project", true), ("Example | project", false), ("⠙ Example | project", true), ("Example | project", false), ("Next command", true)] {
+            until_title(mut session, title)
+            assert session.has_foreground_job() == busy
+            session.write(text_bytes("next\n"))
+        }
+        let _ = until_exit(mut session)
+    }
+}
+
+test "a Claude Code title reports idle and working states" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start(
+            "set -m\n/bin/sh -c 'printf \"\\033]0;✳ Claude Code\\007\"; read -r line; printf \"\\033]0;⠂ Claude Code\\007\"; read -r line; printf \"\\033]0;✳ Claude Code\\007\"; read -r line'\nprintf done",
+        )?
+        defer session.close()
+        for (title, busy) in [("✳ Claude Code", false), ("⠂ Claude Code", true), ("✳ Claude Code", false)] {
+            until_title(mut session, title)
+            assert session.has_foreground_job() == busy
+            // Working or waiting, the program holds a conversation.
+            let .Some(group) = session.foreground_group() else { std.test.fail_msg("no foreground group"); return }
+            assert session.is_conversation(group)
+            session.write(text_bytes("next\n"))
+        }
+        let _ = until_exit(mut session)
+    }
+}
+
+test "links are resolved from terminal cells" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '界 https://example.com/path).\\n\\033]8;;https://example.org/target\\007label\\033]8;;\\007\\n(/tmp/example)'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let snapshot = session.snapshot(Palette.light())
+        assert snapshot.link_at(0, 3) == .Some("https://example.com/path")
+        assert snapshot.link_at(0, 0) == .None
+        assert snapshot.link_at(1, 1) == .Some("https://example.org/target")
+        assert snapshot.link_at(2, 2) == .Some("/tmp/example")
+    }
+}
+
+test "wrapped file paths resolve from each row" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf 'Open /private/tmp/claude-501/example/scratchpad/icon-a.png now'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let snapshot = session.snapshot(Palette.light())
+        let expected: Option<str> = .Some("/private/tmp/claude-501/example/scratchpad/icon-a.png")
+        assert snapshot.link_at(0, 6) == expected
+        assert snapshot.link_at(1, 2) == expected
+        let .Some(range) = snapshot.link_range_at(0, 6) else { std.test.fail_msg("no link"); return }
+        assert range.start == 5 && range.end == 40
+        assert snapshot.link_at(1, 19) == .None
+    }
+}
+
+test "input is echoed by the program" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("read line; printf \"got:%s\" \"$$line\"")?
+        defer session.close()
+        session.write(text_bytes("abc\r"))
+        let _ = until_exit(mut session)
+        assert session.snapshot(Palette.light()).text().contains("got:abc")
+    }
+}
+
+test "resize changes the snapshot size" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("sleep 0.2")?
+        defer session.close()
+        let _changed = session.resize(60, 8)
+        let snapshot = session.snapshot(Palette.dark())
+        assert snapshot.columns == 60 && snapshot.lines.len() == 8
+        let _ = until_exit(mut session)
+    }
+}
+
+/// The two hexadecimal digits of a channel.
+fn hex_pair(value: u8) -> str {
+    let digits = "0123456789abcdef"
+    let high = (value / 16u8).to_u64()
+    let low = (value % 16u8).to_u64()
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+test "background color queries use the session palette" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        for palette in [Palette.light(), Palette.dark()] {
+            let r = hex_pair(palette.background.r)
+            let g = hex_pair(palette.background.g)
+            let b = hex_pair(palette.background.b)
+            let expected = "$r$r/$g$g/$b$b"
+            let script = "import os,select,termios,tty; tty.setraw(0); os.write(1, b'\\x1b]11;?\\x07'); r,_,_=select.select([0],[],[],3); data=os.read(0,128) if r else b''; os.write(1, b'MATCH' if b'$expected' in data else b'MISMATCH')"
+            let session = Session.spawn(SessionOptions { program: .Some(Launch { program: "python3", arguments: ["-c", move script] }), palette: .Some(palette) }, 40, 5)?
+            defer session.close()
+            let _ = until_exit(mut session)
+            let text = session.snapshot(palette).text()
+            assert text.contains("MATCH") && !text.contains("MISMATCH")
+        }
+    }
+}
+
+test "the shell working directory is reported once after requests close together" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("cd /tmp; printf ready; sleep 6")?
+        defer session.close()
+        until_text(mut session, "ready")
+        for _ in 0..50 { session.refresh_directory() }
+        let found: Vec<str> = []
+        let timer = std.time.Timer.start()
+        while timer.elapsed_ns() < 2000000000 {
+            for event in session.pump(50000000) {
+                if event is .Directory(path) { found.push(path.clone()) }
+            }
+        }
+        // `/tmp` is a link to `/private/tmp` on macOS.
+        assert found.len() == 1 && found[0].ends_with("/tmp")
+        // Requests that never stop arriving are still answered.
+        let answered = false
+        let steady = std.time.Timer.start()
+        while !answered && steady.elapsed_ns() < 1500000000 {
+            session.refresh_directory()
+            for event in session.pump(20000000) {
+                if event is .Directory(_) { answered = true }
+            }
+        }
+        assert answered
+        let .Some(directory) = session.current_directory() else { std.test.fail_msg("no shell directory"); return }
+        assert directory.ends_with("/tmp")
+    }
+}
+
+test "the directory of the default login shell is read" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = Session.spawn(SessionOptions {}, 40, 5)?
+        defer session.close()
+        pump_for(mut session, 1500000000)
+        session.write(text_bytes("cd /tmp\n"))
+        let timer = std.time.Timer.start()
+        while timer.elapsed_ns() < 5000000000 {
+            if session.current_directory() is .Some(directory) && directory.ends_with("/tmp") {
+                assert !session.has_foreground_job()
+                check_foreground_activity(mut session)
+                return
+            }
+            pump_for(mut session, 100000000)
+        }
+        std.test.fail_msg("the shell directory was not found")
+    }
+}
+
+test "programs are told the terminal type and a locale" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '%s|%s' \"$$TERM\" \"$${LANG:-none}\"")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let text = session.snapshot(Palette.light()).text()
+        assert text.starts_with("xterm-256color|")
+        assert !std.text.trim_end(text).ends_with("|none")
+    }
+}
+
+test "mouse and screen modes follow the program" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '\\033[?1002h\\033[?1006h\\033[?1049h'; sleep 2")?
+        defer session.close()
+        let timer = std.time.Timer.start()
+        while timer.elapsed_ns() < 5000000000 && !session.modes().alt_screen { pump_for(mut session, 20000000) }
+        let modes = session.modes()
+        assert modes.mouse_drag && modes.sgr_mouse && modes.alt_screen && modes.mouse_reporting()
+        assert !modes.mouse_motion && !modes.focus_reporting
+    }
+}
+
+test "clearing the history keeps the screen" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start(THIRTY)?
+        defer session.close()
+        let _ = until_exit(mut session)
+        assert session.snapshot(Palette.light()).history_size > 0
+        session.clear_history()
+        let snapshot = session.snapshot(Palette.light())
+        assert snapshot.history_size == 0 && snapshot.scrolled == 0
+        assert snapshot.text().contains("line29")
+    }
+}
+
+test "text that wraps is marked and separate lines are not" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '%050d\\nshort' 7")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let snapshot = session.snapshot(Palette.light())
+        assert snapshot.wrapped[0] && !snapshot.wrapped[1] && !snapshot.wrapped[2]
+    }
+}
+
+test "hyperlinks report the cells they cover" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf 'go \\033]8;;https://example.org/\\007here\\033]8;;\\007 now'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let snapshot = session.snapshot(Palette.light())
+        assert snapshot.text().contains("now")
+        let .Some(range) = snapshot.link_range_at(0, 5) else { std.test.fail_msg("no link"); return }
+        assert range.target == "https://example.org/" && range.start == 3 && range.end == 7
+        assert snapshot.link_range_at(0, 8) is .None
+    }
+}
+
+test "clipboard requests from programs reach the interface" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '\\033]52;c;aGVsbG8=\\007'; sleep 1")?
+        defer session.close()
+        assert until_exit(mut session).contains(.ClipboardStore("hello"))
+    }
+}
+
+test "search covers history and ignores case unless asked" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start(NEEDLES)?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let hits = session.find("needle1", false)
+        assert hits.len() == 11
+        // The oldest hit lives in the history.
+        assert hits[0].line < 0
+        assert hits[0].start == 0 && hits[0].end == 7
+        assert session.find("needle1", true).len() == 0
+        assert session.find("", false).len() == 0
+    }
+}
+
+test "revealing a hit scrolls to it and highlights mark the current one" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start(NEEDLES)?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let oldest = session.find("needle", false)[0]
+        for highlight in session.highlights("needle", false, .None) { assert !highlight.current }
+        assert session.reveal(oldest)
+        assert !session.reveal(oldest)
+        let current: Vec<Highlight> = []
+        for highlight in session.highlights("needle", false, .Some(oldest)) {
+            if highlight.current { current.push(highlight) }
+        }
+        assert current.len() == 1 && current[0].start == 0 && current[0].end == 6
+    }
+}
+
+test "search measures wide characters in cells" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf 'a界b 界b'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let hits = session.find("界b", true)
+        assert hits.len() == 2
+        assert hits[0].start == 1 && hits[0].end == 4 && hits[1].start == 5 && hits[1].end == 8
+    }
+}
+
+test "regex search handles history, unicode and invalid patterns" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("i=0; while [ $$i -lt 30 ]; do echo 界Needle$$i; i=$$((i + 1)); done")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let hits = session.find_regex("界needle(1[0-2])", false)?
+        assert hits.len() == 3
+        assert hits[0].line < 0
+        assert hits[0].start == 0 && hits[0].end == 10
+        let refused = try {
+            let _ = session.find_regex("[", true)?
+            false
+        } catch {
+            regex.Refused { .. } => true
+        }
+        assert refused
+        assert session.find_regex("^", true)?.len() == 0
+    }
+}
+
+test "growing keeps a prompt that followed a padded row on its own line" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        // The shell shows an inverse prompt marker and fills the rest of the row with spaces.
+        let session = start("printf '^C\\033[7m%%\\033[27m%40s\\r%39s\\rPROMPT' '' ''")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        assert session.resize(80, 5)
+        let snapshot = session.snapshot(Palette.light())
+        assert !snapshot.line_text(0).contains("PROMPT")
+        assert snapshot.line_text(1).starts_with("PROMPT")
+    }
+}
+
+test "repeated resizes reflow padded terminal output as one line" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '%-40s%s\\nPROMPT' 'left column' 'right column'")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let expected = "left column                             right column"
+        for width in [72u64, 40u64, 80u64, 32u64, 72u64] {
+            assert session.resize(width, 5)
+            if width >= expected.len() { assert session.find(expected, true).len() == 1 }
+        }
+    }
+}
+
+test "the terminal bell is reported to the interface" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("printf '\\a'; sleep 1")?
+        defer session.close()
+        assert until_exit(mut session).contains(.Bell)
+    }
+}
+
+test "a finished program reports its exit code" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("exit 7")?
+        defer session.close()
+        assert until_exit(mut session).contains(.Exit(.Some(7)))
+    }
+}
+
+test "terminating a program reports a signal exit" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("while :; do sleep 1; done")?
+        defer session.close()
+        session.terminate()?
+        assert until_exit(mut session).contains(.Exit(.Some(137)))
+    }
+}
+
+test "history is bounded by the requested scrollback" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let script = "i=0; while [ $$i -lt 2000 ]; do echo line$$i; i=$$((i+1)); done"
+        let session = Session.spawn(SessionOptions { program: .Some(Launch { program: "/bin/sh", arguments: ["-c", move script] }), scrollback: .Some(100) }, 80, 10)?
+        defer session.close()
+        let _ = until_exit(mut session)
+        // The last line is found; the first has been dropped from a history of a hundred lines.
+        assert session.find("line1999", true).len() > 0
+        assert session.find("line500", true).len() == 0
+    }
+}
+
+test "a flood of output stays within the scrollback" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = Session.spawn(SessionOptions { program: .Some(Launch { program: "/bin/sh", arguments: ["-c", "seq 1 200000"] }), scrollback: .Some(500) }, 40, 5)?
+        defer session.close()
+        let _ = until_exit(mut session)
+        let snapshot = session.snapshot(Palette.light())
+        assert snapshot.text().contains("200000")
+        assert snapshot.history_size == 500
+    }
+}
+
+test "closing a session ends its shell" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let marker = "${dir.path()}/hung-up"
+        let session = start("trap 'echo bye > $marker; exit 0' HUP; echo ready; while :; do sleep 0.05; done")?
+        until_text(mut session, "ready")
+        session.close()
+        let timer = std.time.Timer.start()
+        while !std.sys.Fs.exists(marker)? && timer.elapsed_ns() < 5000000000 { std.sys.Clock.sleep(std.time.nanos(20000000)) }
+        assert std.sys.Fs.exists(marker)?
+    }
+}
+
+test "sustained output is read and the screen is intact" {
+    provide { pty.PtySys, std.os.Libc, ws.activity.Log.Null, std.sys.Host } {
+        let session = start("seq 1 999999; echo end-of-output")?
+        defer session.close()
+        let _ = until_exit(mut session)
+        // Nothing was lost or torn: the last numbers are still in order above the marker.
+        let text = session.snapshot(Palette.light()).text()
+        assert text.contains("999998") && text.contains("999999") && text.contains("end-of-output")
+    }
+}

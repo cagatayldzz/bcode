@@ -1,0 +1,211 @@
+/// Converts key press, paste and file drop input into bytes for the terminal session.
+namespace ws.terminal
+
+/// The modifier keys held with a key press.
+@derive(Copy, Eq, Show)
+pub struct Modifiers {
+    control: bool = false
+    alt: bool = false
+    shift: bool = false
+    /// The Command key.
+    command: bool = false
+}
+
+/// The xterm modifier parameter (`1 + shift + 2*alt + 4*control`), or `.None` when none is held.
+fn Modifiers.xterm(m: Modifiers) -> Option<u64> {
+    let value: u64 = 1
+    if m.shift { value += 1 }
+    if m.alt { value += 2 }
+    if m.control { value += 4 }
+    if value > 1 { .Some(value) } else { .None }
+}
+
+/// The bytes of a text.
+fn text_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+/// Encodes a key press as the bytes a terminal program expects.
+///
+/// `key` is the key name (`"a"`, `"enter"`, `"left"`, ...) and `text` the text the key types, if any.
+/// Option (alt) with text sends the typed text, so characters such as `@` on non-US layouts still work;
+/// Option with the arrow and backspace keys moves by word, as in most terminals. `.None` for keys that
+/// send nothing.
+pub fn encode_key(key: str, text: Option<str>, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    if mods.command {
+        if key == "left" { return .Some([1u8]) }
+        if key == "right" { return .Some([5u8]) }
+        if key == "backspace" { return .Some([21u8]) }
+        return .None
+    }
+    if named_key(key, mods, app_cursor) is .Some(sequence) { return .Some(text_bytes(sequence)) }
+    // The key's only character, when its name is one character long.
+    let single: Option<u32> = .None
+    let count: u64 = 0
+    for c in key.chars() {
+        single = .Some(c)
+        count += 1
+    }
+    if count != 1 { single = .None }
+    if mods.control {
+        let byte: Option<u8> = if key == "space" { .Some(0u8) } else if single is .Some(c) { control_byte(c) } else { .None }
+        let .Some(value) = byte else { return .None }
+        // Control with Option sends the control byte behind an escape, like the Meta key in xterm.
+        return if mods.alt { .Some([27u8, value]) } else { .Some([value]) }
+    }
+    if key == "space" { return .Some([32u8]) }
+    if text is .Some(typed) && typed.len() > 0 { return .Some(text_bytes(typed)) }
+    if single is .Some(_) && !mods.alt { .Some(text_bytes(key)) } else { .None }
+}
+
+/// Wraps pasted text in bracketed-paste markers when the program asked for them.
+pub fn paste_bytes(text: str, bracketed: bool) -> Vec<u8> {
+    let normal = text.replace("\r\n", "\r").replace("\n", "\r")
+    if bracketed {
+        // A pasted escape could end the bracket early and run the rest as typed commands.
+        let safe = normal.replace("\x1b", "")
+        text_bytes("\x1b[200~$safe\x1b[201~")
+    } else {
+        text_bytes(normal)
+    }
+}
+
+/// Formats dropped paths as arguments of the system's default shell (PowerShell on Windows, a POSIX
+/// shell elsewhere) without executing them. Each path is followed by a space, as terminals do, so a
+/// second drop does not run into the first path.
+pub fn dropped_paths(paths: Vec<str>) -> str {
+    dropped_paths_for(std.os.target_os() == 2u8, paths)
+}
+
+/// `dropped_paths` for the chosen system, so that both quoting styles can be checked anywhere.
+pub fn dropped_paths_for(windows: bool, paths: Vec<str>) -> str {
+    let joined = ""
+    for path in paths {
+        joined.push(if windows { quote_powershell(path) } else { escape_posix(path) })
+        joined.push(" ")
+    }
+    joined
+}
+
+/// Whether the character is an ASCII letter or digit.
+fn is_ascii_word(c: u32) -> bool {
+    c < 128 && (std.text.is_ascii_digit(c.to_u8()) || std.text.is_ascii_alpha(c.to_u8()))
+}
+
+/// A POSIX shell argument: the ASCII characters a shell could act on get a backslash.
+fn escape_posix(text: str) -> str {
+    let escaped = ""
+    for c in text.chars() {
+        // Shells only split words at ASCII whitespace, so letters like `ş` or the narrow no-break space
+        // in macOS screenshot names stay as they are; a backslash before them would end up in the path of
+        // programs that read the pasted text themselves.
+        // 47 `/`, 46 `.`, 95 `_`, 45 `-`.
+        if c < 128 && !is_ascii_word(c) && c != 47 && c != 46 && c != 95 && c != 45 { escaped.push("\\") }
+        push_scalar(mut escaped, c)
+    }
+    escaped
+}
+
+/// Whether the character is one PowerShell reads as a single quote.
+fn is_powershell_quote(c: u32) -> bool {
+    c == 39 || (c >= 0x2018 && c <= 0x201B)
+}
+
+/// A PowerShell argument. The backslash is a path separator there, not an escape, so a path that needs
+/// protection goes between single quotes, inside which nothing is expanded and a quote is written twice.
+fn quote_powershell(text: str) -> str {
+    let plain = true
+    let quoted = false
+    for c in text.chars() {
+        // 92 `\`, 47 `/`, 46 `.`, 58 `:`, 95 `_`, 45 `-`.
+        if c < 128 && !is_ascii_word(c) && c != 92 && c != 47 && c != 46 && c != 58 && c != 95 && c != 45 { plain = false }
+        // PowerShell reads the typographic single quotes as quotes too.
+        if c >= 0x2018 && c <= 0x201B { quoted = true }
+    }
+    if plain && !quoted { return text.clone() }
+    let argument = "'"
+    for c in text.chars() {
+        if is_powershell_quote(c) { push_scalar(mut argument, c) }
+        push_scalar(mut argument, c)
+    }
+    argument.push("'")
+    argument
+}
+
+/// The terminal control byte a key character stands for.
+fn control_byte(c: u32) -> Option<u8> {
+    if c >= 128 { return .None }
+    let lower = std.text.ascii_lower(c.to_u8())
+    if lower >= 97u8 && lower <= 122u8 { return .Some(lower - 96u8) }
+    match lower {
+        // `@`, space and `2`.
+        64u8 | 32u8 | 50u8 => .Some(0u8)
+        // `[` and `3`.
+        91u8 | 51u8 => .Some(27u8)
+        // `\` and `4`.
+        92u8 | 52u8 => .Some(28u8)
+        // `]` and `5`.
+        93u8 | 53u8 => .Some(29u8)
+        // `^` and `6`.
+        94u8 | 54u8 => .Some(30u8)
+        // `_`, `/`, `-` and `7`.
+        95u8 | 47u8 | 45u8 | 55u8 => .Some(31u8)
+        // `8`.
+        56u8 => .Some(127u8)
+        _ => .None
+    }
+}
+
+/// A CSI sequence with the modifier parameter when a modifier is held.
+fn csi(code: str, ending: str, mods: Modifiers) -> str {
+    match mods.xterm() {
+        .Some(modifier) => "\x1b[$code;$modifier$ending"
+        .None => "\x1b[$code$ending"
+    }
+}
+
+/// An arrow, home or end key, which follows the application cursor mode.
+fn cursor_key(ending: str, mods: Modifiers, app_cursor: bool) -> str {
+    if mods.xterm() is .None && app_cursor { "\x1bO$ending" } else { csi(if mods.xterm() is .Some(_) { "1" } else { "" }, ending, mods) }
+}
+
+/// F1 through F4, whose plain form differs from the modified one.
+fn function_low(ending: str, mods: Modifiers) -> str {
+    match mods.xterm() {
+        .Some(modifier) => "\x1b[1;$modifier$ending"
+        .None => "\x1bO$ending"
+    }
+}
+
+/// The sequence of a special key, or `.None` for a key that types text.
+fn named_key(key: str, mods: Modifiers, app_cursor: bool) -> Option<str> {
+    if key == "enter" { return .Some(if mods.shift && !mods.alt && !mods.control { "\x1b[13;2u" } else { "\r" }) }
+    if key == "tab" { return .Some(if mods.shift { "\x1b[Z" } else { "\t" }) }
+    if key == "escape" { return .Some("\x1b") }
+    if key == "backspace" { return .Some(if mods.alt { "\x1b\x7f" } else { "\x7f" }) }
+    if key == "left" && mods.alt && !mods.control { return .Some("\x1bb") }
+    if key == "right" && mods.alt && !mods.control { return .Some("\x1bf") }
+    if key == "up" { return .Some(cursor_key("A", mods, app_cursor)) }
+    if key == "down" { return .Some(cursor_key("B", mods, app_cursor)) }
+    if key == "right" { return .Some(cursor_key("C", mods, app_cursor)) }
+    if key == "left" { return .Some(cursor_key("D", mods, app_cursor)) }
+    if key == "home" { return .Some(cursor_key("H", mods, app_cursor)) }
+    if key == "end" { return .Some(cursor_key("F", mods, app_cursor)) }
+    if key == "delete" { return .Some(csi("3", "~", mods)) }
+    if key == "pageup" { return .Some(csi("5", "~", mods)) }
+    if key == "pagedown" { return .Some(csi("6", "~", mods)) }
+    if key == "insert" { return .Some(csi("2", "~", mods)) }
+    if key == "f1" { return .Some(function_low("P", mods)) }
+    if key == "f2" { return .Some(function_low("Q", mods)) }
+    if key == "f3" { return .Some(function_low("R", mods)) }
+    if key == "f4" { return .Some(function_low("S", mods)) }
+    if key == "f5" { return .Some(csi("15", "~", mods)) }
+    if key == "f6" { return .Some(csi("17", "~", mods)) }
+    if key == "f7" { return .Some(csi("18", "~", mods)) }
+    if key == "f8" { return .Some(csi("19", "~", mods)) }
+    if key == "f9" { return .Some(csi("20", "~", mods)) }
+    if key == "f10" { return .Some(csi("21", "~", mods)) }
+    if key == "f11" { return .Some(csi("23", "~", mods)) }
+    if key == "f12" { return .Some(csi("24", "~", mods)) }
+    .None
+}

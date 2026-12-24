@@ -1,0 +1,98 @@
+namespace ws.terminal
+
+/// What stands in place of something removed.
+const REDACTED: str = "[redacted]"
+
+/// How tokens of common services start.
+const TOKEN_STARTS: [str; 12] = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-", "sk-", "xoxb-", "xoxp-", "AKIA", "ASIA", "AIza"]
+
+/// `text` with every known value, token-like word, credential assignment, authorization header, URL
+/// password and private key block replaced. It errs on the side of removing; it cannot promise to find
+/// every secret.
+pub fn redact(text: str, known: Vec<str>) -> str {
+    let in_key = false
+    let lines: Vec<str> = []
+    let parts = std.text.split(text, "\n")
+    // A final newline does not start another line.
+    let count = if text.ends_with("\n") || text.len() == 0 { parts.len() - 1 } else { parts.len() }
+    for i in 0..count {
+        let line = std.text.strip_suffix(parts[i], "\r") ?? parts[i].clone()
+        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            in_key = true
+            lines.push(REDACTED.clone())
+        }
+        if in_key {
+            in_key = !(line.contains("-----END") && line.contains("PRIVATE KEY"))
+            continue
+        }
+        for value in known {
+            if value.len() >= 4 { line = line.replace(value, REDACTED) }
+        }
+        lines.push(redact_words(line))
+    }
+    let result = std.text.join(lines, "\n")
+    if text.ends_with("\n") { result.push("\n") }
+    result
+}
+
+/// Replaces the secret-looking words of one line, keeping its spacing.
+fn redact_words(line: str) -> str {
+    let result = ""
+    // Set after `Bearer`, `Basic` or a lone credential flag: the next word is the secret.
+    let secret_follows = false
+    let word = ""
+    for c in line.chars() {
+        if std.text.is_whitespace(c) {
+            secret_follows = push_word(mut result, word, secret_follows)
+            word = ""
+            push_scalar(mut result, c)
+        } else {
+            push_scalar(mut word, c)
+        }
+    }
+    let _ = push_word(mut result, word, secret_follows)
+    result
+}
+
+/// Appends one word, redacted when needed, and says whether the next word is a secret.
+fn push_word(mut result: str, word: str, secret_follows: bool) -> bool {
+    if word.len() == 0 { return secret_follows }
+    if secret_follows { result.push(REDACTED) } else { result.push(redact_word(word) ?? word.clone()) }
+    let bare = word.replace("\"", "").replace("'", "")
+    bare == "Bearer" || bare == "Basic" || bare == "--password" || bare == "--token"
+}
+
+/// The replacement of one word, when it holds a secret.
+fn redact_word(word: str) -> Option<str> {
+    let bare = word.clone()
+    while bare.starts_with("\"") || bare.starts_with("'") { bare = bare[1..bare.len()].clone() }
+    for start in TOKEN_STARTS {
+        if bare.starts_with(start) && bare.len() >= start.len() + 8 { return .Some(REDACTED.clone()) }
+    }
+    // `NAME=value` written together, for names that hold credentials.
+    let assignment = std.text.split(word, "=")
+    if assignment.len() > 1 {
+        let name = assignment[0].clone()
+        let flagless = name.clone()
+        while flagless.starts_with("-") { flagless = flagless[1..flagless.len()].clone() }
+        if word.len() > name.len() + 1 && ws.activity.is_credential_name(flagless) { return .Some("$name=$REDACTED") }
+    }
+    // `scheme://user:password@host`
+    redact_url(word)
+}
+
+/// The URL with its password replaced, when the word is one that carries a login.
+fn redact_url(word: str) -> Option<str> {
+    let parts = std.text.split(word, "://")
+    if parts.len() < 2 { return .None }
+    let scheme = parts[0].clone()
+    let rest = word[scheme.len() + 3..word.len()].clone()
+    let logins = std.text.split(rest, "@")
+    if logins.len() < 2 { return .None }
+    let login = logins[0].clone()
+    let host = rest[login.len() + 1..rest.len()].clone()
+    let users = std.text.split(login, ":")
+    if users.len() < 2 || login.contains("/") { return .None }
+    let user = users[0].clone()
+    .Some("$scheme://$user:$REDACTED@$host")
+}

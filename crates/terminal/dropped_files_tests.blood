@@ -1,0 +1,18 @@
+namespace ws.terminal
+
+test "dropped file paths survive shell parsing without executing their contents" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let paths: Vec<str> = ["/tmp/a file.png", "/tmp/it's $$(printf injected).png", "/tmp/görsel; *.png"]
+        let input = dropped_paths_for(false, paths)
+        let script = "set -- $input\nprintf '%s\\n' \"$$@\""
+        let output = ws.process.run(ws.process.Invocation { program: "sh", arguments: ["-c", move script] })?
+        assert output.success
+        assert output.stdout == "${std.text.join(paths, "\n")}\n"
+    }
+}
+
+test "dropped files are one bracketed paste when the terminal requests it" {
+    let input = dropped_paths_for(false, ["/tmp/first image.png", "/tmp/second.png"])
+    assert paste_bytes(input, true) == text_bytes("\x1b[200~/tmp/first\\ image.png /tmp/second.png \x1b[201~")
+    assert paste_bytes(input, false) == text_bytes(input)
+}

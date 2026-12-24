@@ -1,0 +1,33 @@
+namespace ws.terminal
+
+/// A program and its arguments.
+pub struct Launch { program: str, arguments: Vec<str> = [] }
+
+/// The launch of `program` without the credential variables of `inherited` (the names of the
+/// environment the program would inherit). Names in `allowed` (the user's opt-in) and in `granted`
+/// (secrets the user gave this kind of process) stay. `env -u` removes the variables after the
+/// process was set up, so nothing in the app's own environment changes. The program is unchanged when
+/// there is nothing to remove, or when its name cannot be told apart from an `env` assignment.
+pub fn without_credentials(move program: Launch, inherited: Vec<str>, allowed: Vec<str>, granted: Vec<str>) -> Launch {
+    let keep: Set<str> = Set.new()
+    for name in allowed { let _ = keep.insert(std.text.ascii_upper_str(name)) }
+    for name in granted { let _ = keep.insert(std.text.ascii_upper_str(name)) }
+    let removed: Vec<str> = []
+    for name in inherited {
+        if ws.activity.is_credential_name(name) && !keep.contains(std.text.ascii_upper_str(name)) { removed.push(name.clone()) }
+    }
+    removed.sort()
+    if removed.len() == 0 || program.program.contains("=") || program.program.starts_with("-") { return program }
+    let arguments: Vec<str> = []
+    let previous = ""
+    for name in removed {
+        // The names are sorted, so a repeated one follows itself.
+        if name == previous { continue }
+        previous = name.clone()
+        arguments.push("-u")
+        arguments.push(name.clone())
+    }
+    arguments.push(program.program.clone())
+    for argument in program.arguments { arguments.push(argument.clone()) }
+    Launch { program: "/usr/bin/env", arguments: move arguments }
+}
