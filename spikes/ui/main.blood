@@ -11,6 +11,7 @@ pub enum Msg {
     ToggleSecond
     CloseSecond
     Page(i64)
+    Scrolled(f32)
     Select(u64)
     Draft(str)
 }
@@ -72,6 +73,14 @@ pub fn draw_primary(s: State, mut v: ui.View<Msg>) {
                     v.on_click(.Select(r))
                 }
             }
+            // The engine scrolls only `v.scroll` itself; a list takes the wheel through its own handler,
+            // attached after the list is closed.
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.Scrolled(dy))
+                    _ => .Pass
+                }
+            })
         }
         v.col("split", ui.Box { w: .Fixed(5.0), h: .Fill, style: line }) { mut v =>
             v.spacer("grip", .Fill, .Fill)
@@ -108,6 +117,7 @@ pub fn apply(mut s: State, move msg: Msg) {
         .Page(dir) => {
             let _ = s.list.scroll_by(if dir > 0 { 660.0 } else { -660.0 })
         }
+        .Scrolled(dy) => { let _ = s.list.scroll_by(dy) }
         .Select(r) => s.selected = r
         .Draft(x) => s.draft = x
     }

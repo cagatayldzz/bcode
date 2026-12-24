@@ -2,9 +2,12 @@
 
 Question: can `pkg/ui` of Blood 0.0.22 carry the interface of gcode `v0.104.0`?
 
-**Verdict: go, on two conditions.** Virtual lists must become scrollable (#43) and the macOS platform gaps must be
-closed (#22). Both probably mean a pinned, patched copy of `pkg/ui`. Typing latency, a real Turkish keyboard and
-VoiceOver are **not verified yet**, so #3 stays open and the verdict is provisional.
+**Verdict: go, on one condition:** the macOS platform gaps must be closed (#22) by changing Blood's `pkg/ui`; how this repository takes that change is not decided yet.
+Typing latency, a real Turkish keyboard and VoiceOver are **not verified yet**, so #3 stays open and the verdict is
+provisional.
+
+**Correction:** the first version of this note said a virtual list could not be scrolled with a wheel (#43). That was
+wrong. `v.on_input` delivers wheel input, and the release needs no change for it.
 
 The prototype is in `spikes/ui`. It is not a workspace member and CI does not build it.
 
@@ -24,7 +27,7 @@ In the app: `cmd+t` switches light and dark, `cmd+n` opens the second window, `P
 | Multiple windows | works (`ui.app.Runner`) | headless test |
 | Rail, side panel, main area | works | headless render |
 | Resizable split | works (`v.on_drag`) | headless test |
-| 100k-row virtual list | draws; keyboard paging and row clicks work | headless test |
+| 100k-row virtual list | draws; wheel (through `v.on_input`), keyboard paging and row clicks work | headless test |
 | Window shortcuts | work | headless test |
 | Turkish text and IME composition | work at the engine input level | headless test |
 | Light and dark | works when the app picks it | headless test (state only; only dark was rendered) |
@@ -33,8 +36,8 @@ In the app: `cmd+t` switches light and dark, `cmd+n` opens the second window, `P
 
 | Gap | Owner |
 | --- | --- |
-| No wheel or trackpad scrolling for `v.list` | #43 |
-| `VList.measured` is unreachable from `ui.app.Runner`, so row heights must be exact | #43 |
+| `VList.measured` is unreachable from `ui.app.Runner`, so row heights must be exact | #23 |
+| IME and dead keys are active only in text fields, not in `v.on_input` nodes (read from `mac/shell_mac.m`) | #25 |
 | Right and middle clicks do not reach the app | #22 |
 | Menu bar is fixed; no Dock menu, no file drag and drop | #22 |
 | System light/dark appearance is not reported | #22 |
