@@ -6,6 +6,7 @@ crates/app          ws.app: startup
 crates/product      ws.product: the product's name, generated from product.toml
 tools/genproduct    ws.genproduct: writes crates/product/generated.blood
 product.toml        the one place the product's name is written
+docs/decisions      recorded design decisions
 spikes/ui           throwaway UI prototype (#3); outside the workspace
 spikes/editor       built-in editor benchmark (#4); outside the workspace
 ```
