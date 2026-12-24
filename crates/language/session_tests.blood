@@ -1,0 +1,287 @@
+namespace ws.language
+
+/// The absolute path of a stand-in program; tests run from the workspace root.
+fn fixture_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve("crates/language/fixtures/$name")?
+}
+
+/// The stand-in language server playing one scenario.
+fn stand_in(root: str, scenario: str) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = fixture_path("language_server.sh")?
+    Server { program: "sh", args: [script.clone(), scenario.clone()], root: root.clone(), family: "typescript" }
+}
+
+/// Pumps until the next update; `.None` when the connection ended without one. Answers that arrive
+/// meanwhile are dropped.
+fn next_update(mut session: Session, mut waiting: Vec<Event>) -> Option<Update> needs { std.sys.Process, std.sys.Clock, std.test.Asserts } {
+    let timer = std.time.Timer.start()
+    loop {
+        for i in 0..waiting.len() {
+            if waiting[i] is .Changed(_) {
+                let event = try std.Vec.remove(mut waiting, i)
+                if move event is .Ok(found) {
+                    if move found is .Changed(update) { return .Some(move update) }
+                }
+                return .None
+            }
+        }
+        if session.is_closed() { break () }
+        if timer.elapsed_ms() > 20000 { std.test.fail_msg("no update arrived"); break () }
+        for event in move session.pump(10000000) { waiting.push(move event) }
+    }
+    .None
+}
+
+/// Sends a request and pumps until it ends.
+fn ask(mut session: Session, mut waiting: Vec<Event>, method: str) -> Result<std.json.Value, str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(id) = session.request(method, object([])) else { return .Err("not sent") }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() <= 20000 {
+        for event in move session.pump(10000000) {
+            let answer: Option<Result<std.json.Value, str>> = match event {
+                .Answered { id: answered, result } => if answered == id { .Some(result.clone()) } else { .None }
+                .Changed(_) => .None
+            }
+            if answer is .Some(result) { return result.clone() }
+            waiting.push(move event)
+        }
+    }
+    .Err("no answer")
+}
+
+/// Whether a result is a refusal.
+fn refused(result: Result<std.json.Value, str>) -> bool {
+    result.is_err()
+}
+
+/// Pumps until the server is gone.
+fn drain(mut session: Session) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } {
+    let timer = std.time.Timer.start()
+    while !session.is_closed() {
+        if timer.elapsed_ms() > 20000 { std.test.fail_msg("the session did not close"); break () }
+        let _ = session.pump(10000000)
+    }
+}
+
+/// The message of the first problem of an update.
+fn first_problem(update: Update) -> str {
+    match update.kind {
+        .Problems(problems) => if problems.len() > 0 { problems[0].message.clone() } else { "" }
+        .Semantic(_) => ""
+    }
+}
+
+test "initialization sends the latest open text before changes and requests" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.ts")?
+        let session = Session.start(stand_in(root.path(), "protocol")?)?
+        let waiting: Vec<Event> = []
+        session.sync(path, "older text")
+        session.sync(path, "🦀 workspace")
+        let .Some(update) = next_update(mut session, mut waiting) else { std.test.fail_msg("no diagnostics"); session.dispose(); return }
+        assert update.path == path
+        assert first_problem(update) == "Current diagnostic"
+        assert session.matches_document(path, update.version, "🦀 workspace")
+        assert !session.matches_document(path, update.version, "🦀 new text")
+
+        session.sync(path, "🦀 new text")
+        let completion = ask(mut session, mut waiting, "textDocument/completion")
+        assert completion.is_ok()
+        if completion is .Ok(answer) {
+            assert std.json.encode(answer).contains("\"label\":\"workspace\"")
+        }
+        let hover = ask(mut session, mut waiting, "textDocument/hover")
+        if hover is .Ok(answer) {
+            assert std.json.encode(answer).contains("\"value\":\"**string**\"")
+        }
+        assert hover.is_ok()
+        session.dispose()
+    }
+}
+
+test "requests time out without stopping a responsive server" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.ts")?
+        let session = Session.start(stand_in(root.path(), "protocol")?)?
+        let waiting: Vec<Event> = []
+        session.sync(path, "🦀 workspace")
+        assert next_update(mut session, mut waiting).is_some()
+        let started = std.time.Timer.start()
+
+        assert refused(ask(mut session, mut waiting, "test/noReply"))
+        assert started.elapsed_ms() < 8000
+        assert session.is_running()
+        assert ask(mut session, mut waiting, "textDocument/hover").is_ok()
+        session.dispose()
+    }
+}
+
+test "malformed, oversized and truncated frames close the session" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        for scenario in ["oversized", "malformed", "truncated"] {
+            let session = Session.start(stand_in(root.path(), scenario)?)?
+            let waiting: Vec<Event> = []
+            assert next_update(mut session, mut waiting).is_none()
+            assert !session.is_running()
+            assert session.request("test/noReply", object([])).is_none()
+            session.dispose()
+        }
+    }
+}
+
+test "a server exit ends pending requests and allows a new session" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.ts")?
+        let session = Session.start(stand_in(root.path(), "exit")?)?
+        let waiting: Vec<Event> = []
+        session.sync(path, "🦀 workspace")
+        assert next_update(mut session, mut waiting).is_some()
+        assert refused(ask(mut session, mut waiting, "test/noReply"))
+        assert next_update(mut session, mut waiting).is_none()
+        assert !session.is_running()
+        session.dispose()
+
+        let again = Session.start(stand_in(root.path(), "protocol")?)?
+        again.sync(path, "🦀 workspace")
+        assert next_update(mut again, mut waiting).is_some()
+        assert ask(mut again, mut waiting, "textDocument/hover").is_ok()
+        again.dispose()
+    }
+}
+
+test "formatting capability and remote errors are reported" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.ts")?
+        let session = Session.start(stand_in(root.path(), "protocol")?)?
+        let waiting: Vec<Event> = []
+        session.sync(path, "🦀 workspace")
+        assert next_update(mut session, mut waiting).is_some()
+        assert session.supports_formatting()
+
+        let reply = ask(mut session, mut waiting, "textDocument/formatting")
+        assert reply.is_ok()
+        if reply is .Ok(value) {
+            let edits = parse_text_edits(value) ?? []
+            let formatted = try { apply_text_edits("🦀 workspace", edits.view_of())? } catch { Refused { message } => message.clone() }
+            assert formatted == "🦀 workspace formatted"
+        }
+        let failed = ask(mut session, mut waiting, "test/error")
+        assert refused(failed)
+        if failed is .Err(message) { assert message == "Formatter refused" }
+        session.dispose()
+    }
+}
+
+/// Verifies callback and constant roles, UTF-16 offsets, and rejection of superseded results.
+test "semantic colors follow server roles and the latest document version" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.tsx")?
+        let session = Session.start(stand_in(root.path(), "semantic")?)?
+        let waiting: Vec<Event> = []
+        let initial = "🦀 handleClick\r\ntotalPages"
+        session.sync(path, initial)
+        let .Some(update) = next_update(mut session, mut waiting) else { std.test.fail_msg("no colors"); session.dispose(); return }
+        assert update.path == path
+        assert session.matches_document(path, update.version, initial)
+        let expected: UpdateKind = .Semantic([
+            SemanticToken { start: 5, end: 16, role: .Function },
+            SemanticToken { start: 18, end: 28, role: .Constant },
+        ])
+        assert update.kind == expected
+        let .Some(diagnostics) = next_update(mut session, mut waiting) else { std.test.fail_msg("no diagnostics"); session.dispose(); return }
+        let empty: UpdateKind = .Problems([])
+        assert diagnostics.kind == empty
+
+        session.sync(path, "older")
+        session.sync(path, "new handleClick")
+        let .Some(latest) = next_update(mut session, mut waiting) else { std.test.fail_msg("no new colors"); session.dispose(); return }
+        assert session.matches_document(path, latest.version, "new handleClick")
+        let colors: UpdateKind = .Semantic([SemanticToken { start: 4, end: 15, role: .Function }])
+        assert latest.kind == colors
+        session.dispose()
+    }
+}
+
+test "shutdown ends the server and refuses later requests" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.ts")?
+        let session = Session.start(stand_in(root.path(), "protocol")?)?
+        let waiting: Vec<Event> = []
+        session.sync(path, "🦀 workspace")
+        assert next_update(mut session, mut waiting).is_some()
+
+        session.shutdown()
+
+        assert !session.is_running()
+        assert session.request("textDocument/hover", object([])).is_none()
+        drain(mut session)
+        session.dispose()
+    }
+}
+
+test "repeated restarts stay quick and stop each server" {
+    provide { std.sys.Host } {
+        let rounds: u64 = 20
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.ts")?
+        let started = std.time.Timer.start()
+        for _ in 0..rounds {
+            let session = Session.start(stand_in(root.path(), "protocol")?)?
+            let waiting: Vec<Event> = []
+            session.sync(path, "🦀 workspace")
+            assert next_update(mut session, mut waiting).is_some()
+            session.shutdown()
+            drain(mut session)
+            assert !session.is_running()
+            session.dispose()
+        }
+        assert started.elapsed_ms() / rounds < 2000
+    }
+}
+
+/// A server that exits before it answers the initialization is reported as never started, with the
+/// line it wrote as the reason.
+test "a server that exits at once is reported as never started with its reason" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let server = Server { program: fixture_path("exit_at_once.sh")?, args: [], root: root.path(), family: "rust" }
+        let session = Session.start(server)?
+        let waiting: Vec<Event> = []
+        assert next_update(mut session, mut waiting).is_none()
+        assert !session.started()
+        assert session.exit_detail().contains("Unknown binary 'rust-analyzer'")
+        session.dispose()
+    }
+}
+
+/// A server that answered the initialization counts as started, so a later crash is restarted with
+/// a backoff.
+test "a server that answered the initialization counts as started" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("index.ts")?
+        let session = Session.start(stand_in(root.path(), "protocol")?)?
+        let waiting: Vec<Event> = []
+        session.sync(path, "🦀 workspace")
+        assert next_update(mut session, mut waiting).is_some()
+        assert session.started()
+        session.dispose()
+    }
+}

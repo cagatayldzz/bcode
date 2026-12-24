@@ -1,0 +1,290 @@
+namespace ws.language
+
+/// Writes a file, creating the folders above it.
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+/// The arguments of a server, joined for comparison.
+fn joined(args: Vec<str>) -> str {
+    std.text.join(args, " ")
+}
+
+test "language ids cover the supported languages only" {
+    assert language_id("a/b.ts") == .Some("typescript")
+    assert language_id("a/b.tsx") == .Some("typescriptreact")
+    assert language_id("a/b.mjs") == .Some("javascript")
+    assert language_id("a/b.jsx") == .Some("javascriptreact")
+    assert language_id("a/b.rs") == .Some("rust")
+    assert language_id("a/b.py") == .Some("python")
+    assert language_id("a/b.go") == .Some("go")
+    assert language_id("a/b.swift") == .Some("swift")
+    assert language_id("a/b.h") == .Some("c")
+    assert language_id("a/b.hpp") == .Some("cpp")
+    assert language_id("a/b.rb") == .None
+    assert language_id("a/Makefile") == .None
+}
+
+test "uris round trip paths with special characters" {
+    let path = "/Users/some one/proje ct/ünï/a#b.ts"
+    let uri = file_uri(path)
+    assert uri.starts_with("file:///Users/some%20one/")
+    assert !uri.contains(" ") && !uri.contains("#")
+    assert file_path(uri) == .Some(path)
+    assert file_path("https://example.com/a.ts") == .None
+}
+
+test "the project local language server is found above the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put("$root/node_modules/.bin/typescript-language-server", "")?
+        let file = "$root/src/deep/file.ts"
+        put(file, "")?
+        assert find_server(file, .None) is .None
+        let .Some(server) = find_server(file, .Some(root.clone())) else { std.test.fail_msg("no local server"); return }
+        assert server.program == "$root/node_modules/.bin/typescript-language-server"
+        assert joined(server.args) == "--stdio"
+        assert server.root == root
+    }
+}
+
+test "trust does not include parent folders or files linked outside the project" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let parent = dir.path()
+        let root = "$parent/project"
+        std.sys.Fs.make_dir_all(root)?
+        let parent_server = "$parent/node_modules/.bin/typescript-language-server"
+        put(parent_server, "")?
+        let file = "$root/local.ts"
+        put(file, "")?
+        if find_server(file, .Some(root.clone())) is .Some(server) {
+            assert server.program != parent_server
+            assert is_inside(server.root, root)
+        }
+
+        let outside = "$parent/outside.ts"
+        put(outside, "")?
+        let link = "$root/linked.ts"
+        let _ = ws.process.run(ws.process.Invocation { program: "ln", arguments: ["-s", outside.clone(), link.clone()] })?
+        assert find_server(link, .Some(root.clone())) is .None
+    }
+}
+
+test "the bundled compiler is found only inside an application bundle" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let contents = "${dir.path()}/Example.app/Contents"
+        put("$contents/Resources/TypeScript/lib/tsc", "")?
+        assert bundled_beside("$contents/MacOS/example") == .Some("$contents/Resources/TypeScript/lib/tsc")
+        assert bundled_beside("${dir.path()}/bin/example") is .None
+    }
+}
+
+test "files of other languages have no server" {
+    provide { std.sys.Host } {
+        assert find_server("/tmp/a.rs", .Some("/tmp")) is .None
+    }
+}
+
+/// A position object.
+fn point(line: i64, character: i64) -> std.json.Value {
+    object([number_field("line", line), number_field("character", character)])
+}
+
+/// A range object.
+fn range_value(line: i64, column: i64, end_line: i64, end_column: i64) -> std.json.Value {
+    object([field("start", point(line, column)), field("end", point(end_line, end_column))])
+}
+
+test "definition answers of every shape become locations" {
+    let location = object([text_field("uri", "file:///a/b%20c.ts"), field("range", range_value(1, 2, 1, 5))])
+    let found = parse_locations(location)
+    assert found.len() == 1
+    assert found[0].path == "/a/b c.ts"
+    assert found[0].line == 1 && found[0].column == 2 && found[0].end_column == 5
+    assert found[0].origin is .None
+
+    let link = list([object([
+        field("originSelectionRange", range_value(0, 9, 0, 21)),
+        text_field("targetUri", "file:///x.d.ts"),
+        field("targetRange", range_value(5, 0, 9, 0)),
+        field("targetSelectionRange", range_value(7, 14, 7, 26)),
+    ])])
+    let linked = parse_locations(link)
+    assert linked[0].line == 7 && linked[0].column == 14 && linked[0].end_column == 26
+    assert linked[0].origin == .Some(Span { line: 0, column: 9, end_line: 0, end_column: 21 })
+
+    let nothing: std.json.Value = .Null
+    assert parse_locations(nothing).len() == 0
+    assert parse_locations(list([])).len() == 0
+}
+
+test "a python server in the project environment is found and outside trust it is not" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        put("$root/pyproject.toml", "[project]\nname = \"x\"\n")?
+        put("$root/.venv/bin/pylsp", "")?
+        let file = "$root/pkg/app.py"
+        put(file, "")?
+        assert find_server(file, .None) is .None
+        let .Some(server) = find_server(file, .Some(root.clone())) else { std.test.fail_msg("no pylsp"); return }
+        assert server.family == "python" && server.root == root
+        assert server.program.ends_with("pylsp")
+        let (folder, family) = server.key()
+        assert folder == root && family == "python"
+    }
+}
+
+test "a rust file outside a cargo project has no server" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("main.rs")?
+        put(file, "")?
+        assert find_server(file, .Some(dir.path())) is .None
+    }
+}
+
+test "restarts back off then stop and a stable server starts over" {
+    let second: u64 = 1000000000
+    let start = 1000 * second
+    let backoff = Backoff.new()
+    let waits: Vec<u64> = []
+    for n in 0..MAX_RESTARTS { waits.push(backoff.next(start + n * second) ?? 0) }
+    assert waits[0] == 750000000
+    for i in 1..waits.len() { assert waits[i] == waits[i - 1] * 2 }
+    assert backoff.next(start + 10 * second) is .None
+    // After a long quiet time the allowance is whole again.
+    assert backoff.next(start + BACKOFF_WINDOW_NS + 60 * second) == .Some(750000000u64)
+}
+
+/// Settings that choose `program` for a family.
+fn choosing(family: str, program: str) -> ServerSettings {
+    let settings = ServerSettings {}
+    settings.programs.insert(family.clone(), program.clone())
+    settings
+}
+
+test "each added family uses the root its server expects and only inside trust" {
+    provide { std.sys.Host } {
+        let cases: Vec<Vec<str>> = [
+            ["go", "gopls", "go.mod", "main.go"],
+            ["swift", "sourcekit-lsp", "Package.swift", "App.swift"],
+            ["cpp", "clangd", "CMakeLists.txt", "main.cpp"],
+        ]
+        for case in cases {
+            let dir = std.test.TempDir.new()?
+            defer dir.close_quiet()
+            let root = dir.path()
+            let program = "$root/tools/${case[1]}"
+            put(program, "")?
+            let package = "$root/package"
+            put("$package/${case[2]}", "")?
+            let file = "$package/src/${case[3]}"
+            put(file, "")?
+            let settings = choosing(case[0], program)
+            assert find_server_with(file, .None, settings) is .None
+            let .Some(server) = find_server_with(file, .Some(root.clone()), settings) else { std.test.fail_msg("no server"); return }
+            assert server.family == case[0] && server.program == program && server.root == package
+        }
+    }
+}
+
+test "a disabled family has no server and a missing chosen program is not started" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let program = "$root/tools/basedpyright-langserver"
+        put(program, "")?
+        let file = "$root/app.py"
+        put(file, "")?
+        let settings = choosing("python", program)
+        // The arguments are those of the program with the chosen name.
+        let .Some(server) = find_server_with(file, .Some(root.clone()), settings) else { std.test.fail_msg("no server"); return }
+        assert joined(server.args) == "--stdio"
+        settings.disabled.insert("python")
+        assert find_server_with(file, .Some(root.clone()), settings) is .None
+        let relative = choosing("python", "tools/basedpyright-langserver")
+        assert installed_program("python", relative) != .Some("tools/basedpyright-langserver")
+    }
+}
+
+test "nested roots get their own server depending on the root that is trusted" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let outer = dir.path()
+        let inner = "$outer/vendor/app"
+        put("$outer/Cargo.toml", "[workspace]\n")?
+        put("$inner/Cargo.toml", "[package]\nname = \"app\"\n")?
+        let file = "$inner/src/main.rs"
+        put(file, "fn main() {}\n")?
+        let settings = choosing("rust", "/bin/sh")
+        let .Some(wide) = find_server_with(file, .Some(outer.clone()), settings) else { std.test.fail_msg("no server"); return }
+        let .Some(narrow) = find_server_with(file, .Some(inner.clone()), settings) else { std.test.fail_msg("no server"); return }
+        assert wide.root != narrow.root
+        assert narrow.root == inner
+    }
+}
+
+test "windows paths become standard file uris and come back" {
+    // A drive path has an empty host, a slash before the drive and forward slashes.
+    assert uri_from_text("C:\\work\\main.rs", .Windows) == "file:///C:/work/main.rs"
+    assert path_text_from_uri("file:///C:/work/main.rs", .Windows) == .Some("C:\\work\\main.rs")
+    // Spaces, non-ASCII text and a percent sign are escaped in the path but never in the drive's
+    // colon.
+    let path = "D:\\proje ct\\ünï\\100%\\a#b.rs"
+    let uri = uri_from_text(path, .Windows)
+    assert uri.starts_with("file:///D:/proje%20ct/")
+    assert !uri.contains("\\") && !uri.contains(" ") && !uri.contains("#")
+    assert path_text_from_uri(uri, .Windows) == .Some(path)
+    // Servers write the colon escaped and the drive in lower case; the path comes back with the
+    // upper case of this program's paths.
+    assert path_text_from_uri("file:///c%3A/work/main.rs", .Windows) == .Some("C:\\work\\main.rs")
+    // Forward slashes and the long path prefix name the same file.
+    assert uri_from_text("C:/work/main.rs", .Windows) == "file:///C:/work/main.rs"
+    assert uri_from_text("\\\\?\\C:\\work\\main.rs", .Windows) == "file:///C:/work/main.rs"
+    // A drive on its own is a root.
+    assert uri_from_text("C:\\", .Windows) == "file:///C:/"
+    assert path_text_from_uri("file:///C:/", .Windows) == .Some("C:\\")
+    assert path_text_from_uri("file:///C:", .Windows) == .Some("C:")
+    // `localhost` is this machine.
+    assert path_text_from_uri("file://localhost/C:/a.rs", .Windows) == .Some("C:\\a.rs")
+}
+
+test "network paths use the server as the host" {
+    assert uri_from_text("\\\\server\\share\\dir\\a b.rs", .Windows) == "file://server/share/dir/a%20b.rs"
+    assert uri_from_text("\\\\?\\UNC\\server\\share\\a.rs", .Windows) == "file://server/share/a.rs"
+    assert path_text_from_uri("file://server/share/dir/a%20b.rs", .Windows) == .Some("\\\\server\\share\\dir\\a b.rs")
+}
+
+test "posix addresses keep their form and refuse a remote host" {
+    assert uri_from_text("/Users/ada/a b.ts", .Posix) == "file:///Users/ada/a%20b.ts"
+    // A backslash is part of a name here, not a separator, and a path that looks like a drive is
+    // not one.
+    assert uri_from_text("/tmp/a\\b", .Posix) == "file:///tmp/a%5Cb"
+    assert path_text_from_uri("file:///tmp/a%5Cb", .Posix) == .Some("/tmp/a\\b")
+    assert path_text_from_uri("file:///C:/work", .Posix) == .Some("/C:/work")
+    assert path_text_from_uri("file://localhost/tmp/a", .Posix) == .Some("/tmp/a")
+    // Another machine's files cannot be opened as local ones, and a bad escape names nothing.
+    assert path_text_from_uri("file://server/share/a", .Posix) is .None
+    assert path_text_from_uri("file:///tmp/%zz", .Posix) is .None
+    assert path_text_from_uri("file:///tmp/%4", .Posix) is .None
+}
+
+/// The conversion for the platform this runs on reads a path as the platform writes it.
+test "the native conversion uses standard windows uris" {
+    if !(std.os.target() is .Windows) { return }
+    let path = "C:\\work\\proje ct\\main.rs"
+    assert file_uri(path) == "file:///C:/work/proje%20ct/main.rs"
+    assert file_path("file:///C:/work/proje%20ct/main.rs") == .Some(path)
+}

@@ -1,0 +1,48 @@
+/// Answers to `workspace/symbol`: the declarations a server finds by name anywhere in the project.
+namespace ws.language
+
+/// The most symbols kept from one answer, so a one-letter query cannot build a huge list.
+pub const MAX_SYMBOLS: u64 = 200
+
+/// One declaration.
+@derive(std.Eq)
+pub struct WorkspaceSymbol {
+    pub name: str
+    /// What encloses it (a type, a module), when the server says.
+    pub container: Option<str>
+    pub path: str
+    /// Zero-based line and UTF-16 column of its start.
+    pub line: u32
+    pub column: u32
+}
+
+/// Reads one entry; `.None` for one that is not a file inside `root` or has no position.
+fn parse_symbol(item: std.json.Value, root: str) -> Option<WorkspaceSymbol> {
+    let .Some(name_value) = member(item, "name") else { return .None }
+    let .Some(name) = as_text(name_value) else { return .None }
+    let .Some(uri_value) = member_at(item, ["location", "uri"]) else { return .None }
+    let .Some(uri) = as_text(uri_value) else { return .None }
+    let .Some(path) = file_path(uri) else { return .None }
+    if !is_inside(path, root) { return .None }
+    let .Some(start) = member_at(item, ["location", "range", "start"]) else { return .None }
+    let .Some(position) = parse_position(start) else { return .None }
+    let container: Option<str> = .None
+    if member(item, "containerName") is .Some(value) {
+        if as_text(value) is .Some(text) {
+            if text.len() > 0 { container = .Some(text.clone()) }
+        }
+    }
+    .Some(WorkspaceSymbol { name: name.clone(), container, path: path.clone(), line: position.line, column: position.character })
+}
+
+/// Reads a `workspace/symbol` answer (`SymbolInformation[]` or `WorkspaceSymbol[]`). Entries that
+/// are not files inside `root`, or that have no position (a server may leave it for a later
+/// resolve), are skipped; the rest is cut to `MAX_SYMBOLS`.
+pub fn parse_workspace_symbols(value: std.json.Value, root: str) -> Vec<WorkspaceSymbol> {
+    let found: Vec<WorkspaceSymbol> = []
+    for item in elements(value) {
+        if found.len() >= MAX_SYMBOLS { break () }
+        if parse_symbol(item, root) is .Some(symbol) { found.push(symbol.clone()) }
+    }
+    found
+}

@@ -1,0 +1,111 @@
+namespace ws.language
+
+/// The member `key` of an object, or `.None` for anything else.
+fn member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(value.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+/// The value at a path of object members.
+fn member_at(value: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let found: std.json.Value = value.clone()
+    for key in path {
+        let .Some(next) = member(found, key) else { return .None }
+        found = next.clone()
+    }
+    .Some(move found)
+}
+
+/// The text of a string value.
+fn as_text(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+/// The whole number a number value holds.
+fn as_integer(value: std.json.Value) -> Option<i64> {
+    match value {
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        _ => .None
+    }
+}
+
+/// A non-negative number that fits the protocol's line and column type.
+fn as_position(value: std.json.Value) -> Option<u32> {
+    let .Some(n) = as_integer(value) else { return .None }
+    if n < 0 || n > 4294967295 { return .None }
+    .Some(n.to_u64().to_u32())
+}
+
+/// The elements of a list; anything else has none.
+fn elements(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+/// Whether a value is the literal `true`.
+fn is_true(value: std.json.Value) -> bool {
+    match value {
+        .Bool { value } => value
+        _ => false
+    }
+}
+
+/// Whether a value is an object.
+fn is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true
+        _ => false
+    }
+}
+
+/// One member of an object being written.
+struct Member { key: str, value: std.json.Value }
+
+/// A member holding any value.
+fn field(key: str, move value: std.json.Value) -> Member {
+    Member { key: key.clone(), value: move value }
+}
+
+/// A member holding a string.
+fn text_field(key: str, value: str) -> Member {
+    field(key, .Str { value: value.clone() })
+}
+
+/// A member holding a whole number.
+fn number_field(key: str, value: i64) -> Member {
+    field(key, integer(value))
+}
+
+/// A whole number value.
+fn integer(value: i64) -> std.json.Value {
+    .Number { value: std.json.Number { text: "$value" } }
+}
+
+/// An object with the members in the order given.
+fn object(move members: Vec<Member>) -> std.json.Value {
+    let builder = std.json.object()
+    for entry in members { builder.push(entry.key, entry.value) }
+    builder.finish()
+}
+
+/// A list of values.
+fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: move out }
+}
+
+/// A list of strings.
+fn text_list(items: [str]) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for item in items { values.push(.Str { value: item.clone() }) }
+    list(move values)
+}

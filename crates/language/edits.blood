@@ -1,0 +1,126 @@
+/// Applies language-server text edits using UTF-16 positions and validates their ranges before
+/// changing text.
+namespace ws.language
+
+/// A place in a text: a line and a UTF-16 column, both from 0.
+@derive(Copy, std.Eq)
+pub struct Position { pub line: u32, pub character: u32 }
+
+/// A replacement of the text between two positions.
+@derive(std.Eq)
+pub struct TextEdit {
+    pub start: Position
+    pub end: Position
+    pub new_text: str
+}
+
+/// An edit that replaces part of one line.
+pub fn TextEdit.on_line(line: u32, from: u32, to: u32, new_text: str) -> TextEdit {
+    TextEdit { start: Position { line, character: from }, end: Position { line, character: to }, new_text: new_text.clone() }
+}
+
+/// Reads a position object.
+fn parse_position(value: std.json.Value) -> Option<Position> {
+    let .Some(line) = member(value, "line") else { return .None }
+    let .Some(character) = member(value, "character") else { return .None }
+    let .Some(line_number) = as_position(line) else { return .None }
+    let .Some(column) = as_position(character) else { return .None }
+    .Some(Position { line: line_number, character: column })
+}
+
+/// Reads a `TextEdit[]` value; `.None` when it is not a list or one entry cannot be read.
+pub fn parse_text_edits(value: std.json.Value) -> Option<Vec<TextEdit>> {
+    if !(value is .List { .. }) { return .None }
+    let edits: Vec<TextEdit> = []
+    for item in elements(value) {
+        let .Some(start) = member_at(item, ["range", "start"]) else { return .None }
+        let .Some(end) = member_at(item, ["range", "end"]) else { return .None }
+        let .Some(text) = member(item, "newText") else { return .None }
+        let .Some(new_text) = as_text(text) else { return .None }
+        let .Some(from) = parse_position(start) else { return .None }
+        let .Some(to) = parse_position(end) else { return .None }
+        edits.push(TextEdit { start: from, end: to, new_text: new_text.clone() })
+    }
+    .Some(move edits)
+}
+
+/// How many UTF-16 units a code point takes.
+fn utf16_width(code: u32) -> u64 {
+    if code >= 65536 { 2 } else { 1 }
+}
+
+/// How many UTF-16 units a text takes.
+fn utf16_length(text: str) -> u64 {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        units += utf16_width(decoded.c)
+        at += decoded.len
+    }
+    units
+}
+
+/// The byte offset of a position, or `.None` when it is past the line or inside a surrogate pair.
+fn offset_of(source: str, starts: [u64], position: Position) -> Option<u64> {
+    let row = position.line.to_u64()
+    if row >= starts.len { return .None }
+    let start = starts[row]
+    let end = if row + 1 < starts.len { starts[row + 1] } else { source.len() }
+    // The line's terminator is not part of its columns.
+    if end > start && source.byte(end - 1) == '\n' {
+        end -= 1
+        if end > start && source.byte(end - 1) == '\r' { end -= 1 }
+    }
+    let wanted = position.character.to_u64()
+    let column: u64 = 0
+    let at = start
+    while at < end {
+        if column == wanted { return .Some(at) }
+        let decoded = std.text.decode_char(source, at)
+        column += utf16_width(decoded.c)
+        at += decoded.len
+    }
+    if column == wanted { .Some(end) } else { .None }
+}
+
+/// The byte range of one edit, kept with the index of its edit.
+struct Replacement { start: u64, end: u64, index: u64 }
+
+/// Applies a server's edits to a single unchanged document. LSP coordinates are UTF-16.
+pub fn apply_text_edits(source: str, edits: [TextEdit]) -> str fails { Refused } {
+    let starts: Vec<u64> = [0]
+    for i in 0..source.len() {
+        if source.byte(i) == '\n' { starts.push(i + 1) }
+    }
+    let ranges: Vec<Replacement> = []
+    for i in 0..edits.len {
+        let .Some(start) = offset_of(source, starts.view_of(), edits[i].start) else {
+            fail Refused { message: "The language server returned an invalid edit start." }
+        }
+        let .Some(end) = offset_of(source, starts.view_of(), edits[i].end) else {
+            fail Refused { message: "The language server returned an invalid edit end." }
+        }
+        if end < start { fail Refused { message: "The language server returned a reversed edit." } }
+        // Edits at the same place keep the order the server gave, so insert by position.
+        let at = ranges.len()
+        while at > 0 && (ranges[at - 1].start > start || (ranges[at - 1].start == start && ranges[at - 1].end > end)) { at -= 1 }
+        ranges.push(Replacement { start, end, index: i })
+        let j = ranges.len() - 1
+        while j > at {
+            ranges.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    let bytes = std.bytes.of_str(source)
+    let output = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    for range in ranges {
+        if range.start < cursor { fail Refused { message: "The language server returned overlapping edits." } }
+        output.push_bytes(bytes.view_of()[cursor..range.start])
+        output.push_str(edits[range.index].new_text)
+        cursor = range.end
+    }
+    output.push_bytes(bytes.view_of()[cursor..bytes.len()])
+    std.text.from_utf8_lossy(output.view_of())
+}

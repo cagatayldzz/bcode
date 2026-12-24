@@ -1,0 +1,22 @@
+namespace ws.language
+
+/// Whether the edits are turned down.
+fn is_refused(source: str, edits: [TextEdit]) -> bool {
+    try {
+        let _ = apply_text_edits(source, edits)?
+        false
+    } catch {
+        Refused { .. } => true
+    }
+}
+
+test "edits use utf16 offsets and preserve unmodified crlf lines" {
+    let source = "🦀old\r\nsecond\r\n"
+    let edits: Vec<TextEdit> = [TextEdit.on_line(1, 0, 6, "next"), TextEdit.on_line(0, 2, 5, "fresh")]
+    assert apply_text_edits(source, edits.view_of())? == "🦀fresh\r\nnext\r\n"
+}
+
+test "a surrogate split and overlapping edits are refused" {
+    assert is_refused("🦀text", [TextEdit.on_line(0, 1, 2, "bad")])
+    assert is_refused("abcdef", [TextEdit.on_line(0, 0, 3, "one"), TextEdit.on_line(0, 2, 4, "two")])
+}

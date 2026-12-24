@@ -1,0 +1,38 @@
+/// How restarts of a server that keeps stopping are spaced out and when they end.
+namespace ws.language
+
+/// A server that stayed up this long starts over with a fresh allowance, in nanoseconds.
+pub const BACKOFF_WINDOW_NS: u64 = 300000000000
+
+/// Restarts allowed within `BACKOFF_WINDOW_NS`.
+pub const MAX_RESTARTS: u64 = 5
+
+/// The first wait, three quarters of a second, in nanoseconds.
+const FIRST_WAIT_NS: u64 = 750000000
+
+/// No wait is longer than thirty seconds.
+const MAX_WAIT_NS: u64 = 30000000000
+
+/// The times a server stopped lately.
+pub struct Backoff { failures: Vec<u64> = [] }
+
+/// A server that has not stopped yet.
+pub fn Backoff.new() -> Backoff {
+    Backoff {}
+}
+
+/// Records a stop at `now_ns` and says how long to wait before starting the server again, or
+/// `.None` when it has stopped too often. The waits double from three quarters of a second up to
+/// thirty seconds.
+pub fn Backoff.next(mut backoff: Backoff, now_ns: u64) -> Option<u64> {
+    let recent: Vec<u64> = []
+    for failure in backoff.failures {
+        if (if now_ns > failure { now_ns - failure } else { 0 }) < BACKOFF_WINDOW_NS { recent.push(failure) }
+    }
+    recent.push(now_ns)
+    backoff.failures = move recent
+    if backoff.failures.len() > MAX_RESTARTS { return .None }
+    let wait = FIRST_WAIT_NS
+    for _ in 1..backoff.failures.len() { wait = wait * 2 }
+    .Some(std.num.min(wait, MAX_WAIT_NS))
+}

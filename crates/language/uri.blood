@@ -1,0 +1,163 @@
+/// Converts local paths to language-server file URIs and back.
+///
+/// A POSIX path `/a/b` is `file:///a/b`. A Windows path `C:\a\b` is `file:///C:/a/b` (the drive
+/// keeps its colon, the separators become slashes), and a network path `\\server\share\a` is
+/// `file://server/share/a`. The conversion works on text, so both styles are covered by tests on
+/// every platform; `file_uri` and `file_path` use the style of the platform the program runs on.
+namespace ws.language
+
+/// How the paths of a platform are written.
+@derive(Copy, std.Eq)
+pub enum PathStyle {
+    /// `/home/user/file`; a backslash is an ordinary character of a name.
+    Posix
+    /// `C:\Users\user\file` and `\\server\share\file`; both kinds of separator are accepted.
+    Windows
+}
+
+/// The style of the platform this program runs on.
+pub fn PathStyle.native() -> PathStyle {
+    if std.os.target() is .Windows { .Windows } else { .Posix }
+}
+
+/// Whether `text` starts with a drive letter and a colon (`C:`).
+fn has_drive(text: str) -> bool {
+    if text.len() < 2 || text.byte(1) != ':' { return false }
+    let letter = text.byte(0)
+    (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z')
+}
+
+/// Appends `text` percent-encoded; slashes and the characters a URI never changes stay as they are.
+fn push_encoded(mut uri: std.bytes.Bytes, text: str) {
+    let digits = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let plain = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+            || byte == '-' || byte == '_' || byte == '.' || byte == '~' || byte == '/'
+        if plain {
+            uri.push_byte(byte)
+        } else {
+            uri.push_byte('%')
+            uri.push_byte(digits.byte((byte / 16).to_u64()))
+            uri.push_byte(digits.byte((byte % 16).to_u64()))
+        }
+    }
+}
+
+/// The address of a network path whose text, without the leading two backslashes, is `server\share\…`.
+fn unc_uri(rest: str) -> str {
+    let uri = std.bytes.Bytes.new()
+    uri.push_str("file://")
+    push_encoded(mut uri, std.text.replace(rest, "\\", "/"))
+    std.text.from_utf8_lossy(uri.view_of())
+}
+
+/// The `file://` address of the absolute path written as `text` in `style`.
+pub fn uri_from_text(text: str, style: PathStyle) -> str {
+    let uri = std.bytes.Bytes.new()
+    uri.push_str("file://")
+    if style == .Posix {
+        push_encoded(mut uri, text)
+        return std.text.from_utf8_lossy(uri.view_of())
+    }
+    // The prefix Windows adds to long and canonical paths names the same file as the plain form.
+    let plain: str = text.clone()
+    if text.starts_with("\\\\?\\UNC\\") { return unc_uri(std.text.strip_prefix(text, "\\\\?\\UNC\\") ?? "") }
+    if text.starts_with("\\\\?\\") { plain = std.text.strip_prefix(text, "\\\\?\\") ?? "" }
+    if plain.starts_with("\\\\") { return unc_uri(std.text.strip_prefix(plain, "\\\\") ?? "") }
+    if plain.starts_with("//") { return unc_uri(std.text.strip_prefix(plain, "//") ?? "") }
+    let slashed = std.text.replace(plain, "\\", "/")
+    if has_drive(slashed) {
+        // The drive is part of the path: the address has an empty host, then `/C:/…`.
+        uri.push_byte('/')
+        uri.push_byte(slashed.byte(0))
+        uri.push_byte(':')
+        push_encoded(mut uri, std.text.from_utf8_lossy(std.bytes.of_str(slashed).view_of()[2..slashed.len()]))
+    } else {
+        push_encoded(mut uri, slashed)
+    }
+    std.text.from_utf8_lossy(uri.view_of())
+}
+
+/// The value of one hexadecimal digit.
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' { return .Some(byte - '0') }
+    if byte >= 'a' && byte <= 'f' { return .Some(byte - 'a' + 10) }
+    if byte >= 'A' && byte <= 'F' { return .Some(byte - 'A' + 10) }
+    .None
+}
+
+/// Decodes the percent escapes of `text`; `.None` for a bad escape or text that is not UTF-8.
+fn decode(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) == '%' {
+            if index + 3 > text.len() { return .None }
+            let .Some(high) = hex_value(text.byte(index + 1)) else { return .None }
+            let .Some(low) = hex_value(text.byte(index + 2)) else { return .None }
+            out.push_byte(high * 16 + low)
+            index += 3
+        } else {
+            out.push_byte(text.byte(index))
+            index += 1
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The path, written in `style`, of a `file://` address; `.None` for any other address and for
+/// forms that name no local path (a host on a platform without network paths, or a bad escape).
+pub fn path_text_from_uri(uri: str, style: PathStyle) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest = std.text.strip_prefix(uri, "file://") ?? ""
+    // The part before the first slash is the host; empty and `localhost` mean this machine.
+    let slash = try { rest.find("/")? } catch { NotFound { .. } => rest.len() }
+    let raw = std.bytes.of_str(rest)
+    let .Some(host) = decode(std.text.from_utf8_lossy(raw.view_of()[0..slash])) else { return .None }
+    let .Some(path) = decode(std.text.from_utf8_lossy(raw.view_of()[slash..rest.len()])) else { return .None }
+    let local = host.len() == 0 || is_localhost(host)
+    if style == .Posix {
+        return if local { .Some(path.clone()) } else { .None }
+    }
+    // A host is the server of a network path: `\\server\share\…`.
+    if !local { return .Some("\\\\$host${std.text.replace(path, "/", "\\")}") }
+    // `/C:/work/main.rs` is the drive C; any other path stays rooted at the current drive.
+    let trimmed = std.text.strip_prefix(path, "/") ?? ""
+    let drive = path.starts_with("/") && has_drive(trimmed) && (trimmed.len() == 2 || trimmed.byte(2) == '/')
+    if !drive { return .Some(std.text.replace(path, "/", "\\")) }
+    // Servers often write the drive in lower case (`c:`), the way editors do; the paths of this
+    // program use upper case, and documents are looked up by path, so the letter is normalized.
+    let text = std.bytes.of_str(std.text.replace(trimmed, "/", "\\"))
+    if text[0] >= 'a' && text[0] <= 'z' { text[0] = text[0] - 32 }
+    .Some(std.text.from_utf8_lossy(text.view_of()))
+}
+
+/// Whether the host of an address is this computer by name, in any letter case.
+fn is_localhost(host: str) -> bool {
+    let name = "localhost"
+    if host.len() != name.len() { return false }
+    for i in 0..name.len() {
+        let byte = host.byte(i)
+        let lower = if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte }
+        if lower != name.byte(i) { return false }
+    }
+    true
+}
+
+/// The `file://` address of an absolute path.
+pub fn file_uri(path: str) -> str {
+    uri_from_text(path, PathStyle.native())
+}
+
+/// The path of a `file://` address, or `.None` for any other address.
+pub fn file_path(uri: str) -> Option<str> {
+    path_text_from_uri(uri, PathStyle.native())
+}
+
+/// Whether `path` is `folder` or lies inside it, compared by whole components.
+pub fn is_inside(path: str, folder: str) -> bool {
+    if path == folder { return true }
+    let base = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
+    path.starts_with(base)
+}

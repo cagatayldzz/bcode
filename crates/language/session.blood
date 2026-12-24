@@ -1,0 +1,713 @@
+/// Owns language-server JSON-RPC sessions and the lifecycle of open documents.
+///
+/// A session has no threads of its own: its owner calls `pump` to move bytes, apply deadlines and
+/// collect what arrived. Nothing else blocks.
+namespace ws.language
+
+/// The most bytes waiting to be written before the server counts as stuck.
+const MAX_QUEUED_BYTES: u64 = 67108864
+
+/// The most requests waiting for an answer.
+const MAX_PENDING: u64 = 64
+
+/// How long a request waits for its answer.
+const REQUEST_TIMEOUT_NS: u64 = 3000000000
+
+/// How long a server may take to answer the initialization.
+const INITIALIZE_TIMEOUT_NS: u64 = 12000000000
+
+/// How long the error output of a stopped server is still read.
+const STDERR_DRAIN_NS: u64 = 300000000
+
+/// How much of a server's error output is kept to say why it stopped.
+const MAX_STDERR: u64 = 2048
+
+/// The most diagnostics kept for one document.
+const MAX_DIAGNOSTICS: u64 = 5000
+
+/// The most frames handled in one pump, so a flooding server cannot hold the caller.
+const MAX_FRAMES: u64 = 512
+
+/// Independent overlays that can be refreshed without changing one another.
+@derive(std.Eq)
+pub enum UpdateKind {
+    Problems(Vec<Problem>)
+    Semantic(Vec<SemanticToken>)
+}
+
+/// A language server result tied to an exact document version.
+@derive(std.Eq)
+pub struct Update {
+    pub path: str
+    pub version: i64
+    pub kind: UpdateKind
+}
+
+/// What `pump` hands to the session's owner.
+pub enum Event {
+    /// New problems or colors for an open document.
+    Changed(Update)
+    /// The end of a request: its result, or why there is none.
+    Answered { id: i64, result: Result<std.json.Value, str> }
+}
+
+/// Keeps the latest text and version reported for an open file.
+struct Document {
+    version: i64
+    text: str
+}
+
+/// Records the response expected for an outstanding request.
+enum Waiting {
+    Asked
+    Diagnostic { path: str, version: i64 }
+    Semantic { path: str, version: i64 }
+}
+
+/// Associates an outstanding request with its kind and deadline.
+struct Pending {
+    deadline: u64
+    waiting: Waiting
+}
+
+/// A running language server for one project.
+pub linear struct Session {
+    /// The server's process: one entry while it lives, none once it is reaped.
+    priv child: Vec<std.sys.IoChild>
+    priv clock: std.time.Timer
+    priv ready: bool = false
+    priv stopped: bool = false
+    priv pull_diagnostics: bool = false
+    /// The semantic-token indices advertised by the current server.
+    priv legend: Option<Legend> = .None
+    priv incremental_sync: bool = false
+    priv formatting: bool = false
+    priv range_formatting: bool = false
+    priv documents: Map<str, Document> = Map.new()
+    priv pending: Map<i64, Pending> = Map.new()
+    priv next_id: i64 = 0
+    priv outgoing: std.bytes.Bytes
+    priv incoming: std.bytes.Bytes
+    priv errors: std.bytes.Bytes
+    priv events: Vec<Event> = []
+}
+
+/// The message that opens the session, telling the server what the editor can show.
+fn initialize_message(root: str, process: u64) -> std.json.Value {
+    let uri = file_uri(root)
+    let kinds = object([field("valueSet", text_list(["quickfix"]))])
+    let semantic = object([
+        field("requests", object([field("full", .Bool { value: true })])),
+        field("formats", text_list(["relative"])),
+        field("tokenTypes", text_list(token_types().view_of())),
+        field("tokenModifiers", text_list(token_modifiers().view_of())),
+    ])
+    let markup = text_list(["markdown", "plaintext"])
+    let document = object([
+        field("synchronization", object([field("didSave", .Bool { value: false })])),
+        field("publishDiagnostics", object([field("versionSupport", .Bool { value: true })])),
+        field("diagnostic", object([field("dynamicRegistration", .Bool { value: false })])),
+        field("completion", object([field("completionItem", object([
+            field("snippetSupport", .Bool { value: false }),
+            field("documentationFormat", markup.clone()),
+        ]))])),
+        field("codeAction", object([field("codeActionLiteralSupport", object([field("codeActionKind", move kinds)]))])),
+        field("hover", object([field("contentFormat", markup.clone())])),
+        field("semanticTokens", move semantic),
+    ])
+    let capabilities = object([
+        field("general", object([field("positionEncodings", text_list(["utf-16"]))])),
+        field("textDocument", move document),
+        field("workspace", object([field("configuration", .Bool { value: true })])),
+    ])
+    let params = object([
+        number_field("processId", process.to_i64()),
+        text_field("rootUri", uri),
+        field("capabilities", move capabilities),
+        field("workspaceFolders", list([object([text_field("uri", uri), text_field("name", "project")])])),
+    ])
+    object([text_field("jsonrpc", "2.0"), number_field("id", 0), text_field("method", "initialize"), field("params", move params)])
+}
+
+/// A request or, without an id, a notification.
+fn call_message(id: Option<i64>, method: str, move params: std.json.Value) -> std.json.Value {
+    let members: Vec<Member> = [text_field("jsonrpc", "2.0")]
+    if id is .Some(number) { members.push(number_field("id", number)) }
+    members.push(text_field("method", method))
+    members.push(field("params", move params))
+    object(move members)
+}
+
+/// Parameters that only name a document.
+fn document_params(path: str) -> std.json.Value {
+    object([field("textDocument", object([text_field("uri", file_uri(path))]))])
+}
+
+/// Starts the server and queues the initialization.
+pub fn Session.start(server: Server) -> Session needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let command = std.sys.command(server.program)
+    for argument in server.args { std.sys.arg(mut command, argument) }
+    std.sys.in_dir(mut command, server.root)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options)?
+    let running = std.Vec.new_linear<std.sys.IoChild>()
+    running.push_linear(move child)
+    let session = Session {
+        child: move running,
+        clock: std.time.Timer.start(),
+        outgoing: std.bytes.Bytes.new(),
+        incoming: std.bytes.Bytes.new(),
+        errors: std.bytes.Bytes.new(),
+    }
+    session.send(initialize_message(server.root, std.sys.Process.pid().to_u64()))
+    session.flush()
+    session
+}
+
+/// Whether the server answered the initialization: false for one that never started, which
+/// restarting does not help.
+pub fn Session.started(session: Session) -> bool {
+    session.ready
+}
+
+/// Whether the transport still accepts work.
+pub fn Session.is_running(session: Session) -> bool {
+    !session.stopped
+}
+
+/// Whether the server is gone and everything it said has been handed over.
+pub fn Session.is_closed(session: Session) -> bool {
+    session.child.len_linear() == 0 && session.events.len() == 0
+}
+
+/// The formatting capability reported at initialization.
+pub fn Session.supports_formatting(session: Session) -> bool {
+    session.ready && !session.stopped && session.formatting
+}
+
+/// The selection formatting capability reported at initialization.
+pub fn Session.supports_range_formatting(session: Session) -> bool {
+    session.ready && !session.stopped && session.range_formatting
+}
+
+/// The first line of what the server wrote to its error output, shortened; empty when it wrote
+/// nothing.
+pub fn Session.exit_detail(session: Session) -> str {
+    let text = std.text.from_utf8_lossy(session.errors.view_of())
+    for line in std.text.lines(text) {
+        let trimmed = std.text.trim(line)
+        if trimmed.len() == 0 { continue }
+        // Two hundred characters are enough for a message.
+        let end = std.num.min(trimmed.len(), 200)
+        let line: str = trimmed[0..trimmed.floor_char_boundary(end)]
+        return line.clone()
+    }
+    ""
+}
+
+/// Rejects a response if the document was changed or replaced since the request.
+pub fn Session.matches_document(session: Session, path: str, version: i64, text: str) -> bool {
+    if session.stopped { return false }
+    match session.documents.get_view(path.clone()) {
+        .Some(document) => document.version == version && document.text == text
+        .None => false
+    }
+}
+
+/// Opens or updates the document before later requests for it are sent.
+pub fn Session.sync(mut session: Session, path: str, text: str) needs { std.sys.Clock } {
+    let .Some(language) = language_id(path) else { return }
+    if session.stopped { return }
+    let previous: Option<str> = .None
+    if session.documents.get_view(path.clone()) is .Some(document) {
+        if document.text == text { return }
+        previous = .Some(document.text.clone())
+    }
+    // One increasing counter also prevents late replies after a close and reopen.
+    session.next_id += 1
+    let version = session.next_id
+    session.documents.insert(path.clone(), Document { version, text: text.clone() })
+    if !session.ready { return }
+    if previous is .Some(old) {
+        let change: Vec<Member> = [text_field("text", text)]
+        if session.incremental_sync { change.push(field("range", whole_range(old))) }
+        let params = object([
+            field("textDocument", object([text_field("uri", file_uri(path)), number_field("version", version)])),
+            field("contentChanges", list([object(move change)])),
+        ])
+        session.send(call_message(.None, "textDocument/didChange", move params))
+    } else {
+        session.open_document(path, language, version, text)
+    }
+    session.ask_diagnostics(path, version)
+    session.ask_semantic_tokens(path, version)
+    session.flush()
+}
+
+/// The range that covers all of `text`, so an incremental server replaces the whole document.
+fn whole_range(text: str) -> std.json.Value {
+    let lines: i64 = 0
+    let last_start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            lines += 1
+            last_start = i + 1
+        }
+    }
+    let end = text.len()
+    while end > last_start && text.byte(end - 1) == '\r' { end -= 1 }
+    let last: str = text[last_start..end]
+    object([
+        field("start", object([number_field("line", 0), number_field("character", 0)])),
+        field("end", object([number_field("line", lines), number_field("character", utf16_length(last).to_i64())])),
+    ])
+}
+
+/// Sends a request. Its answer, or why there is none, comes from `pump` as `Event.Answered` with
+/// the id returned here; `.None` when the server cannot take it.
+pub fn Session.request(mut session: Session, method: str, move params: std.json.Value) -> Option<i64> needs { std.sys.Clock } {
+    if !session.ready || session.stopped { return .None }
+    let .Some(id) = session.track(.Asked) else { return .None }
+    session.send(call_message(.Some(id), method, move params))
+    session.flush()
+    .Some(id)
+}
+
+/// Drops the open document state and tells the server when appropriate.
+pub fn Session.close_document(mut session: Session, path: str) {
+    if session.documents.shift_remove(path.clone()) is .None { return }
+    if !session.ready || session.stopped { return }
+    session.send(call_message(.None, "textDocument/didClose", document_params(path)))
+    session.flush()
+}
+
+/// Stops the child and ends every outstanding request.
+pub fn Session.shutdown(mut session: Session) needs { std.sys.Process } {
+    session.stop()
+    let .Some(child) = session.take_child() else { return }
+    child.abort()
+}
+
+/// Stops the server and releases the session.
+pub fn Session.dispose(move session: Session) needs { std.sys.Process } {
+    let Session { child, .. } = move session
+    child.drain_with { move running => running.abort() }
+}
+
+/// Takes the process out of the session, so that it can be changed or ended.
+fn Session.take_child(mut session: Session) -> Option<std.sys.IoChild> {
+    try { .Some(session.child.pop_linear()?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Marks the session stopped and ends the requests that were still waiting.
+fn Session.stop(mut session: Session) {
+    if session.stopped { return }
+    session.stopped = true
+    let asked: Vec<i64> = []
+    for id in session.pending.keys_view() {
+        if session.pending.get_view(id) is .Some(pending) {
+            if pending.waiting is .Asked { asked.push(id) }
+        }
+    }
+    for id in asked {
+        session.events.push(.Answered { id, result: .Err("The language server stopped.") })
+    }
+    session.pending = Map.new()
+    session.documents = Map.new()
+    session.outgoing.clear()
+}
+
+/// Queues one framed message; a server that stopped reading ends the session.
+fn Session.send(mut session: Session, message: std.json.Value) {
+    if session.stopped { return }
+    let body = std.json.encode(message)
+    if session.outgoing.len() + body.len() > MAX_QUEUED_BYTES {
+        session.stop()
+        return
+    }
+    session.outgoing.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    session.outgoing.push_str(body)
+}
+
+/// Writes as much of the queue as the pipe takes now.
+fn Session.flush(mut session: Session) {
+    if session.stopped || session.outgoing.len() == 0 { return }
+    let .Some(child) = session.take_child() else { return }
+    let written: u64 = 0
+    let broken = false
+    while written < session.outgoing.len() {
+        let rest = session.outgoing.view_of()
+        try { written += child.write_some(rest[written..rest.len])? } catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    .WouldBlock => {}
+                    _ => broken = true
+                }
+                break ()
+            }
+        }
+    }
+    session.child.push_linear(move child)
+    session.outgoing.consume(written)
+    if broken { session.stop() }
+}
+
+/// Allocates and tracks a request while the session can send it.
+fn Session.track(mut session: Session, move waiting: Waiting) -> Option<i64> needs { std.sys.Clock } {
+    if session.stopped || session.pending.len() >= MAX_PENDING { return .None }
+    session.next_id += 1
+    let deadline = session.clock.elapsed_ns() + REQUEST_TIMEOUT_NS
+    session.pending.insert(session.next_id, Pending { deadline, waiting: move waiting })
+    .Some(session.next_id)
+}
+
+/// Sends the initial language, version and full contents of a document.
+fn Session.open_document(mut session: Session, path: str, language: str, version: i64, text: str) {
+    let params = object([field("textDocument", object([
+        text_field("uri", file_uri(path)),
+        text_field("languageId", language),
+        number_field("version", version),
+        text_field("text", text),
+    ]))])
+    session.send(call_message(.None, "textDocument/didOpen", move params))
+}
+
+/// Forgets the earlier diagnostic or token request for a document: its answer is out of date.
+fn Session.forget(mut session: Session, path: str, semantic: bool) {
+    let old: Vec<i64> = []
+    for id in session.pending.keys_view() {
+        if session.pending.get_view(id) is .Some(pending) {
+            let same = match pending.waiting {
+                .Diagnostic { path: other, .. } => !semantic && other == path
+                .Semantic { path: other, .. } => semantic && other == path
+                .Asked => false
+            }
+            if same { old.push(id) }
+        }
+    }
+    for id in old { let _ = session.pending.remove(id) }
+}
+
+/// Requests diagnostics against the version of the document known to the server.
+fn Session.ask_diagnostics(mut session: Session, path: str, version: i64) needs { std.sys.Clock } {
+    if !session.pull_diagnostics { return }
+    session.forget(path, false)
+    let .Some(id) = session.track(.Diagnostic { path: path.clone(), version }) else { return }
+    session.send(call_message(.Some(id), "textDocument/diagnostic", document_params(path)))
+}
+
+/// Requests the current symbol roles after opening or changing a document.
+fn Session.ask_semantic_tokens(mut session: Session, path: str, version: i64) needs { std.sys.Clock } {
+    if session.legend is .None { return }
+    session.forget(path, true)
+    let .Some(id) = session.track(.Semantic { path: path.clone(), version }) else { return }
+    session.send(call_message(.Some(id), "textDocument/semanticTokens/full", document_params(path)))
+}
+
+/// Ends requests whose time is up.
+fn Session.expire(mut session: Session) needs { std.sys.Clock } {
+    let now = session.clock.elapsed_ns()
+    if !session.ready && now >= INITIALIZE_TIMEOUT_NS {
+        session.stop()
+        return
+    }
+    let late: Vec<i64> = []
+    for id in session.pending.keys_view() {
+        if session.pending.get_view(id) is .Some(pending) {
+            if pending.deadline <= now { late.push(id) }
+        }
+    }
+    for id in late {
+        if session.pending.remove(id) is .Some(pending) {
+            if pending.waiting is .Asked {
+                session.events.push(.Answered { id, result: .Err("The language server did not answer in time.") })
+            }
+        }
+    }
+}
+
+/// Reads what one output channel has ready. Returns false at its end.
+fn read_output(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, error_side: bool, wait_ns: u64) -> bool {
+    try {
+        let got = if error_side { child.read_stderr_within(mut into, wait_ns)? } else { child.read_stdout_within(mut into, wait_ns)? }
+        got > 0
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .TimedOut => true
+            _ => false
+        }
+    }
+}
+
+/// Keeps the beginning of the server's error output and drops the rest.
+fn Session.read_errors(mut session: Session, wait_ns: u64) -> bool {
+    let .Some(child) = session.take_child() else { return false }
+    let chunk = std.bytes.Bytes.new()
+    let open = read_output(mut child, mut chunk, true, wait_ns)
+    session.child.push_linear(move child)
+    if session.errors.len() < MAX_STDERR {
+        let room = std.num.min(MAX_STDERR - session.errors.len(), chunk.len())
+        session.errors.push_bytes(chunk.view_of()[0..room])
+    }
+    open
+}
+
+/// Handles the complete frames that have arrived. A malformed one stops the session.
+fn Session.handle_frames(mut session: Session) needs { std.sys.Clock } {
+    for _ in 0..MAX_FRAMES {
+        if session.stopped { return }
+        match read_frame(session.incoming.view_of()) {
+            .Incomplete => return
+            .Broken => {
+                session.stop()
+                return
+            }
+            .Body { start, end } => {
+                let message: Option<std.json.Value> = try {
+                    .Some(std.json.decode_value_bytes(session.incoming.view_of()[start..end], std.json.MAX_DEPTH)?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                session.incoming.consume(end)
+                if message is .Some(value) { session.handle(value) } else { session.stop() }
+            }
+        }
+    }
+}
+
+/// Moves bytes both ways, applies deadlines and returns what arrived, waiting at most `wait_ns`
+/// for the server when there is nothing to hand over yet.
+pub fn Session.pump(mut session: Session, wait_ns: u64) -> Vec<Event> needs { std.sys.Process, std.sys.Clock } {
+    if session.child.len_linear() > 0 {
+        session.flush()
+        let open = true
+        if !session.stopped {
+            let wait = if session.events.len() == 0 { wait_ns } else { 0 }
+            open = session.receive(wait)
+            let _errors_open = session.read_errors(0)
+            session.handle_frames()
+            session.flush()
+        }
+        if !session.stopped {
+            // The server's process or its output ending also ends the session.
+            if session.has_exited() {
+                // What the server wrote before it ended still counts.
+                for _ in 0..MAX_FRAMES {
+                    let before = session.incoming.len()
+                    if !session.receive(0) || session.incoming.len() == before { break () }
+                }
+                session.handle_frames()
+                session.stop()
+            } else if !open {
+                session.stop()
+            }
+        }
+        // Deadlines apply after reading, so an answer that already arrived is never called late.
+        if !session.stopped { session.expire() }
+        if session.stopped { session.reap() }
+    }
+    std.mem.take(mut session.events)
+}
+
+/// Appends what the server wrote. Returns false when its output is closed.
+fn Session.receive(mut session: Session, wait_ns: u64) -> bool {
+    let .Some(child) = session.take_child() else { return false }
+    let chunk = std.bytes.Bytes.new()
+    let open = read_output(mut child, mut chunk, false, wait_ns)
+    session.child.push_linear(move child)
+    session.incoming.push_bytes(chunk.view_of())
+    open
+}
+
+/// Whether the server's process has ended.
+fn Session.has_exited(mut session: Session) -> bool {
+    let .Some(child) = session.take_child() else { return true }
+    let ended = try { child.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }
+    session.child.push_linear(move child)
+    ended
+}
+
+/// Reads the rest of the error output, which says why a server stopped, then ends the process.
+fn Session.reap(mut session: Session) needs { std.sys.Process, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < STDERR_DRAIN_NS {
+        if !session.read_errors(10000000) { break () }
+    }
+    let .Some(child) = session.take_child() else { return }
+    child.abort()
+}
+
+/// Answers a request the server makes of the editor.
+fn Session.answer_server(mut session: Session, method: str, move id: std.json.Value, message: std.json.Value) {
+    let members: Vec<Member> = [text_field("jsonrpc", "2.0"), field("id", move id)]
+    if method == "workspace/configuration" {
+        let empty: Vec<std.json.Value> = []
+        if member_at(message, ["params", "items"]) is .Some(items) {
+            for _ in elements(items) { empty.push(.Null) }
+        }
+        members.push(field("result", list(move empty)))
+    } else if method == "client/registerCapability" || method == "client/unregisterCapability" || method == "window/workDoneProgress/create" {
+        members.push(field("result", .Null))
+    } else {
+        members.push(field("error", object([number_field("code", -32601), text_field("message", "Method not supported")])))
+    }
+    session.send(object(move members))
+}
+
+/// Takes pushed diagnostics when they describe the current version of an open document.
+fn Session.published(mut session: Session, message: std.json.Value) {
+    let .Some(params) = member(message, "params") else { return }
+    let .Some(uri_value) = member(params, "uri") else { return }
+    let .Some(uri) = as_text(uri_value) else { return }
+    let .Some(path) = file_path(uri) else { return }
+    let .Some(document) = session.documents.get_view(path.clone()) else { return }
+    let current = document.version
+    if member(params, "version") is .Some(value) {
+        if as_integer(value) is .Some(version) {
+            if version != current { return }
+        }
+    }
+    session.report(path, current, member(params, "diagnostics") ?? .Null)
+}
+
+/// Reads the capabilities and sends the documents opened while the server was starting.
+fn Session.initialized(mut session: Session, message: std.json.Value) needs { std.sys.Clock } {
+    let .Some(result) = member(message, "result") else {
+        session.stop()
+        return
+    }
+    let encoding = member_at(result, ["capabilities", "positionEncoding"])
+    let unsupported = false
+    if encoding is .Some(value) {
+        if as_text(value) is .Some(name) { unsupported = name != "utf-16" }
+    }
+    if !is_object(result) || unsupported {
+        session.stop()
+        return
+    }
+    let capabilities = member(result, "capabilities") ?? .Null
+    if member(capabilities, "semanticTokensProvider") is .Some(provider) { session.legend = Legend.from_provider(provider) }
+    session.pull_diagnostics = match member(capabilities, "diagnosticProvider") {
+        .Some(provider) => is_object(provider)
+        .None => false
+    }
+    session.formatting = provides(capabilities, "documentFormattingProvider")
+    session.range_formatting = provides(capabilities, "documentRangeFormattingProvider")
+    if member(capabilities, "textDocumentSync") is .Some(sync) {
+        let kind: Option<i64> = match as_integer(sync) {
+            .Some(value) => .Some(value)
+            .None => match member(sync, "change") {
+                .Some(change) => as_integer(change)
+                .None => .None
+            }
+        }
+        session.incremental_sync = match kind { .Some(value) => value == 2, .None => false }
+    }
+    session.send(call_message(.None, "initialized", object([])))
+    let paths: Vec<str> = []
+    for path in session.documents.keys_view() { paths.push(path.clone()) }
+    for path in paths {
+        let .Some(language) = language_id(path) else { continue }
+        let .Some(document) = session.documents.get_view(path.clone()) else { continue }
+        let version = document.version
+        let text = document.text.clone()
+        session.open_document(path, language, version, text)
+        session.ask_diagnostics(path, version)
+        session.ask_semantic_tokens(path, version)
+    }
+    if !session.stopped { session.ready = true }
+}
+
+/// Whether a capability is `true` or has options.
+fn provides(capabilities: std.json.Value, name: str) -> bool {
+    match member(capabilities, name) {
+        .Some(value) => is_true(value) || is_object(value)
+        .None => false
+    }
+}
+
+/// Ends the pending request that this message answers.
+fn Session.replied(mut session: Session, id: i64, message: std.json.Value) {
+    let .Some(pending) = session.pending.remove(id) else { return }
+    let error = member(message, "error")
+    let result = member(message, "result") ?? .Null
+    match pending.waiting {
+        .Asked => {
+            let answer: Result<std.json.Value, str> = if error is .Some(problem) {
+                let said = as_text(member(problem, "message") ?? .Null) ?? "The language server rejected the request."
+                .Err(said.clone())
+            } else {
+                .Ok(result.clone())
+            }
+            session.events.push(.Answered { id, result: move answer })
+        }
+        .Semantic { path, version } => {
+            if error is .Some(_) { return }
+            let .Some(legend) = session.legend else { return }
+            let .Some(document) = session.documents.get_view(path.clone()) else { return }
+            if document.version != version { return }
+            let tokens = legend.decode(document.text, result)
+            session.events.push(.Changed(Update { path: path.clone(), version, kind: .Semantic(move tokens) }))
+        }
+        .Diagnostic { path, version } => {
+            let .Some(document) = session.documents.get_view(path.clone()) else { return }
+            if document.version != version { return }
+            let full = as_text(member(result, "kind") ?? .Null) ?? ""
+            if full == "full" { session.report(path, version, member(result, "items") ?? .Null) }
+        }
+    }
+}
+
+/// Routes a reply, request or notification to its handler.
+fn Session.handle(mut session: Session, message: std.json.Value) needs { std.sys.Clock } {
+    let method: Option<str> = .None
+    if member(message, "method") is .Some(value) { method = as_text(value) }
+    let id = member(message, "id")
+    if method is .Some(name) {
+        if id is .Some(request_id) {
+            session.answer_server(name, request_id.clone(), message)
+        } else if name == "textDocument/publishDiagnostics" {
+            session.published(message)
+        }
+        return
+    }
+    let .Some(value) = id else { return }
+    let .Some(number) = as_integer(value) else { return }
+    if number == 0 {
+        if !session.ready { session.initialized(message) }
+    } else {
+        session.replied(number, message)
+    }
+}
+
+/// Decodes a server diagnostic into the range and severity shown by the editor.
+fn parse_problem(item: std.json.Value) -> Option<Problem> {
+    let .Some(range) = range_at(item, "range") else { return .None }
+    let .Some(message) = as_text(member(item, "message") ?? .Null) else { return .None }
+    let level = as_integer(member(item, "severity") ?? .Null) ?? 1
+    let severity: Severity = if level == 2 { .Warning } else if level == 3 { .Info } else if level == 4 { .Hint } else { .Error }
+    let code: Option<str> = .None
+    if member(item, "code") is .Some(value) { code = .Some(as_text(value) ?? std.json.encode(value)) }
+    let source: Option<str> = .None
+    if member(item, "source") is .Some(value) { source = as_text(value) }
+    .Some(Problem {
+        line: range.line,
+        column: range.column,
+        end_line: range.end_line,
+        end_column: range.end_column,
+        severity,
+        message: message.clone(),
+        code,
+        source,
+    })
+}
+
+/// Queues diagnostics as an update tied to the document version.
+fn Session.report(mut session: Session, path: str, version: i64, diagnostics: std.json.Value) {
+    let problems: Vec<Problem> = []
+    for item in elements(diagnostics) {
+        if problems.len() >= MAX_DIAGNOSTICS { break () }
+        if parse_problem(item) is .Some(problem) { problems.push(problem.clone()) }
+    }
+    session.events.push(.Changed(Update { path: path.clone(), version, kind: .Problems(move problems) }))
+}

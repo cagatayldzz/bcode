@@ -8,10 +8,12 @@ crates/process      ws.process: running programs, time limits, local servers
 crates/syntax       ws.syntax: highlighting and folding (Tree-sitter C runtime and grammars, FFI)
 crates/index        ws.index: project file index and watcher, fuzzy ranking, search and replace, file readers
 crates/git          ws.git: repository reads through the git program (status, diff, history, graph, search)
+crates/language     ws.language: language server client, workspace edits, formatters
 crates/version      ws.version: release version comparison
 crates/crypto       ws.crypto: Argon2id, XChaCha20-Poly1305, Ed25519 (vendored C, FFI)
 crates/product      ws.product: the product's name, generated from product.toml
 tools/genproduct    ws.genproduct: writes crates/product/generated.blood
+scripts/build       build helpers: the pinned TypeScript language server for the app bundle
 product.toml        the one place the product's name is written
 docs/decisions      recorded design decisions
 spikes/ui           throwaway UI prototype (#3); outside the workspace

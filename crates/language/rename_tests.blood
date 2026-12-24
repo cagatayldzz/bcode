@@ -1,0 +1,229 @@
+namespace ws.language
+
+/// One edit as a server writes it.
+fn edit_value(line: i64, from: i64, to: i64, text: str) -> std.json.Value {
+    let range = object([
+        field("start", object([number_field("line", line), number_field("character", from)])),
+        field("end", object([number_field("line", line), number_field("character", to)])),
+    ])
+    object([field("range", move range), text_field("newText", text)])
+}
+
+/// A `changes` edit with one edit for one file.
+fn changes_of(path: str, move edit: std.json.Value) -> std.json.Value {
+    object([field("changes", object([field(file_uri(path), list([move edit]))]))])
+}
+
+/// A `changes` edit with one edit for each of two files.
+fn changes_of_two(first: str, move first_edit: std.json.Value, second: str, move second_edit: std.json.Value) -> std.json.Value {
+    object([field("changes", object([
+        field(file_uri(first), list([move first_edit])),
+        field(file_uri(second), list([move second_edit])),
+    ]))])
+}
+
+/// Why a workspace edit is refused; empty when it is accepted.
+fn refusal_of(value: std.json.Value) -> str {
+    try {
+        let _ = parse_workspace_edit(value, "/project")?
+        ""
+    } catch {
+        Refused { message } => message.clone()
+    }
+}
+
+/// The text of one of the two files the preview tests use.
+fn sample_text(path: str) -> Option<str> {
+    if path == "/project/a.ts" { .Some("const foo = 1;\n") } else if path == "/project/b.ts" { .Some("x\n🦀 foo()\n") } else { .None }
+}
+
+test "a rename across files is read in both shapes and previewed with utf16 columns" {
+    let a = "/project/a.ts"
+    let b = "/project/b.ts"
+    let by_changes = changes_of_two(a, edit_value(0, 6, 9, "renamed"), b, edit_value(1, 4, 7, "renamed"))
+    let by_document_changes = object([field("documentChanges", list([
+        object([field("textDocument", object([text_field("uri", file_uri(a)), number_field("version", 1)])), field("edits", list([edit_value(0, 6, 9, "renamed")]))]),
+        object([field("textDocument", object([text_field("uri", file_uri(b)), field("version", .Null)])), field("edits", list([edit_value(1, 4, 7, "renamed")]))]),
+    ]))])
+    assert parse_workspace_edit(by_changes, "/project")?.len() == 2
+    assert parse_workspace_edit(by_document_changes, "/project")?.len() == 2
+    // The crab is two UTF-16 units, so the shifted column is what the server would send.
+    let files = parse_workspace_edit(changes_of(b, edit_value(1, 3, 6, "renamed")), "/project")?
+    let previews = preview(files.view_of()) { path => sample_text(path) }?
+    assert previews[0].after == "x\n🦀 renamed()\n"
+    assert previews[0].count == 1
+}
+
+test "file operations and files outside the project refuse the whole edit" {
+    let create = object([field("documentChanges", list([object([text_field("kind", "create"), text_field("uri", file_uri("/project/new.ts"))])]))])
+    assert refusal_of(create).contains("create, rename or delete")
+    assert refusal_of(changes_of("/etc/hosts", edit_value(0, 0, 1, "x"))).contains("outside the project")
+    let not_a_file = object([field("changes", object([field("https://example.com/a.ts", list([edit_value(0, 0, 1, "x")]))]))])
+    assert refusal_of(not_a_file).len() > 0
+}
+
+/// Why a preview cannot be made; empty when it can.
+fn preview_refusal(files: [FileEdits], text: Option<str>) -> str {
+    try {
+        let _ = preview(files) { _ => text.clone() }?
+        ""
+    } catch {
+        Refused { message } => message.clone()
+    }
+}
+
+test "an edit that does not fit the text fails the preview and nothing is invented" {
+    let files = parse_workspace_edit(changes_of("/project/a.ts", edit_value(5, 0, 1, "x")), "/project")?
+    assert preview_refusal(files.view_of(), .Some("one line\n")).len() > 0
+    assert preview_refusal(files.view_of(), .None).contains("Could not read")
+    assert parse_workspace_edit(object([]), "/project")?.len() == 0
+}
+
+test "a preview made from old text is stale when any of its files changed or vanished" {
+    let a = "/project/a.ts"
+    let b = "/project/b.ts"
+    let value = changes_of_two(a, edit_value(0, 0, 3, "new"), b, edit_value(0, 0, 3, "new"))
+    let files = parse_workspace_edit(value, "/project")?
+    let previews = preview(files.view_of()) { path => sample_text(path) }?
+
+    assert stale_file(previews.view_of()) { path => sample_text(path) } == .None
+    let edited = stale_file(previews.view_of()) { path => if path == b { .Some("edited b\n") } else { sample_text(path) } }
+    assert edited == .Some(b)
+    let vanished = stale_file(previews.view_of()) { path => if path == a { .None } else { sample_text(path) } }
+    assert vanished == .Some(a)
+}
+
+/// A disk that fails the operations it is told to, to see what a rename leaves behind. Staged
+/// files are siblings named `<target>.staged`. An empty name means no failure.
+layer ws.language.Disk.Faulty(move fail_stage: str, move fail_replace: str, move fail_restore: str): ws.language.Disk needs { std.sys.Fs } {
+    fn stage(target: str, text: str) -> str fails { Refused } {
+        if target == fail_stage { fail Refused { message: "disk full" } }
+        let staged = "$target.staged"
+        try { std.sys.write_text(staged, text)? } catch {
+            std.sys.IoError { .. } => fail Refused { message: "no staging" }
+        }
+        staged
+    }
+    fn replace(staged: str, target: str) fails { Refused } {
+        if target == fail_replace { fail Refused { message: "permission denied" } }
+        try {
+            // Putting the old text back into this file fails as well.
+            if target == fail_restore && std.sys.Fs.read_text(staged)? == "old\n" { fail Refused { message: "busy" } }
+            std.sys.Fs.rename(staged, target)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail Refused { message: "no rename" }
+            Refused { message } => fail Refused { message: message.clone() }
+        }
+    }
+    fn discard(staged: str) {
+        try { std.sys.Fs.remove(staged)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Three files that hold `old`.
+fn seed_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project")?
+    for name in ["a.ts", "b.ts", "c.ts"] { std.sys.write_text("/project/$name", "old\n")? }
+}
+
+/// Three previews of files in `/project`, each renaming `old` to `new`.
+fn three_previews() -> Vec<Preview> {
+    let previews: Vec<Preview> = []
+    for name in ["a.ts", "b.ts", "c.ts"] {
+        previews.push(Preview { path: "/project/$name", before: "old\n", after: "new\n", count: 1 })
+    }
+    previews
+}
+
+/// Why writing the previews failed; empty when it did not.
+fn write_refusal(previews: [Preview]) -> str needs { ws.language.Disk } {
+    try {
+        write_files(previews)?
+        ""
+    } catch {
+        Refused { message } => message.clone()
+    }
+}
+
+/// Whether a file in `/project` holds exactly `text`.
+fn holds_text(name: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("/project/$name")? == text
+}
+
+test "every file is written when nothing fails" {
+    provide { std.sys.MemFs, ws.language.Disk.Faulty("", "", "") } {
+        seed_files()?
+        write_files(three_previews().view_of())?
+        for name in ["a.ts", "b.ts", "c.ts"] { assert holds_text(name, "new\n")? }
+        // No staged file is left behind.
+        assert std.sys.Fs.list("/project")?.len() == 3
+        // Nothing to write is nothing to do.
+        write_files([])?
+    }
+}
+
+test "a file that cannot be staged changes nothing at all" {
+    // The last file fails, after two were staged successfully.
+    provide { std.sys.MemFs, ws.language.Disk.Faulty("/project/c.ts", "", "") } {
+        seed_files()?
+        let error = write_refusal(three_previews().view_of())
+        assert error.contains("c.ts") && error.contains("disk full") && error.contains("No file was changed")
+        for name in ["a.ts", "b.ts", "c.ts"] { assert holds_text(name, "old\n")? }
+        assert std.sys.Fs.list("/project")?.len() == 3
+    }
+}
+
+test "a failure while replacing restores the files already written" {
+    provide { std.sys.MemFs, ws.language.Disk.Faulty("", "/project/c.ts", "") } {
+        seed_files()?
+        let error = write_refusal(three_previews().view_of())
+        assert error.contains("c.ts") && error.contains("permission denied") && error.contains("restored")
+        for name in ["a.ts", "b.ts", "c.ts"] { assert holds_text(name, "old\n")? }
+        assert std.sys.Fs.list("/project")?.len() == 3
+    }
+}
+
+test "a file that cannot be restored is named in the error" {
+    // `b.ts` is written, then `c.ts` fails; putting `b.ts` back fails too, but `a.ts` is restored.
+    provide { std.sys.MemFs, ws.language.Disk.Faulty("", "/project/c.ts", "/project/b.ts") } {
+        seed_files()?
+        let error = write_refusal(three_previews().view_of())
+        assert error.contains("could not be restored") && error.contains("b.ts") && !error.contains("a.ts")
+        assert holds_text("a.ts", "old\n")?
+        assert holds_text("b.ts", "new\n")?
+        assert holds_text("c.ts", "old\n")?
+    }
+}
+
+test "the real disk refuses a read-only file before changing any other" {
+    provide { ws.activity.Log.Null, std.sys.Host, ws.language.Disk.System } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let writable = dir.join("a.ts")?
+        let locked = dir.join("b.ts")?
+        let missing = dir.join("gone.ts")?
+        std.sys.write_text(writable, "old\n")?
+        std.sys.write_text(locked, "old\n")?
+        let _ = ws.process.run(ws.process.Invocation { program: "chmod", arguments: ["a-w", locked.clone()] })?
+        let previews: Vec<Preview> = [
+            Preview { path: writable.clone(), before: "old\n", after: "new\n", count: 1 },
+            Preview { path: locked.clone(), before: "old\n", after: "new\n", count: 1 },
+        ]
+
+        let error = write_refusal(previews.view_of())
+        assert error.contains("b.ts") && error.contains("read-only") && error.contains("No file was changed")
+        assert std.sys.Fs.read_text(writable)? == "old\n"
+        // A file that vanished is refused the same way, and no staged file stays in the folder.
+        let gone: Vec<Preview> = [previews[0].clone(), Preview { path: missing.clone(), before: "old\n", after: "new\n", count: 1 }]
+        assert write_refusal(gone.view_of()).contains("gone.ts")
+        assert std.sys.Fs.read_text(writable)? == "old\n"
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+
+        // Without a fault the files are replaced and leave nothing behind.
+        let _ = ws.process.run(ws.process.Invocation { program: "chmod", arguments: ["u+w", locked.clone()] })?
+        write_files(previews.view_of())?
+        assert std.sys.Fs.read_text(writable)? == "new\n"
+        assert std.sys.Fs.read_text(locked)? == "new\n"
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}

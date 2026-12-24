@@ -1,0 +1,152 @@
+/// Decodes the TypeScript language server's relative semantic tokens.
+namespace ws.language
+
+/// A semantic color role mapped to the editor's existing syntax palette.
+@derive(Copy, std.Eq)
+pub enum SymbolRole { Function, Constant, Property, Entity }
+
+/// A symbol's role and UTF-8 byte range in the exact document sent to the server.
+@derive(Copy, std.Eq)
+pub struct SemanticToken {
+    pub start: u64
+    pub end: u64
+    pub role: SymbolRole
+}
+
+/// The most tokens read from one answer.
+const MAX_TOKENS: u64 = 100000
+
+/// Token types the editor can classify in addition to its syntax highlighting.
+fn token_types() -> Vec<str> {
+    ["class", "enum", "interface", "namespace", "type", "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method"]
+}
+
+/// Modifier names advertised to servers that tailor their legend to the client.
+fn token_modifiers() -> Vec<str> {
+    ["declaration", "readonly", "defaultLibrary"]
+}
+
+/// Describes the server's token indices and which ones have editor colors.
+struct Legend {
+    roles: Vec<str>
+    readonly: u64
+    default_library: u64
+}
+
+/// The bit of a modifier name in the server's legend, or no bit.
+fn modifier_mask(modifiers: [str], name: str) -> u64 {
+    let bit: u64 = 1
+    for i in 0..modifiers.len {
+        if i >= 32 { break () }
+        if modifiers[i] == name { return bit }
+        bit = bit * 2
+    }
+    0
+}
+
+/// The strings of a list value.
+fn texts(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in elements(value) { out.push(as_text(item) ?? "") }
+    out
+}
+
+/// Reads the server's legend only when it supports complete document requests.
+fn Legend.from_provider(provider: std.json.Value) -> Option<Legend> {
+    let .Some(full) = member(provider, "full") else { return .None }
+    if !is_true(full) && !is_object(full) { return .None }
+    let .Some(types) = member_at(provider, ["legend", "tokenTypes"]) else { return .None }
+    if !(types is .List { .. }) { return .None }
+    let modifiers: Vec<str> = []
+    if member_at(provider, ["legend", "tokenModifiers"]) is .Some(value) { modifiers = texts(value) }
+    .Some(Legend {
+        roles: texts(types),
+        readonly: modifier_mask(modifiers.view_of(), "readonly"),
+        default_library: modifier_mask(modifiers.view_of(), "defaultLibrary"),
+    })
+}
+
+/// Whether the modifier bit `mask` is set in `modifiers`.
+fn has_bit(modifiers: u64, mask: u64) -> bool {
+    mask != 0 && (modifiers / mask) % 2 == 1
+}
+
+/// Classifies semantic entities that should override the existing syntax color.
+fn Legend.role(legend: Legend, index: u64, modifiers: u64) -> Option<SymbolRole> {
+    if index >= legend.roles.len() { return .None }
+    let kind = legend.roles[index].clone()
+    if kind == "function" || kind == "method" { return .Some(.Function) }
+    if (kind == "variable" || kind == "property") && has_bit(modifiers, legend.readonly) { return .Some(.Constant) }
+    if kind == "enumMember" { return .Some(.Constant) }
+    if (kind == "class" || kind == "type") && has_bit(modifiers, legend.default_library) { return .Some(.Constant) }
+    if kind == "class" || kind == "enum" || kind == "interface" || kind == "namespace" || kind == "type"
+        || kind == "typeParameter" || kind == "parameter" {
+        return .Some(.Entity)
+    }
+    if kind == "property" { .Some(.Property) } else { .None }
+}
+
+/// Tracks UTF-16 and UTF-8 boundaries while walking one source line.
+struct LineCursor {
+    at: u64
+    end: u64
+    column: u64 = 0
+}
+
+/// Starts at column zero of the line at `start`, excluding its terminator from token ranges.
+fn LineCursor.on_line(text: str, start: u64) -> LineCursor {
+    let end = start
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    if end > start && text.byte(end - 1) == '\r' { end -= 1 }
+    LineCursor { at: start, end }
+}
+
+/// Finds a forward position without splitting a Unicode scalar or crossing a line boundary.
+fn LineCursor.byte_at(mut cursor: LineCursor, text: str, column: u64) -> Option<u64> {
+    while cursor.column < column {
+        if cursor.at >= cursor.end { return .None }
+        let decoded = std.text.decode_char(text, cursor.at)
+        if cursor.column + utf16_width(decoded.c) > column { return .None }
+        cursor.column += utf16_width(decoded.c)
+        cursor.at += decoded.len
+    }
+    if cursor.column == column { .Some(cursor.at) } else { .None }
+}
+
+/// Converts relative UTF-16 coordinates to byte ranges, scanning each source line at most once.
+fn Legend.decode(legend: Legend, text: str, result: std.json.Value) -> Vec<SemanticToken> {
+    let tokens: Vec<SemanticToken> = []
+    let .Some(data) = member(result, "data") else { return tokens }
+    if !(data is .List { .. }) { return tokens }
+    let numbers = elements(data)
+    let line_start: u64 = 0
+    let column: u64 = 0
+    let cursor = LineCursor.on_line(text, 0)
+    let count = std.num.min(numbers.len() / 5, MAX_TOKENS)
+    for index in 0..count {
+        let base = index * 5
+        let .Some(down) = as_position(numbers[base]) else { break () }
+        let .Some(across) = as_position(numbers[base + 1]) else { break () }
+        let .Some(length) = as_position(numbers[base + 2]) else { break () }
+        let .Some(kind) = as_position(numbers[base + 3]) else { break () }
+        let .Some(modifiers) = as_position(numbers[base + 4]) else { break () }
+        // Coordinates accumulate even for tokens that have no semantic color.
+        if down > 0 {
+            for _ in 0..down.to_u64() {
+                while line_start < text.len() && text.byte(line_start) != '\n' { line_start += 1 }
+                // A line past the end of the text ends the answer.
+                if line_start + 1 >= text.len() { return tokens }
+                line_start += 1
+            }
+            cursor = LineCursor.on_line(text, line_start)
+            column = across.to_u64()
+        } else {
+            column += across.to_u64()
+        }
+        let .Some(role) = legend.role(kind.to_u64(), modifiers.to_u64()) else { continue }
+        let .Some(start) = cursor.byte_at(text, column) else { continue }
+        let .Some(end) = cursor.byte_at(text, column + length.to_u64()) else { continue }
+        if start < end { tokens.push(SemanticToken { start, end, role }) }
+    }
+    tokens
+}

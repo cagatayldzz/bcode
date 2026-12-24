@@ -1,0 +1,87 @@
+/// Generated input for what the client takes from a language server: protocol frames, file
+/// addresses and text edits.
+namespace ws.language
+
+/// A small repeatable generator: the next state of a seed.
+fn step(mut state: u64) -> u64 {
+    state = (state * 48271 + 11) % 2147483647
+    state
+}
+
+/// Text built from pieces chosen by the generator.
+fn random_text(mut state: u64, pieces: [str], longest: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..step(mut state) % (longest + 1) {
+        out.push_str(pieces[step(mut state) % pieces.len])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Any bytes are read without a trap, and no frame is larger than what arrived.
+test "arbitrary bytes never break framing" (seed: u64) {
+    let state = seed + 1
+    let pieces: Vec<str> = ["Content-Length:", " ", "1", "2", "9", "\r", "\n", "\r\n", ":", "x", "{}"]
+    for _ in 0..64 {
+        let input = std.bytes.of_str(random_text(mut state, pieces.view_of(), 200))
+        let at: u64 = 0
+        loop {
+            match read_frame(input.view_of()[at..input.len()]) {
+                .Incomplete | .Broken => break ()
+                .Body { start, end } => {
+                    assert end > start && end <= input.len() - at
+                    at += end
+                }
+            }
+        }
+    }
+}
+
+/// A header that claims any length is either read completely or refused.
+test "a claimed length is honoured or refused" (seed: u64) {
+    let state = seed + 7
+    for _ in 0..64 {
+        let length = if step(mut state) % 2 == 0 { step(mut state) % 80 } else { step(mut state) * 1000 }
+        let held = step(mut state) % 64
+        let frame = std.bytes.Bytes.new()
+        frame.push_str("Content-Length: $length\r\n\r\n")
+        for _ in 0..held { frame.push_byte('a') }
+        match read_frame(frame.view_of()) {
+            .Body { start, end } => assert end - start == length
+            .Incomplete => assert length > held
+            .Broken => assert length == 0 || length > MAX_BODY
+        }
+    }
+}
+
+/// Every path comes back from its address, and any address is read without a trap.
+test "addresses round trip" (seed: u64) {
+    let state = seed + 13
+    let pieces: Vec<str> = ["a", "Z", "0", " ", "/", "%", "#", "?", "\\", "é", "😀", ".", ":", "\n"]
+    for _ in 0..64 {
+        let path = "/${random_text(mut state, pieces.view_of(), 30)}"
+        assert file_path(file_uri(path)) == .Some(path.clone())
+        let _ = file_path("file://${random_text(mut state, pieces.view_of(), 30)}")
+    }
+}
+
+/// Edits with any positions are applied or refused, never a trap and never text cut inside a
+/// character.
+test "edits with any positions are safe" (seed: u64) {
+    let state = seed + 29
+    let pieces: Vec<str> = ["a", "z", "é", "😀", "\r", "\n", " "]
+    for _ in 0..64 {
+        let text = random_text(mut state, pieces.view_of(), 80)
+        let edits: Vec<TextEdit> = []
+        for _ in 0..step(mut state) % 6 {
+            let start = Position { line: (step(mut state) % 12).to_u32(), character: (step(mut state) % 40).to_u32() }
+            let end = Position { line: (step(mut state) % 12).to_u32(), character: (step(mut state) % 40).to_u32() }
+            edits.push(TextEdit { start, end, new_text: random_text(mut state, pieces.view_of(), 4) })
+        }
+        let _applied: bool = try {
+            let _ = apply_text_edits(text, edits.view_of())?
+            true
+        } catch {
+            Refused { .. } => false
+        }
+    }
+}

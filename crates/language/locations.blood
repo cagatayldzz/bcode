@@ -1,0 +1,45 @@
+/// Answers to definition and reference requests.
+namespace ws.language
+
+/// The number under a path of members, when it fits a line or column.
+fn position_at(item: std.json.Value, path: [str]) -> Option<u32> {
+    let .Some(value) = member_at(item, path) else { return .None }
+    as_position(value)
+}
+
+/// The range under `name` as `(start, end)` positions.
+fn range_at(item: std.json.Value, name: str) -> Option<Span> {
+    let .Some(line) = position_at(item, [name.clone(), "start", "line"]) else { return .None }
+    let .Some(column) = position_at(item, [name.clone(), "start", "character"]) else { return .None }
+    let .Some(end_line) = position_at(item, [name.clone(), "end", "line"]) else { return .None }
+    let .Some(end_column) = position_at(item, [name.clone(), "end", "character"]) else { return .None }
+    .Some(Span { line, column, end_line, end_column })
+}
+
+/// One location or location link.
+fn parse_location(item: std.json.Value) -> Option<Location> {
+    let linked = member(item, "targetUri") is .Some(_)
+    let .Some(uri_value) = member(item, if linked { "targetUri" } else { "uri" }) else { return .None }
+    let .Some(uri) = as_text(uri_value) else { return .None }
+    let .Some(path) = file_path(uri) else { return .None }
+    let .Some(range) = range_at(item, if linked { "targetSelectionRange" } else { "range" }) else { return .None }
+    .Some(Location {
+        path: path.clone(),
+        line: range.line,
+        column: range.column,
+        end_line: range.end_line,
+        end_column: range.end_column,
+        origin: range_at(item, "originSelectionRange"),
+    })
+}
+
+/// The places of a definition answer: one location, a list of them, or a list of links; anything
+/// else is no place.
+pub fn parse_locations(result: std.json.Value) -> Vec<Location> {
+    let items: Vec<std.json.Value> = if is_object(result) { [result.clone()] } else { elements(result) }
+    let found: Vec<Location> = []
+    for item in items {
+        if parse_location(item) is .Some(location) { found.push(location.clone()) }
+    }
+    found
+}

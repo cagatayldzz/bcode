@@ -1,0 +1,364 @@
+/// Which language server serves a file: the known adapters, what the user configured, and where
+/// each program and project root is found. Nothing here runs a program.
+namespace ws.language
+
+/// How to start a language server: a program, its arguments and the project folder it serves.
+/// Files that share a root share one server.
+@derive(std.Eq)
+pub struct Server {
+    pub program: str
+    pub args: Vec<str>
+    pub root: str
+    /// Which language family the server speaks (an `Adapter.family`). Two servers of different
+    /// families can share a root.
+    pub family: str
+}
+
+/// What tells the servers of one project apart: where they work and which language they speak.
+pub fn Server.key(server: Server) -> (str, str) {
+    (server.root.clone(), server.family.clone())
+}
+
+/// One server program and the arguments it is started with.
+pub struct Program {
+    pub name: str
+    pub args: Vec<str>
+}
+
+/// A language family the editor can start a server for.
+pub struct Adapter {
+    pub family: str
+    /// The name shown to the user.
+    pub label: str
+    /// The server programs, in the order they are tried.
+    pub programs: Vec<Program>
+    /// The command that installs the usual server, for the user to run themselves.
+    pub install: str
+}
+
+/// Every family with a server, in the order they are listed to the user.
+pub fn adapters() -> Vec<Adapter> {
+    [
+        Adapter {
+            family: "typescript",
+            label: "TypeScript and JavaScript",
+            programs: [Program { name: "typescript-language-server", args: ["--stdio"] }],
+            install: "npm install -g typescript-language-server typescript",
+        },
+        Adapter { family: "rust", label: "Rust", programs: [Program { name: "rust-analyzer", args: [] }], install: "rustup component add rust-analyzer" },
+        Adapter {
+            family: "python",
+            label: "Python",
+            programs: [
+                Program { name: "pyright-langserver", args: ["--stdio"] },
+                Program { name: "basedpyright-langserver", args: ["--stdio"] },
+                Program { name: "pylsp", args: [] },
+            ],
+            install: "npm install -g pyright",
+        },
+        Adapter { family: "go", label: "Go", programs: [Program { name: "gopls", args: [] }], install: "go install golang.org/x/tools/gopls@latest" },
+        Adapter { family: "swift", label: "Swift", programs: [Program { name: "sourcekit-lsp", args: [] }], install: "xcode-select --install" },
+        Adapter { family: "cpp", label: "C, C++ and Objective-C", programs: [Program { name: "clangd", args: [] }], install: "brew install llvm" },
+    ]
+}
+
+/// What the user changed about the servers.
+pub struct ServerSettings {
+    /// Families whose server is never started.
+    pub disabled: Set<str> = Set.new()
+    /// A program chosen for a family, used instead of the one that would be found. It is started
+    /// with the arguments of the family's program of the same name, else of its first program.
+    pub programs: Map<str, str> = Map.new()
+}
+
+/// A program and its arguments.
+struct Command { program: str, args: Vec<str> }
+
+/// Whether `path` names a file, following links.
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether anything stands at `path`.
+fn is_present(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The canonical form of a path, `.None` when it does not exist.
+fn canonical(path: str) -> Option<str> needs { std.sys.Fs } {
+    // Resolving keeps missing trailing parts, so the path is also looked up.
+    let resolved: str = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+    if is_present(resolved) { .Some(resolved.clone()) } else { .None }
+}
+
+/// The folder that holds `path`, `.None` at the top.
+fn parent_of(path: str) -> Option<str> {
+    let .Some(parent) = std.path.parent_view_in(std.path.host_flavor(), path) else { return .None }
+    if parent.len() == 0 || parent.len() >= path.len() { return .None }
+    .Some(parent.to_owned())
+}
+
+/// The last component of a path.
+fn name_of(path: str) -> str {
+    match std.path.file_name_view_in(std.path.host_flavor(), path) {
+        .Some(name) => name.to_owned()
+        .None => ""
+    }
+}
+
+/// The extension of a path, without the dot; empty when it has none.
+fn extension_of(path: str) -> str {
+    match std.path.extension_view_in(std.path.host_flavor(), path) {
+        .Some(extension) => extension.to_owned()
+        .None => ""
+    }
+}
+
+/// The chosen program of a family, when it is an absolute path to a file.
+fn ServerSettings.chosen(settings: ServerSettings, family: str) -> Option<Command> needs { std.sys.Fs } {
+    let .Some(program) = settings.programs.lookup(family.clone()) else { return .None }
+    if !std.path.is_abs_in(std.path.host_flavor(), program) || !is_file(program) { return .None }
+    // The name without its extension picks the arguments.
+    let name = name_of(program)
+    let extension = extension_of(program)
+    if extension.len() > 0 { name = std.text.strip_suffix(name, ".$extension") ?? name.clone() }
+    for adapter in adapters() {
+        if adapter.family != family { continue }
+        for known in adapter.programs {
+            if known.name == name { return .Some(Command { program: program.clone(), args: known.args.clone() }) }
+        }
+        if adapter.programs.len() > 0 { return .Some(Command { program: program.clone(), args: adapter.programs[0].args.clone() }) }
+    }
+    .None
+}
+
+/// The language the protocol calls a file, or `.None` for files no server here handles.
+pub fn language_id(path: str) -> Option<str> {
+    let extension = extension_of(path)
+    let id = match extension {
+        "ts" | "mts" | "cts" => "typescript"
+        "tsx" => "typescriptreact"
+        "js" | "mjs" | "cjs" => "javascript"
+        "jsx" => "javascriptreact"
+        "rs" => "rust"
+        "py" | "pyi" => "python"
+        "go" => "go"
+        "swift" => "swift"
+        "c" | "h" => "c"
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp"
+        "m" => "objective-c"
+        "mm" => "objective-cpp"
+        _ => ""
+    }
+    if id.len() == 0 { .None } else { .Some(id.clone()) }
+}
+
+/// The adapter family that serves a protocol language.
+pub fn family_of(language: str) -> str {
+    match language {
+        "rust" => "rust"
+        "python" => "python"
+        "go" => "go"
+        "swift" => "swift"
+        "c" | "cpp" | "objective-c" | "objective-cpp" => "cpp"
+        _ => "typescript"
+    }
+}
+
+/// `find_server_with` with nothing configured.
+pub fn find_server(file: str, trusted_root: Option<str>) -> Option<Server> needs { std.sys.Fs, std.sys.Env } {
+    find_server_with(file, trusted_root, ServerSettings {})
+}
+
+/// The server for a file: the chosen program, else one of the project, the bundled one, or an
+/// installed one. Discovery requires the canonical workspace root approved by the user and a file
+/// inside it.
+pub fn find_server_with(file: str, trusted_root: Option<str>, settings: ServerSettings) -> Option<Server> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(language) = language_id(file) else { return .None }
+    let family = family_of(language)
+    if settings.disabled.contains(family.clone()) { return .None }
+    let .Some(trusted) = trusted_root else { return .None }
+    let .Some(real) = canonical(file) else { return .None }
+    let .Some(parent) = parent_of(real) else { return .None }
+    if !is_inside(parent, trusted) { return .None }
+    let ancestors: Vec<str> = []
+    let folder: str = parent.clone()
+    loop {
+        if !is_inside(folder, trusted) { break () }
+        ancestors.push(folder.clone())
+        let .Some(up) = parent_of(folder) else { break () }
+        folder = up.clone()
+    }
+    let .Some(root) = project_root(family, parent, ancestors.view_of()) else { return .None }
+    if settings.chosen(family) is .Some(chosen) {
+        return .Some(Server { program: chosen.program.clone(), args: chosen.args.clone(), root: root.clone(), family: family.clone() })
+    }
+    if family == "typescript" { return find_typescript_server(ancestors.view_of(), root) }
+    let folders: Vec<str> = []
+    if family == "python" {
+        // The project's own environment comes before one installed for the user.
+        let environment = if std.os.target() is .Windows { "Scripts" } else { "bin" }
+        for ancestor in ancestors {
+            folders.push("$ancestor/.venv/$environment")
+            folders.push("$ancestor/venv/$environment")
+        }
+    }
+    for tools in tool_folders() { folders.push(tools.clone()) }
+    let .Some(found) = find_program(family, folders.view_of()) else { return .None }
+    .Some(Server { program: found.program.clone(), args: found.args.clone(), root: root.clone(), family: family.clone() })
+}
+
+/// The program a family would be served by outside any project, for the settings page: the chosen
+/// one, else an installed one.
+pub fn installed_program(family: str, settings: ServerSettings) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if settings.chosen(family) is .Some(chosen) { return .Some(chosen.program.clone()) }
+    let folders = tool_folders()
+    let .Some(found) = find_program(family, folders.view_of()) else { return .None }
+    .Some(found.program.clone())
+}
+
+/// Whether a folder holds one of the marker files.
+fn holds(folder: str, markers: [str]) -> bool needs { std.sys.Fs } {
+    for marker in markers {
+        if is_present("$folder/$marker") { return true }
+    }
+    false
+}
+
+/// The closest folder, from the file up, that holds a marker.
+fn nearest(ancestors: [str], markers: [str]) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..ancestors.len {
+        if holds(ancestors[i], markers) { return .Some(ancestors[i].clone()) }
+    }
+    .None
+}
+
+/// The folder closest to the trusted root that holds a marker.
+fn outermost(ancestors: [str], markers: [str]) -> Option<str> needs { std.sys.Fs } {
+    let i = ancestors.len
+    while i > 0 {
+        i -= 1
+        if holds(ancestors[i], markers) { return .Some(ancestors[i].clone()) }
+    }
+    .None
+}
+
+/// The folder a family's server works in, or `.None` when the file belongs to no project the
+/// server understands.
+fn project_root(family: str, parent: str, ancestors: [str]) -> Option<str> needs { std.sys.Fs } {
+    let found = match family {
+        // The outermost Cargo project inside the trusted root is the workspace; a lone file has
+        // none to analyze.
+        "rust" => return outermost(ancestors, ["Cargo.toml"])
+        "go" => match outermost(ancestors, ["go.work"]) {
+            .Some(folder) => Option.Some(folder.clone())
+            .None => nearest(ancestors, ["go.mod", ".git"])
+        }
+        "swift" => nearest(ancestors, ["Package.swift", ".git"])
+        "cpp" => nearest(ancestors, ["compile_commands.json", "compile_flags.txt", "CMakeLists.txt", ".clangd", "Makefile", ".git"])
+        "python" => nearest(ancestors, ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", ".git"])
+        _ => nearest(ancestors, ["tsconfig.json", "jsconfig.json", "package.json", ".git"])
+    }
+    .Some(found ?? parent.clone())
+}
+
+/// The name the TypeScript compiler package uses for this platform.
+fn typescript_platform() -> str {
+    let system = match std.os.target() {
+        .MacOs => "darwin"
+        .Windows => "win32"
+        _ => "linux"
+    }
+    let arch = match std.os.host_cpu() {
+        .Aarch64 => "arm64"
+        .X86_64 => "x64"
+    }
+    "typescript-$system-$arch"
+}
+
+/// A TypeScript server started with `args`.
+fn typescript_server(program: str, args: [str], root: str) -> Server {
+    let owned: Vec<str> = []
+    for arg in args { owned.push(arg.clone()) }
+    Server { program: program.clone(), args: move owned, root: root.clone(), family: "typescript" }
+}
+
+/// The TypeScript server: the project's own, then the bundled one, then an installed one.
+fn find_typescript_server(ancestors: [str], fallback_root: str) -> Option<Server> needs { std.sys.Fs, std.sys.Env } {
+    let windows = std.os.target() is .Windows
+    let compiler = if windows { "tsc.exe" } else { "tsc" }
+    // Package managers install the server as a `.cmd` launcher on Windows.
+    let launcher = if windows { "typescript-language-server.cmd" } else { "typescript-language-server" }
+    let platform = typescript_platform()
+    for i in 0..ancestors.len {
+        let folder = ancestors[i].clone()
+        let native = "$folder/node_modules/@typescript/$platform/lib/$compiler"
+        if is_file(native) { return .Some(typescript_server(native, ["--lsp", "--stdio"], folder)) }
+        let local = "$folder/node_modules/.bin/$launcher"
+        if is_file(local) { return .Some(typescript_server(local, ["--stdio"], folder)) }
+    }
+    // A packaged editor can start TypeScript without requiring Node or a separate installation.
+    if bundled_typescript() is .Some(program) { return .Some(typescript_server(program, ["--lsp", "--stdio"], fallback_root)) }
+    for folder in tool_folders() {
+        let program = "$folder/$launcher"
+        if is_file(program) { return .Some(typescript_server(program, ["--stdio"], fallback_root)) }
+    }
+    .None
+}
+
+/// The folders programs are looked for in: `PATH`, then the places toolchains install to that a
+/// desktop launch may not have on it.
+fn tool_folders() -> Vec<str> needs { std.sys.Env } {
+    let folders: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path) {
+        for folder in std.path.split_paths(path) { folders.push(folder.clone()) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cargo = std.sys.Env.var("CARGO_HOME") ?? "$home/.cargo"
+        let go = std.sys.Env.var("GOPATH") ?? "$home/go"
+        folders.push("$cargo/bin")
+        folders.push("$go/bin")
+        folders.push("$home/.local/bin")
+    }
+    folders.push("/opt/homebrew/bin")
+    folders.push("/opt/homebrew/opt/llvm/bin")
+    folders.push("/usr/local/bin")
+    let absolute: Vec<str> = []
+    for folder in folders {
+        if std.path.is_abs_in(std.path.host_flavor(), folder) { absolute.push(folder.clone()) }
+    }
+    absolute
+}
+
+/// The first of a family's programs found in the folders, with the arguments it is started with.
+fn find_program(family: str, folders: [str]) -> Option<Command> needs { std.sys.Fs } {
+    let suffix = if std.os.target() is .Windows { ".exe" } else { "" }
+    for adapter in adapters() {
+        if adapter.family != family { continue }
+        for known in adapter.programs {
+            for i in 0..folders.len {
+                let program = "${folders[i]}/${known.name}$suffix"
+                if is_file(program) { return .Some(Command { program: program.clone(), args: known.args.clone() }) }
+            }
+        }
+    }
+    .None
+}
+
+/// The signed compiler and language server in the running macOS application's resources. The
+/// system starts a bundled application by its full path, so the first argument names it.
+fn bundled_typescript() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let .Some(started) = std.sys.Env.arg(0) else { return .None }
+    let .Some(executable) = canonical(started) else { return .None }
+    bundled_beside(executable)
+}
+
+/// The compiler shipped in the bundle whose executable is `executable`.
+fn bundled_beside(executable: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(folder) = parent_of(executable) else { return .None }
+    let .Some(contents) = parent_of(folder) else { return .None }
+    if name_of(folder) != "MacOS" || name_of(contents) != "Contents" { return .None }
+    let program = "$contents/Resources/TypeScript/lib/tsc"
+    if is_file(program) { .Some(program.clone()) } else { .None }
+}

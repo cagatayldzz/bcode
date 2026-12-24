@@ -1,0 +1,197 @@
+/// Whole-document formatting with a program that reads the text on its standard input and prints
+/// the result, for the files whose language server cannot format (or does not exist): the project's
+/// own formatter when it has one, else `rustfmt`, `gofmt` or Biome run by Bun.
+namespace ws.language
+
+/// How long a formatter may run before it is stopped; Bun may have to download Biome first.
+const FORMAT_TIMEOUT_NS: u64 = 30000000000
+
+/// The longest formatted text that is accepted.
+const FORMAT_LIMIT: u64 = 16777216
+
+/// A program that formats one file's text: it is run in `folder` with `args` and fed the text on
+/// its standard input.
+@derive(std.Eq)
+pub struct Formatter {
+    pub program: str
+    pub args: Vec<str>
+    pub folder: str
+    /// The project configured this formatter, so it goes before a language server's formatting.
+    pub project: bool
+}
+
+/// Files that make Prettier the project's formatter.
+fn prettier_configs() -> Vec<str> {
+    [".prettierrc", ".prettierrc.json", ".prettierrc.yaml", ".prettierrc.yml", ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs", "prettier.config.js", "prettier.config.mjs"]
+}
+
+/// Whether Biome formats this extension when the project has no formatter of its own.
+fn biome_formats(extension: str) -> bool {
+    match extension {
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "json" | "jsonc" | "css" | "graphql" => true
+        _ => false
+    }
+}
+
+/// Picks the formatter for `file`. A formatter the project configures (Biome, Prettier or Bun)
+/// comes first, but only inside `trusted_root`, the folder the user approved, because it is project
+/// code. Without one: `rustfmt` for Rust, `gofmt` for Go, and Biome through `bun x` for
+/// JavaScript, TypeScript, JSON and CSS (also approval-gated, since Bun would prefer a copy in the
+/// project). `.None` when nothing fits or the program is not installed.
+pub fn find_formatter(file: str, trusted_root: Option<str>) -> Option<Formatter> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(folder) = parent_of(file) else { return .None }
+    let extension = extension_of(file)
+    if extension.len() == 0 { return .None }
+    let approved = false
+    if trusted_root is .Some(root) {
+        if is_inside(file, root) {
+            approved = true
+            // The project's choice wins over the defaults.
+            if project_formatter(file, root, folder) is .Some(found) { return .Some(found.clone()) }
+        }
+    }
+    if extension == "rs" {
+        let edition = rust_edition(file) ?? "2021"
+        let .Some(program) = find_tool("rustfmt") else { return .None }
+        return .Some(Formatter { program: program.clone(), args: ["--emit", "stdout", "--edition", edition.clone()], folder: folder.clone(), project: false })
+    }
+    if extension == "go" {
+        let .Some(program) = find_tool("gofmt") else { return .None }
+        return .Some(Formatter { program: program.clone(), args: [], folder: folder.clone(), project: false })
+    }
+    if !approved || !biome_formats(extension) { return .None }
+    let .Some(bun) = find_tool("bun") else { return .None }
+    .Some(Formatter { program: bun.clone(), args: ["x", "@biomejs/biome", "format", "--stdin-file-path=$file"], folder: folder.clone(), project: false })
+}
+
+/// The text of a file, `.None` when it cannot be read.
+fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Whether a `bunfig.toml` has a `[fmt]` table.
+fn has_fmt_table(text: str) -> bool {
+    for line in std.text.lines(text) {
+        let parts = std.text.split(line, "#")
+        if parts.len() > 0 && std.text.trim(parts[0]) == "[fmt]" { return true }
+    }
+    false
+}
+
+/// Finds the nearest project formatter configuration. Biome and Prettier run from the project's
+/// `node_modules/.bin`.
+fn project_formatter(file: str, root: str, folder: str) -> Option<Formatter> needs { std.sys.Fs, std.sys.Env } {
+    let extension = extension_of(file)
+    let ancestor: str = folder.clone()
+    loop {
+        if !is_inside(ancestor, root) { break () }
+        let biome = "$ancestor/node_modules/.bin/biome"
+        if (is_file("$ancestor/biome.json") || is_file("$ancestor/biome.jsonc")) && is_file(biome) && biome_formats(extension) {
+            return .Some(Formatter { program: biome.clone(), args: ["format", "--stdin-file-path=$file"], folder: ancestor.clone(), project: true })
+        }
+        let prettier = "$ancestor/node_modules/.bin/prettier"
+        let configured = false
+        for config in prettier_configs() {
+            if is_file("$ancestor/$config") { configured = true }
+        }
+        if !configured {
+            if read_optional("$ancestor/package.json") is .Some(text) { configured = text.contains("\"prettier\":") }
+        }
+        if configured && is_file(prettier) {
+            return .Some(Formatter { program: prettier.clone(), args: ["--stdin-filepath=$file"], folder: ancestor.clone(), project: true })
+        }
+        // Run Bun's built-in formatter from the configuration folder so its options apply to the
+        // open buffer.
+        let bunfig = false
+        if biome_formats(extension) {
+            if read_optional("$ancestor/bunfig.toml") is .Some(text) { bunfig = has_fmt_table(text) }
+        }
+        if bunfig {
+            if find_tool("bun") is .Some(bun) {
+                return .Some(Formatter { program: bun.clone(), args: ["fmt", "--no-script", "--stdin-filepath=$file"], folder: ancestor.clone(), project: true })
+            }
+        }
+        let .Some(up) = parent_of(ancestor) else { break () }
+        ancestor = up.clone()
+    }
+    .None
+}
+
+/// The text between the first pair of double quotes of an `edition` line.
+fn edition_of(manifest: str) -> Option<str> {
+    for line in std.text.lines(manifest) {
+        let trimmed = std.text.trim(line)
+        if !trimmed.starts_with("edition") || !trimmed.contains("\"") { continue }
+        let parts = std.text.split(trimmed, "\"")
+        if parts.len() < 2 { return .None }
+        return .Some(parts[1].clone())
+    }
+    .None
+}
+
+/// The Rust edition the file's package or workspace names (`edition = "2024"`), looking in the
+/// `Cargo.toml` files above it.
+fn rust_edition(file: str) -> Option<str> needs { std.sys.Fs } {
+    let folder: str = file.clone()
+    loop {
+        let .Some(up) = parent_of(folder) else { break () }
+        folder = up.clone()
+        if read_optional("$folder/Cargo.toml") is .Some(manifest) {
+            if edition_of(manifest) is .Some(edition) { return .Some(edition.clone()) }
+        }
+    }
+    .None
+}
+
+/// Finds an installed program on `PATH` or in the usual install folders, because an application
+/// started from the Dock gets a short `PATH`.
+fn find_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let folders: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path) {
+        for folder in std.path.split_paths(path) { folders.push(folder.clone()) }
+    }
+    folders.push("/opt/homebrew/bin")
+    folders.push("/usr/local/bin")
+    folders.push("/usr/local/go/bin")
+    if std.sys.Env.var("HOME") is .Some(home) {
+        folders.push("$home/.cargo/bin")
+        folders.push("$home/.bun/bin")
+        folders.push("$home/go/bin")
+    }
+    for folder in folders {
+        if !std.path.is_abs_in(std.path.host_flavor(), folder) { continue }
+        let candidate = "$folder/$name"
+        if is_file(candidate) { return .Some(candidate.clone()) }
+    }
+    .None
+}
+
+/// Formats `source` and returns the result. Blocks until the program ends or the time limit passes,
+/// so call it off the interface thread. A program that fails (a syntax error, say) gives its own
+/// message.
+pub fn Formatter.format(formatter: Formatter, source: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, ws.activity.Log } fails { Refused } {
+    let invocation = ws.process.Invocation {
+        program: formatter.program.clone(),
+        arguments: formatter.args.clone(),
+        directory: formatter.folder.clone(),
+        timeout_ns: FORMAT_TIMEOUT_NS,
+        limit: FORMAT_LIMIT,
+        label: "Format",
+        input: source.clone(),
+    }
+    let output = try { ws.process.run(invocation)? } catch {
+        ws.process.Failure.NotStarted { reason } => fail Refused { message: "Could not start ${formatter.program}: $reason" }
+        ws.process.Failure.TimedOut { .. } => fail Refused { message: "The formatter took too long and was stopped." }
+        ws.process.Failure.Cancelled => fail Refused { message: ws.process.CANCELLED.clone() }
+    }
+    if !output.success {
+        let said = std.text.trim(output.stderr)
+        fail Refused { message: if said.len() == 0 { "${formatter.program} failed." } else { said.clone() } }
+    }
+    // A cut off result would delete the rest of the file.
+    if output.truncated { fail Refused { message: "The formatter's output is too long." } }
+    output.stdout.clone()
+}

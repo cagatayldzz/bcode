@@ -833,73 +833,73 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/language/tests/formatter.rs` (#15)
 
-- [ ] a_formatter_program_gets_the_text_and_gives_back_the_result
-- [ ] a_formatter_that_fails_gives_its_own_message
-- [ ] the_projects_prettier_is_used_only_in_an_approved_folder
-- [ ] the_projects_biome_beats_prettier_and_needs_its_configuration
-- [ ] typescript_uses_the_approved_projects_bun_formatter
-- [ ] rust_files_are_formatted_with_the_edition_the_manifest_names
+- [x] a_formatter_program_gets_the_text_and_gives_back_the_result
+- [x] a_formatter_that_fails_gives_its_own_message
+- [x] the_projects_prettier_is_used_only_in_an_approved_folder
+- [x] the_projects_biome_beats_prettier_and_needs_its_configuration
+- [x] typescript_uses_the_approved_projects_bun_formatter
+- [x] rust_files_are_formatted_with_the_edition_the_manifest_names
 
 ## `crates/language/tests/protocol_fuzz.rs` (#15)
 
-- [ ] arbitrary_bytes_never_break_framing
-- [ ] a_claimed_length_is_honoured_or_refused
-- [ ] addresses_round_trip
-- [ ] edits_with_any_positions_are_safe
+- [x] arbitrary_bytes_never_break_framing
+- [x] a_claimed_length_is_honoured_or_refused
+- [x] addresses_round_trip
+- [x] edits_with_any_positions_are_safe
 
 ## `crates/language/tests/rename.rs` (#15)
 
-- [ ] a_rename_across_files_is_read_in_both_shapes_and_previewed_with_utf16_columns
-- [ ] file_operations_and_files_outside_the_project_refuse_the_whole_edit
-- [ ] an_edit_that_does_not_fit_the_text_fails_the_preview_and_nothing_is_invented
-- [ ] a_preview_made_from_old_text_is_stale_when_any_of_its_files_changed_or_vanished
-- [ ] every_file_is_written_when_nothing_fails
-- [ ] a_file_that_cannot_be_staged_changes_nothing_at_all
-- [ ] a_failure_while_replacing_restores_the_files_already_written
-- [ ] a_file_that_cannot_be_restored_is_named_in_the_error
-- [ ] the_real_disk_refuses_a_read_only_file_before_changing_any_other
+- [x] a_rename_across_files_is_read_in_both_shapes_and_previewed_with_utf16_columns
+- [x] file_operations_and_files_outside_the_project_refuse_the_whole_edit
+- [x] an_edit_that_does_not_fit_the_text_fails_the_preview_and_nothing_is_invented
+- [x] a_preview_made_from_old_text_is_stale_when_any_of_its_files_changed_or_vanished
+- [x] every_file_is_written_when_nothing_fails
+- [x] a_file_that_cannot_be_staged_changes_nothing_at_all
+- [x] a_failure_while_replacing_restores_the_files_already_written
+- [x] a_file_that_cannot_be_restored_is_named_in_the_error
+- [x] the_real_disk_refuses_a_read_only_file_before_changing_any_other
 
 ## `crates/language/tests/server_lookup.rs` (#15)
 
-- [ ] language_ids_cover_the_supported_languages_only
-- [ ] uris_round_trip_paths_with_special_characters
-- [ ] the_project_local_language_server_is_found_above_the_file
-- [ ] trust_does_not_include_parent_folders_or_files_linked_outside_the_project
-- [ ] files_of_other_languages_have_no_server
-- [ ] definition_answers_of_every_shape_become_locations
-- [ ] a_python_server_in_the_project_environment_is_found_and_outside_trust_it_is_not
-- [ ] a_rust_file_outside_a_cargo_project_has_no_server
-- [ ] restarts_back_off_then_stop_and_a_stable_server_starts_over
-- [ ] each_added_family_uses_the_root_its_server_expects_and_only_inside_trust
-- [ ] a_disabled_family_has_no_server_and_a_missing_chosen_program_is_not_started
-- [ ] nested_roots_get_their_own_server_depending_on_the_root_that_is_trusted
-- [ ] windows_paths_become_standard_file_uris_and_come_back
-- [ ] network_paths_use_the_server_as_the_host
-- [ ] posix_addresses_keep_their_form_and_refuse_a_remote_host
-- [ ] the_native_conversion_uses_standard_windows_uris
+- [x] language_ids_cover_the_supported_languages_only
+- [x] uris_round_trip_paths_with_special_characters
+- [x] the_project_local_language_server_is_found_above_the_file
+- [x] trust_does_not_include_parent_folders_or_files_linked_outside_the_project
+- [x] files_of_other_languages_have_no_server
+- [x] definition_answers_of_every_shape_become_locations
+- [x] a_python_server_in_the_project_environment_is_found_and_outside_trust_it_is_not
+- [x] a_rust_file_outside_a_cargo_project_has_no_server
+- [x] restarts_back_off_then_stop_and_a_stable_server_starts_over
+- [x] each_added_family_uses_the_root_its_server_expects_and_only_inside_trust
+- [x] a_disabled_family_has_no_server_and_a_missing_chosen_program_is_not_started
+- [x] nested_roots_get_their_own_server_depending_on_the_root_that_is_trusted
+- [x] windows_paths_become_standard_file_uris_and_come_back
+- [x] network_paths_use_the_server_as_the_host
+- [x] posix_addresses_keep_their_form_and_refuse_a_remote_host
+- [x] the_native_conversion_uses_standard_windows_uris
 
 ## `crates/language/tests/session.rs` (#15)
 
-- [ ] initialization_sends_the_latest_open_text_before_changes_and_requests
-- [ ] requests_time_out_without_stopping_a_responsive_server
-- [ ] malformed_oversized_and_truncated_frames_close_the_session
-- [ ] a_server_exit_cancels_pending_requests_and_allows_a_new_session
-- [ ] formatting_capability_and_remote_errors_are_reported
-- [ ] semantic_colors_follow_server_roles_and_the_latest_document_version
-- [ ] shutdown_ends_the_server_and_refuses_later_requests
-- [ ] repeated_restarts_stay_quick_and_stop_each_server
-- [ ] a_server_that_exits_at_once_is_reported_as_never_started_with_its_reason
-- [ ] a_server_that_answered_the_initialization_counts_as_started
+- [x] initialization_sends_the_latest_open_text_before_changes_and_requests
+- [x] requests_time_out_without_stopping_a_responsive_server
+- [x] malformed_oversized_and_truncated_frames_close_the_session
+- [x] a_server_exit_cancels_pending_requests_and_allows_a_new_session
+- [x] formatting_capability_and_remote_errors_are_reported
+- [x] semantic_colors_follow_server_roles_and_the_latest_document_version
+- [x] shutdown_ends_the_server_and_refuses_later_requests
+- [x] repeated_restarts_stay_quick_and_stop_each_server
+- [x] a_server_that_exits_at_once_is_reported_as_never_started_with_its_reason
+- [x] a_server_that_answered_the_initialization_counts_as_started
 
 ## `crates/language/tests/text_edits.rs` (#15)
 
-- [ ] edits_use_utf16_offsets_and_preserve_unmodified_crlf_lines
-- [ ] a_surrogate_split_and_overlapping_edits_are_refused
+- [x] edits_use_utf16_offsets_and_preserve_unmodified_crlf_lines
+- [x] a_surrogate_split_and_overlapping_edits_are_refused
 
 ## `crates/language/tests/workspace_symbols.rs` (#15)
 
-- [ ] symbols_inside_the_project_are_read_with_their_place_and_container
-- [ ] malformed_and_unpositioned_entries_are_skipped_and_the_list_is_bounded
+- [x] symbols_inside_the_project_are_read_with_their_place_and_container
+- [x] malformed_and_unpositioned_entries_are_skipped_and_the_list_is_bounded
 
 ## `crates/process/tests/process.rs` (#7)
 

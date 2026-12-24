@@ -1,0 +1,7 @@
+/// `ws.language`: the language server client, the workspace edits it applies and the formatters.
+Package {
+    name: "ws.language"
+    version: "0.1.0"
+    deps: [Dep { name: "ws.process" }, Dep { name: "ws.activity" }]
+    test_caps: [.Env, .Fs, .Process, .Clock]
+}

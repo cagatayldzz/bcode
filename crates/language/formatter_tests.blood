@@ -1,0 +1,102 @@
+namespace ws.language
+
+/// A formatter that runs one of the stand-in programs.
+fn stand_in_formatter(name: str, folder: str) -> Formatter needs { std.sys.Fs } fails { std.sys.IoError } {
+    Formatter { program: std.sys.Fs.resolve("crates/language/fixtures/$name")?, args: [], folder: folder.clone(), project: false }
+}
+
+test "a formatter program gets the text and gives back the result" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        assert stand_in_formatter("shout.sh", dir.path())?.format("let a = 1;\n")? == "LET A = 1;\n"
+    }
+}
+
+test "a formatter that fails gives its own message" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let formatter = stand_in_formatter("refuse.sh", dir.path())?
+        let said = try {
+            let _ = formatter.format("x")?
+            ""
+        } catch {
+            Refused { message } => message.clone()
+        }
+        assert said == "syntax error on line 1"
+    }
+}
+
+test "the project's prettier is used only in an approved folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/node_modules/.bin")?
+        std.sys.write_text("$root/node_modules/.bin/prettier", "")?
+        std.sys.write_text("$root/.prettierrc", "{}")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        let file = "$root/src/app.ts"
+        std.sys.write_text(file, "")?
+        if find_formatter(file, .None) is .Some(found) { assert !found.project }
+        let .Some(found) = find_formatter(file, .Some(root.clone())) else { std.test.fail_msg("no Prettier"); return }
+        assert found.program == "$root/node_modules/.bin/prettier"
+        assert found.project
+    }
+}
+
+test "the project's biome beats prettier and needs its configuration" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/node_modules/.bin")?
+        std.sys.write_text("$root/node_modules/.bin/biome", "")?
+        let file = "$root/a.json"
+        std.sys.write_text(file, "")?
+        // The program is installed but the project did not configure it.
+        if find_formatter(file, .Some(root.clone())) is .Some(found) { assert !found.project }
+        std.sys.write_text("$root/biome.json", "{}")?
+        let .Some(found) = find_formatter(file, .Some(root.clone())) else { std.test.fail_msg("no Biome"); return }
+        assert found.program == "$root/node_modules/.bin/biome"
+        assert found.args.contains("--stdin-file-path=$file")
+    }
+}
+
+/// Checks that the native Bun formatter applies project options to TypeScript buffers.
+test "typescript uses the approved project's bun formatter" {
+    provide { ws.activity.Log.Null, std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/bunfig.toml", "[fmt] # Project formatting\nsemi = false\nsingleQuote = true\n")?
+        let file = "$root/src/app.ts"
+        std.sys.write_text(file, "const saved = true;\n")?
+        if find_formatter(file, .None) is .Some(found) { assert !found.project }
+        // Bun is optional on machines that only build or test the workspace.
+        let .Some(found) = find_formatter(file, .Some(root.clone())) else { return }
+        assert found.project
+        assert found.folder == root
+        let expected: Vec<str> = ["fmt", "--no-script", "--stdin-filepath=$file"]
+        assert found.args == expected
+        assert found.format("const label=\"test\";\n")? == "const label = 'test'\n"
+        assert std.sys.Fs.read_text(file)? == "const saved = true;\n"
+    }
+}
+
+test "rust files are formatted with the edition the manifest names" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.write_text(dir.join("Cargo.toml")?, "[package]\nedition = \"2024\"\n")?
+        let file = dir.join("lib.rs")?
+        std.sys.write_text(file, "")?
+        // Only when `rustfmt` is installed does the file have a formatter.
+        if find_formatter(file, .None) is .Some(found) {
+            let expected: Vec<str> = ["--emit", "stdout", "--edition", "2024"]
+            assert found.args == expected
+        }
+    }
+}

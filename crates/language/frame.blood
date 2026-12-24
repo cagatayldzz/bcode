@@ -1,0 +1,64 @@
+/// The protocol's framing: headers, an empty line, then a body of the announced length.
+namespace ws.language
+
+/// The most bytes the headers of one frame may take.
+pub const MAX_HEADER: u64 = 8192
+
+/// The longest body that is accepted.
+pub const MAX_BODY: u64 = 16777216
+
+/// What the start of the received bytes holds.
+@derive(Copy, std.Eq)
+pub enum Frame {
+    /// More bytes are needed.
+    Incomplete
+    /// Anything malformed or over the limits.
+    Broken
+    /// The body lies at `start..end`; the next frame begins at `end`.
+    Body { start: u64, end: u64 }
+}
+
+/// The length a header line announces, `.None` for any other header. A repeated or unusable
+/// length is reported as zero, which no frame may have.
+fn announced_length(line: [u8]) -> Option<u64> {
+    let name = "content-length:"
+    if line.len < name.len() { return .None }
+    for i in 0..name.len() {
+        let byte = line[i]
+        let lower = if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte }
+        if lower != name.byte(i) { return .None }
+    }
+    let value = std.text.trim(std.text.from_utf8_lossy(line[name.len()..line.len]))
+    let length = try { std.num.parse_u64(value)? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    .Some(length)
+}
+
+/// Reads the frame at the start of `input`. The headers may hold `MAX_HEADER` bytes and the body
+/// `MAX_BODY`, so a broken server cannot make the app hold more than that.
+pub fn read_frame(input: [u8]) -> Frame {
+    let length: Option<u64> = .None
+    let line_start: u64 = 0
+    let at: u64 = 0
+    loop {
+        if at >= MAX_HEADER { return .Broken }
+        if at >= input.len { return .Incomplete }
+        if input[at] != '\n' {
+            at += 1
+            continue
+        }
+        let line_end = if at > line_start && input[at - 1] == '\r' { at - 1 } else { at }
+        at += 1
+        if line_end == line_start { break () }
+        if announced_length(input[line_start..line_end]) is .Some(found) {
+            if length is .Some(_) || found == 0 || found > MAX_BODY { return .Broken }
+            length = .Some(found)
+        }
+        line_start = at
+    }
+    let .Some(size) = length else { return .Broken }
+    if input.len - at < size { return .Incomplete }
+    .Body { start: at, end: at + size }
+}

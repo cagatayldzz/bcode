@@ -1,0 +1,36 @@
+namespace ws.language
+
+/// A symbol answer entry in the shape servers send.
+fn symbol_entry(name: str, path: str, line: i64) -> std.json.Value {
+    let range = object([
+        field("start", object([number_field("line", line), number_field("character", 4)])),
+        field("end", object([number_field("line", line), number_field("character", 9)])),
+    ])
+    object([
+        text_field("name", name),
+        number_field("kind", 12),
+        text_field("containerName", "Parser"),
+        field("location", object([text_field("uri", file_uri(path)), field("range", move range)])),
+    ])
+}
+
+test "symbols inside the project are read with their place and container" {
+    let answer = list([symbol_entry("parse", "/project/src/a.rs", 7), symbol_entry("outside", "/etc/hosts", 0)])
+    let found = parse_workspace_symbols(answer, "/project")
+    assert found.len() == 1
+    assert found[0].name == "parse" && found[0].line == 7 && found[0].column == 4
+    assert found[0].container == .Some("Parser")
+    assert found[0].path == "/project/src/a.rs"
+}
+
+test "malformed and unpositioned entries are skipped and the list is bounded" {
+    // A WorkspaceSymbol may carry only a uri, to be resolved later; it has no place to open.
+    let unresolved = object([text_field("name", "late"), field("location", object([text_field("uri", file_uri("/project/b.rs"))]))])
+    let odd = list([move unresolved, integer(3), object([number_field("name", 4)])])
+    assert parse_workspace_symbols(odd, "/project").len() == 0
+    let nothing: std.json.Value = .Null
+    assert parse_workspace_symbols(nothing, "/project").len() == 0
+    let many: Vec<std.json.Value> = []
+    for line in 0..MAX_SYMBOLS + 50 { many.push(symbol_entry("x", "/project/a.rs", line.to_i64())) }
+    assert parse_workspace_symbols(list(move many), "/project").len() == MAX_SYMBOLS
+}

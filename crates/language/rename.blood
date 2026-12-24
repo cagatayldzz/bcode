@@ -1,0 +1,220 @@
+/// Workspace edits returned by a language server (rename, and other refactorings): read safely,
+/// then applied to texts so they can be previewed before anything is written.
+namespace ws.language
+
+/// The edits one file receives.
+@derive(std.Eq)
+pub struct FileEdits {
+    pub path: str
+    pub edits: Vec<TextEdit>
+}
+
+/// One file as it would look after the edits.
+@derive(std.Eq)
+pub struct Preview {
+    pub path: str
+    pub before: str
+    pub after: str
+    /// How many edits it receives.
+    pub count: u64
+}
+
+/// Adds one file's edits, joining them with earlier ones for the same file.
+fn add_edits(mut files: Vec<FileEdits>, uri: str, value: std.json.Value, root: str) fails { Refused } {
+    let .Some(path) = file_path(uri) else {
+        fail Refused { message: "The language server named something that is not a file: $uri" }
+    }
+    if !is_inside(path, root) {
+        fail Refused { message: "The language server asked to change a file outside the project: $path" }
+    }
+    let .Some(parsed) = parse_text_edits(value) else {
+        fail Refused { message: "The language server sent an edit that cannot be read." }
+    }
+    for i in 0..files.len() {
+        if files[i].path == path {
+            for edit in parsed { files[i].edits.push(edit.clone()) }
+            return
+        }
+    }
+    files.push(FileEdits { path: path.clone(), edits: parsed.clone() })
+}
+
+/// Reads a `WorkspaceEdit`. Only text edits are accepted, and only inside `root`: a server that
+/// asks to create, rename or delete a file, or to write somewhere else, is refused as a whole, so a
+/// refactoring never half-applies.
+pub fn parse_workspace_edit(value: std.json.Value, root: str) -> Vec<FileEdits> fails { Refused } {
+    let files: Vec<FileEdits> = []
+    if member(value, "changes") is .Some(changes) {
+        if changes is .Object { keys, values } {
+            for i in 0..keys.len() { add_edits(mut files, keys.get(i), values.get(i), root)? }
+        }
+    }
+    if member(value, "documentChanges") is .Some(changes) {
+        for change in elements(changes) {
+            if member(change, "kind") is .Some(_) {
+                fail Refused { message: "The language server asked to create, rename or delete a file, which is not done from here." }
+            }
+            let uri_value = member_at(change, ["textDocument", "uri"]) ?? .Null
+            let .Some(uri) = as_text(uri_value) else {
+                fail Refused { message: "The language server sent an edit without a file." }
+            }
+            add_edits(mut files, uri, member(change, "edits") ?? .Null, root)?
+        }
+    }
+    let kept: Vec<FileEdits> = []
+    for file in files { if file.edits.len() > 0 { kept.push(file.clone()) } }
+    kept
+}
+
+/// Applies the edits to the current text of each file (`read` gives it) without writing anything.
+/// One file that cannot be read or whose edits do not fit fails the whole preview.
+pub fn preview(files: [FileEdits], read: str -> Option<str>) -> Vec<Preview> fails { Refused } {
+    let previews: Vec<Preview> = []
+    for i in 0..files.len {
+        let path = files[i].path.clone()
+        let .Some(before) = read(path) else { fail Refused { message: "Could not read $path." } }
+        let after = try { apply_text_edits(before, files[i].edits.view_of())? } catch {
+            Refused { message } => fail Refused { message: "$path: $message" }
+        }
+        previews.push(Preview { path: path.clone(), before: before.clone(), after: after.clone(), count: files[i].edits.len() })
+    }
+    previews
+}
+
+/// The first file of a preview whose text is no longer the one the preview was made from, or cannot
+/// be read any more. A rename is applied only when there is none, so that an answer to old text
+/// never overwrites newer work.
+pub fn stale_file(previews: [Preview], current: str -> Option<str>) -> Option<str> {
+    for i in 0..previews.len {
+        let same = match current(previews[i].path) {
+            .Some(text) => text == previews[i].before
+            .None => false
+        }
+        if !same { return .Some(previews[i].path.clone()) }
+    }
+    .None
+}
+
+/// What writing the files of a rename needs from the file system. The program provides
+/// `ws.language.Disk.System`; a test stands in a double that fails at a chosen step.
+pub shareable service ws.language.Disk {
+    /// Writes `text` to a new file beside `target` with the permissions of `target`, and returns
+    /// its path. Fails, without changing `target`, when `target` cannot be replaced.
+    fn stage(target: str, text: str) -> str fails { Refused }
+    /// Puts the staged file in the place of `target` in one step.
+    fn replace(staged: str, target: str) fails { Refused }
+    /// Deletes a staged file that is not needed. A failure is not worth reporting: it leaves only
+    /// an unused file.
+    fn discard(staged: str)
+}
+
+/// Copies the target beside itself, keeping its permissions, then puts the new text in the copy.
+fn stage_copy(target: str, staged: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file(target, staged)?
+    std.sys.Fs.write_atomic(staged, std.bytes.of_str(text).view_of())?
+}
+
+/// Removes a file that may already be gone.
+fn remove_quietly(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// The real file system: staged files are siblings of their target, so that replacing is a rename
+/// inside one folder.
+pub layer ws.language.Disk.System: ws.language.Disk needs { std.sys.Fs } {
+    /// Copies the target beside itself and writes the new text there.
+    fn stage(target: str, text: str) -> str fails { Refused } {
+        stage_file(target, text)?
+    }
+    /// Renames the staged file over the target.
+    fn replace(staged: str, target: str) fails { Refused } {
+        try { std.sys.Fs.rename(staged, target)? } catch {
+            std.sys.IoError { kind, path } => fail Refused { message: "${std.sys.io(kind, path)}" }
+        }
+    }
+    /// Removes the staged file, if it is still there.
+    fn discard(staged: str) {
+        remove_quietly(staged)
+    }
+}
+
+/// Writes the staged sibling after checking that the target can be replaced at all.
+fn stage_file(target: str, text: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let info = try { std.sys.Fs.stat(std.sys.Fs.resolve(target)?)? } catch {
+        std.sys.IoError { kind, path } => fail Refused { message: "${std.sys.io(kind, path)}" }
+    }
+    // A rename would replace a read-only file without complaint, which a direct write never did:
+    // keep refusing it. The three write bits are 0o200, 0o020 and 0o002.
+    let mode = info.mode.to_u64()
+    if (mode / 128) % 2 == 0 && (mode / 16) % 2 == 0 && (mode / 2) % 2 == 0 {
+        fail Refused { message: "the file is read-only" }
+    }
+    // A hidden name of its own never takes the place of a file of the project.
+    let name: str = (std.path.file_name_view_in(std.path.host_flavor(), target) ?? "file").to_owned()
+    let folder: str = (std.path.parent_view_in(std.path.host_flavor(), target) ?? ".").to_owned()
+    let (process, nonce) = std.sys.Fs.temp_seed(name)
+    let staged = "$folder/.$name.rename-$process-$nonce.tmp"
+    try { stage_copy(target, staged, text)? } catch {
+        std.sys.IoError { kind, path } => {
+            remove_quietly(staged)
+            fail Refused { message: "${std.sys.io(kind, path)}" }
+        }
+    }
+    staged
+}
+
+/// Puts the original text back in one file.
+fn restore(done: Preview) needs { ws.language.Disk } fails { Refused } {
+    let staged = ws.language.Disk.stage(done.path, done.before)?
+    try { ws.language.Disk.replace(staged, done.path)? } catch {
+        Refused { message } => {
+            ws.language.Disk.discard(staged)
+            fail Refused { message: message.clone() }
+        }
+    }
+}
+
+/// Writes the `after` text of every preview, all or none. Every file is staged first, so a file
+/// that cannot be written (read-only, disk full, a vanished folder) is found before any file has
+/// changed. The staged files then replace the originals one by one; if one replacement fails, the
+/// files already replaced get their `before` text back. The error says what happened and, when a
+/// file could not be restored, which ones are left with the new text.
+pub fn write_files(previews: [Preview]) needs { ws.language.Disk } fails { Refused } {
+    // Stage everything; the first failure discards what was staged and nothing has changed.
+    let staged: Vec<str> = []
+    for i in 0..previews.len {
+        let path = try { ws.language.Disk.stage(previews[i].path, previews[i].after)? } catch {
+            Refused { message } => {
+                for done in staged { ws.language.Disk.discard(done) }
+                fail Refused { message: "Could not write ${previews[i].path}: $message. No file was changed." }
+            }
+        }
+        staged.push(path.clone())
+    }
+    for index in 0..previews.len {
+        let problem: Option<str> = try {
+            ws.language.Disk.replace(staged[index], previews[index].path)?
+            .None
+        } catch {
+            Refused { message } => .Some(message.clone())
+        }
+        let .Some(reason) = problem else { continue }
+        // Put the original text back in every file that was already replaced, and drop the staged
+        // files that were never used.
+        for unused in index..previews.len { ws.language.Disk.discard(staged[unused]) }
+        let unrestored: Vec<str> = []
+        let done = index
+        while done > 0 {
+            done -= 1
+            try { restore(previews[done])? } catch {
+                Refused { .. } => unrestored.push(previews[done].path.clone())
+            }
+        }
+        let failed = "Could not write ${previews[index].path}: $reason."
+        if unrestored.len() == 0 {
+            fail Refused { message: "$failed The files already written were restored, so nothing changed." }
+        }
+        let names = std.text.join(unrestored, ", ")
+        fail Refused { message: "$failed These files could not be restored and hold the renamed text: $names. Restore them from local history or version control." }
+    }
+}

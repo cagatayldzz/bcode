@@ -1,0 +1,44 @@
+namespace ws.language
+
+/// How serious a problem is.
+@derive(Copy, std.Eq)
+pub enum Severity { Error, Warning, Info, Hint }
+
+/// A problem a language server found in a file. Lines and columns start at 0; a column counts
+/// UTF-16 units, as in the protocol.
+@derive(std.Eq)
+pub struct Problem {
+    pub line: u32
+    pub column: u32
+    pub end_line: u32
+    pub end_column: u32
+    pub severity: Severity
+    pub message: str
+    pub code: Option<str>
+    pub source: Option<str>
+}
+
+/// The text a definition request was made on, when the server says how far it reaches.
+@derive(Copy, std.Eq)
+pub struct Span {
+    pub line: u32
+    pub column: u32
+    pub end_line: u32
+    pub end_column: u32
+}
+
+/// A place in a file, as a definition request answers it. Lines and columns start at 0, columns
+/// count UTF-16 units.
+@derive(std.Eq)
+pub struct Location {
+    pub path: str
+    pub line: u32
+    pub column: u32
+    pub end_line: u32
+    pub end_column: u32
+    pub origin: Option<Span>
+}
+
+/// Why an edit, a rename or a formatting run was refused, in words the interface shows.
+@derive(std.Eq)
+pub struct Refused { pub message: str }
