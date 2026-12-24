@@ -1,0 +1,31 @@
+namespace ws.crypto
+
+/// The C entry points of `native/shim.c`. Every operation returns 0 on success.
+pub extern service Native {
+    fn argon2id(password: [u8], salt: [u8], memory_kib: u32, passes: u32, lanes: u32, mut out: [u8]) -> i32 = "ws_crypto_argon2id";
+    fn xchacha20poly1305_open(key: [u8], nonce: [u8], ad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "ws_crypto_xchacha20poly1305_open";
+    fn ed25519_verify(public_key: [u8], signature: [u8], message: [u8]) -> i32 = "ws_crypto_ed25519_verify";
+}
+
+/// The bytes of the authentication tag at the end of sealed data.
+pub const TAG_BYTES: u64 = 16
+
+/// The cost settings of an Argon2id derivation.
+@derive(Copy)
+pub struct Argon2Cost { memory_kib: u32, passes: u32, lanes: u32 }
+
+/// Fills `key` from a password with Argon2id. False when the salt, the cost or the key length is refused.
+pub fn derive_key(password: [u8], salt: [u8], cost: Argon2Cost, mut key: [u8]) -> bool needs { ws.crypto.Native } {
+    ws.crypto.Native.argon2id(password, salt, cost.memory_kib, cost.passes, cost.lanes, mut key) == 0
+}
+
+/// Decrypts XChaCha20-Poly1305 data (cipher text then tag) into `plain`, which must be `TAG_BYTES`
+/// shorter. False for a wrong key, nonce, associated data or a changed byte.
+pub fn open_sealed(key: [u8], nonce: [u8], ad: [u8], sealed: [u8], mut plain: [u8]) -> bool needs { ws.crypto.Native } {
+    ws.crypto.Native.xchacha20poly1305_open(key, nonce, ad, sealed, mut plain) == 0
+}
+
+/// Whether `signature` is the Ed25519 signature of `message` under `public_key`.
+pub fn verify_signature(public_key: [u8], signature: [u8], message: [u8]) -> bool needs { ws.crypto.Native } {
+    ws.crypto.Native.ed25519_verify(public_key, signature, message) == 0
+}

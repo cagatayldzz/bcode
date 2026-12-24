@@ -1,0 +1,15 @@
+/// `ws.crypto`: the audited primitives the app needs, as C called through FFI. Blood's `std.crypto`
+/// is unaudited and is not used. See `docs/decisions/crypto.md`.
+Package {
+    name: "ws.crypto"
+    version: "0.1.0"
+    test_caps: [.Fs]
+    ffi: .Some { value: Ffi {
+        symbols: ["ws_crypto_*"]
+        common: Link {
+            c_sources: ["vendor/monocypher/monocypher.c", "vendor/monocypher/monocypher-ed25519.c", "native/shim.c"]
+            include_dirs: ["vendor/monocypher"]
+            c_flags: ["-std=c11"]
+        }
+    } }
+}

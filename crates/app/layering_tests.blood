@@ -1,11 +1,23 @@
 namespace ws.app
 
 /// The workspace packages a manifest may name. A new package gets a row here and in `may_depend`.
-const PACKAGES: [str; 4] = ["crates/product", "crates/app", "apps/desktop", "tools/genproduct"]
+const PACKAGES: [str; 5] = ["crates/crypto", "crates/product", "crates/app", "apps/desktop", "tools/genproduct"]
+
+/// The packages that may declare native code. Each is reviewed by the rules in `docs/decisions/crypto.md`.
+const FFI_PACKAGES: [str; 1] = ["crates/crypto"]
+
+/// Whether `folder` is one of `FFI_PACKAGES`.
+fn may_use_ffi(folder: str) -> bool {
+    for allowed in FFI_PACKAGES {
+        if folder == allowed { return true }
+    }
+    false
+}
 
 /// The workspace packages each package is allowed to depend on: apps -> app -> libraries, never the other way.
 fn may_depend(folder: str, dep: str) -> bool {
     match folder {
+        "crates/crypto" => false
         "crates/product" => false
         "crates/app" => dep == "ws.product"
         "apps/desktop" => dep == "ws.app"
@@ -35,5 +47,15 @@ test "every package of the workspace has a dependency rule" {
         }
         // A new package fails here until it has a row in `PACKAGES` and `may_depend`.
         assert found == PACKAGES.len()
+    }
+}
+
+test "only the listed packages declare native code" {
+    provide { std.sys.Host } {
+        for folder in PACKAGES {
+            let manifest = std.sys.Fs.read_text("$folder/package.blood")?
+            let declares = std.text.split(manifest, "Ffi {").len() > 1
+            if declares && !may_use_ffi(folder) { std.test.fail_msg("$folder must not declare FFI") }
+        }
     }
 }
