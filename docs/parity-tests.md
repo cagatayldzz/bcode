@@ -903,16 +903,16 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/process/tests/process.rs` (#7)
 
-- [ ] a_program_reports_its_output_its_code_and_its_surroundings
-- [ ] a_missing_program_is_reported_as_not_started
-- [ ] a_program_that_runs_too_long_is_stopped_with_everything_it_started
-- [ ] a_stop_request_ends_a_running_program
-- [ ] a_stop_asked_before_the_start_means_the_program_never_runs
-- [ ] output_beyond_the_limit_is_read_and_dropped_without_blocking_the_program
+- [x] a_program_reports_its_output_its_code_and_its_surroundings
+- [x] a_missing_program_is_reported_as_not_started
+- [x] a_program_that_runs_too_long_is_stopped_with_everything_it_started
+- [x] a_stop_request_ends_a_running_program
+- [x] a_stop_asked_before_the_start_means_the_program_never_runs
+- [x] output_beyond_the_limit_is_read_and_dropped_without_blocking_the_program
 
 ## `crates/process/tests/servers.rs` (#7)
 
-- [ ] listening_programs_are_read
+- [x] listening_programs_are_read
 
 ## `crates/storage/tests/agents.rs` (#9)
 
@@ -1723,10 +1723,10 @@ Ported: `[x]`. Replaced or dropped: strike the name through and give the reason.
 
 ## `crates/version/tests/comparison.rs` (#7)
 
-- [ ] a_higher_component_is_newer
-- [ ] the_same_or_an_older_version_is_not_newer
-- [ ] a_version_that_does_not_parse_is_never_newer
-- [ ] a_pre_release_suffix_is_ignored
+- [x] a_higher_component_is_newer
+- [x] the_same_or_an_older_version_is_not_newer
+- [x] a_version_that_does_not_parse_is_never_newer
+- [x] a_pre_release_suffix_is_ignored
 
 ## `crates/visual-check/tests/baseline.rs` (#38)
 

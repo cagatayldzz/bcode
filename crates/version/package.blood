@@ -1,0 +1,5 @@
+/// `ws.version`: release version comparison.
+Package {
+    name: "ws.version"
+    version: "0.1.0"
+}

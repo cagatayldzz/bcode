@@ -1,0 +1,29 @@
+namespace ws.version
+
+test "a higher component is newer" {
+    assert is_newer("0.2.0", "0.1.9")
+    assert is_newer("1.0.0", "0.99.99")
+    // Components compare as numbers, not text.
+    assert is_newer("0.1.10", "0.1.9")
+    // A leading v is ignored.
+    assert is_newer("v1.2.3", "1.2.2")
+}
+
+test "the same or an older version is not newer" {
+    assert !is_newer("0.1.0", "0.1.0")
+    assert !is_newer("0.1.0", "0.2.0")
+    // Missing components count as zero.
+    assert !is_newer("1.2", "1.2.0")
+}
+
+test "a version that does not parse is never newer" {
+    assert !is_newer("nightly", "0.1.0")
+    assert !is_newer("0.2.0", "dev")
+    assert !is_newer("", "0.1.0")
+    assert !is_newer("1..2", "0.1.0")
+}
+
+test "a pre-release suffix is ignored" {
+    assert !is_newer("0.2.0-beta.1", "0.2.0")
+    assert is_newer("0.3.0-rc.1", "0.2.0")
+}

@@ -1,0 +1,22 @@
+namespace ws.process
+
+test "listening programs are read" {
+    let sockets = parse_sockets("p41\ncnode\nf23\nn*:3000\np57\ncpostgres\nn127.0.0.1:5432\nn[::1]:5432\n")
+    assert sockets.len() == 3
+    assert sockets[0].process == 41 && sockets[0].program == "node" && sockets[0].port == 3000
+    let folders = parse_folders("p41\nfcwd\nn/work/app\n")
+    assert folders.get(41)? == "/work/app"
+    let ours = descendants("10 1\n11 10\n  12   11\n13 1\n", 10)
+    assert ours.contains(11) && ours.contains(12) && !ours.contains(13)
+}
+
+test "a folder holds only what lies inside it, and ports are listed once in order" {
+    assert is_within("/work/app", "/work/app") && is_within("/work/app/web", "/work/app/")
+    assert !is_within("/work/application", "/work/app")
+    let servers: Vec<Server> = []
+    insert_by_port(mut servers, Server { port: 5000, program: "a" })
+    insert_by_port(mut servers, Server { port: 3000, program: "b" })
+    insert_by_port(mut servers, Server { port: 5000, program: "c" })
+    assert servers.len() == 2
+    assert servers[0].port == 3000 && servers[1].program == "c"
+}

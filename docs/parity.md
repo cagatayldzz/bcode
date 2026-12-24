@@ -12,7 +12,7 @@ At the tag: 969 files, 125,136 lines of Rust, 1,235 tests.
 | Issue | Area | Files | Rust lines | Tests | Done |
 |---|---|---:|---:|---:|---|
 | [#1](https://github.com/cagatayldzz/bcode/issues/1) | Workspace and CI | 16 | 182 | 7 | yes |
-| [#7](https://github.com/cagatayldzz/bcode/issues/7) | Product, version, processes | 17 | 682 | 11 | no |
+| [#7](https://github.com/cagatayldzz/bcode/issues/7) | Product, version, processes | 17 | 682 | 11 | yes |
 | [#8](https://github.com/cagatayldzz/bcode/issues/8) | Activity log | 5 | 747 | 14 | no |
 | [#9](https://github.com/cagatayldzz/bcode/issues/9) | Storage | 52 | 6,891 | 154 | no |
 | [#10](https://github.com/cagatayldzz/bcode/issues/10) | Git reads | 18 | 2,042 | 28 | no |

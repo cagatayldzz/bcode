@@ -1,0 +1,148 @@
+namespace ws.process
+
+/// The longest a look at the system may take; a slower answer is not worth waiting for.
+const LOOK_NS: u64 = 4000000000
+
+/// A program listening on this computer.
+pub struct Server {
+    port: u16
+    /// The program's name, such as `node`.
+    program: str
+}
+
+/// A listening socket: its process, the program's name and the port.
+pub struct Socket { process: u32, program: str, port: u16 }
+
+/// Each listening socket from the field output of `lsof -Fpcn`.
+pub fn parse_sockets(text: str) -> Vec<Socket> {
+    let process: u32 = 0
+    let program = ""
+    let found: Vec<Socket> = []
+    for line in std.text.lines(text) {
+        if std.text.starts_with(line, "p") {
+            process = number(field(line, "p")) ?? 0
+        } else if std.text.starts_with(line, "c") {
+            program = field(line, "c")
+        } else if std.text.starts_with(line, "n") {
+            // The port follows the last colon; an address may hold colons of its own.
+            let parts = std.text.split(field(line, "n"), ":")
+            if parts.len() > 1 && port_of(parts[parts.len() - 1]) is .Some(port) {
+                found.push(Socket { process, program: program.clone(), port })
+            }
+        }
+    }
+    found
+}
+
+/// The working folder of each process, from the field output of `lsof -d cwd -Fpn`.
+pub fn parse_folders(text: str) -> Map<u32, str> {
+    let process: u32 = 0
+    let found: Map<u32, str> = Map.new()
+    for line in std.text.lines(text) {
+        if std.text.starts_with(line, "p") {
+            process = number(field(line, "p")) ?? 0
+        } else if std.text.starts_with(line, "n") {
+            found.insert(process, field(line, "n"))
+        }
+    }
+    found
+}
+
+/// The processes that descend from `root`, from lines of a process and its parent.
+pub fn descendants(table: str, root: u32) -> Set<u32> {
+    let processes: Vec<u32> = []
+    let parents: Vec<u32> = []
+    for line in std.text.lines(table) {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 { continue }
+        let .Some(process) = number(words[0]) else { continue }
+        let .Some(parent) = number(words[1]) else { continue }
+        processes.push(process)
+        parents.push(parent)
+    }
+    let found: Set<u32> = Set.new()
+    let open: Vec<u32> = [root]
+    while open.len() > 0 {
+        let parent = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        for i in 0..processes.len() {
+            if parents[i] == parent && found.insert(processes[i]) { open.push(processes[i]) }
+        }
+    }
+    found
+}
+
+/// The rest of a field line after its one-letter tag.
+fn field(line: str, tag: str) -> str {
+    std.text.strip_prefix(line, tag) ?? ""
+}
+
+/// A process id, or `.None` for anything else.
+fn number(text: str) -> Option<u32> {
+    try { .Some(std.num.parse_u32(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// A port number, or `.None` for anything else.
+fn port_of(text: str) -> Option<u16> {
+    try { .Some(std.num.parse_u16(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Whether `path` is `folder` or lies inside it, compared by whole components.
+fn is_within(path: str, folder: str) -> bool {
+    let base = if folder.len > 1 { std.text.trim_matches(folder, "/") } else { "" }
+    let own = std.text.trim_matches(path, "/")
+    own == base || base.len == 0 || std.text.starts_with(own, "$base/")
+}
+
+/// What a look at the system wrote, or nothing when the program could not run.
+fn ask(program: str, move arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let invocation = Invocation { program: program.clone(), arguments: move arguments, timeout_ns: LOOK_NS, label: "Look for local servers", routine: true }
+    // A program that is missing or too slow simply has nothing to say.
+    let output: Option<Output> = try { .Some(run(invocation)?) } catch {
+        Failure.NotStarted { .. } | Failure.TimedOut { .. } | Failure.Cancelled => .None
+    }
+    match output { .Some(o) => o.stdout.clone(), .None => "" }
+}
+
+/// The servers started from this app, in its terminals or by its assistants, that work inside
+/// `folder`; the lowest port first. Blocks while the system answers; without `lsof` there are none.
+pub fn listening(folder: str) -> Vec<Server> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let sockets = parse_sockets(ask("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]))
+    if sockets.len() == 0 { return [] }
+    let ours = descendants(ask("ps", ["-axo", "pid=,ppid="]), std.sys.Process.pid())
+    let processes: Vec<str> = []
+    for socket in sockets { if ours.contains(socket.process) { processes.push("${socket.process}") } }
+    if processes.len() == 0 { return [] }
+    // Which of them work in this project: another project's server belongs on that project's card.
+    let folders = parse_folders(ask("lsof", ["-a", "-d", "cwd", "-Fpn", "-p", std.text.join(processes, ",")]))
+    let found: Vec<Server> = []
+    for socket in sockets {
+        if !ours.contains(socket.process) { continue }
+        let works = folders.get(socket.process) ?? ""
+        if works.len == 0 || !is_within(works, folder) { continue }
+        insert_by_port(mut found, Server { port: socket.port, program: socket.program.clone() })
+    }
+    found
+}
+
+/// Keeps `servers` ordered by port with one entry per port, the last one found winning.
+fn insert_by_port(mut servers: Vec<Server>, move server: Server) {
+    let at: u64 = 0
+    while at < servers.len() && servers[at].port < server.port { at += 1 }
+    if at < servers.len() && servers[at].port == server.port {
+        servers[at] = move server
+        return
+    }
+    servers.push(move server)
+    let i = servers.len() - 1
+    while i > at {
+        servers.swap(i, i - 1)
+        i -= 1
+    }
+}

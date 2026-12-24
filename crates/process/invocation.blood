@@ -1,0 +1,239 @@
+namespace ws.process
+
+/// What a stopped operation reports instead of the program's output.
+pub const CANCELLED: str = "The operation was cancelled."
+
+/// How much of each output channel is kept when the invocation does not say.
+pub const DEFAULT_LIMIT: u64 = 4194304
+
+/// How long one look at a running program's output waits, in nanoseconds.
+const POLL_NS: u64 = 10000000
+
+/// How long output is still read after the program ended. A helper that left the program's group
+/// can hold the pipes open for ever; the time limit must not depend on it.
+const DRAIN_NS: u64 = 500000000
+
+/// One environment variable set for a single program.
+pub struct Variable { name: str, value: str }
+
+/// A program to run with `run`. The program never reads from the keyboard.
+pub struct Invocation {
+    program: str
+    arguments: Vec<str> = []
+    environment: Vec<Variable> = []
+    /// Empty keeps the caller's own directory.
+    directory: str = ""
+    /// Zero means no time limit.
+    timeout_ns: u64 = 0
+    /// Bytes kept of each output channel; the rest is read and dropped.
+    limit: u64 = DEFAULT_LIMIT
+    /// The words the activity log uses for this run; never the arguments, which may hold a credential.
+    label: str = ""
+    /// What the program reads from its standard input, which is then closed.
+    input: str = ""
+    /// Run again and again on a timer, so only a slow or impossible run is logged.
+    routine: bool = false
+}
+
+/// What a program that ran to its end wrote and how it ended.
+pub struct Output {
+    /// The exit code, or `.None` when a signal ended the program.
+    code: Option<u8>
+    success: bool
+    stdout: str
+    stderr: str
+    /// Either channel was longer than the limit.
+    truncated: bool
+}
+
+/// Why a program did not run to its end.
+pub enum Failure {
+    /// The program could not be started: it is missing, or it may not be run.
+    NotStarted { reason: str }
+    /// It ran longer than the time limit and was stopped.
+    TimedOut { limit_ns: u64 }
+    /// A stop was asked for and the program was stopped.
+    Cancelled
+}
+
+/// The sentence the interface shows for a failure.
+pub fn Failure.message(f: Failure) -> str {
+    match f {
+        .NotStarted { reason } => "Could not run it: $reason"
+        .TimedOut { limit_ns } => {
+            let seconds = limit_ns / 1000000000
+            "It did not finish within ${if seconds == 0 { 1 } else { seconds }} seconds and was stopped."
+        }
+        .Cancelled => CANCELLED.clone()
+    }
+}
+
+/// The last line of the error channel, or of the output when that is empty: what to show when the
+/// program failed.
+pub fn Output.last_line(o: Output) -> str {
+    let text = if std.text.trim(o.stderr).len == 0 { o.stdout } else { o.stderr }
+    let last = ""
+    for line in std.text.lines(text) {
+        let trimmed = std.text.trim(line)
+        if trimmed.len > 0 { last = trimmed }
+    }
+    last
+}
+
+/// The caller's environment with the invocation's variables replacing those of the same name.
+fn environment_for(changes: Vec<Variable>) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        let replaced = false
+        for change in changes { if change.name == name { replaced = true } }
+        if !replaced { all.push("$name=$value") }
+    }
+    for change in changes { all.push("${change.name}=${change.value}") }
+    all
+}
+
+/// The output of one channel as it is collected, bounded by the invocation's limit.
+struct Channel {
+    kept: std.bytes.Bytes
+    open: bool = true
+    truncated: bool = false
+}
+
+/// Adds what was just read, keeping the first `limit` bytes.
+fn Channel.keep(mut c: Channel, chunk: [u8], limit: u64) {
+    let room = if c.kept.len() < limit { limit - c.kept.len() } else { 0 }
+    let taken = if chunk.len < room { chunk.len } else { room }
+    c.kept.push_bytes(chunk[0..taken])
+    if chunk.len > room { c.truncated = true }
+}
+
+/// Reads what a channel has ready, waiting at most `wait_ns`. A read of nothing closes it.
+fn read_channel(mut child: std.sys.IoChild, mut c: Channel, error_side: bool, limit: u64, wait_ns: u64) {
+    if !c.open { return }
+    let chunk = std.bytes.Bytes.new()
+    let got: Option<u64> = try {
+        if error_side { .Some(child.read_stderr_within(mut chunk, wait_ns)?) } else { .Some(child.read_stdout_within(mut chunk, wait_ns)?) }
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .TimedOut => .None
+            _ => .Some(0)
+        }
+    }
+    if got is .Some(count) {
+        if count == 0 { c.open = false } else { c.keep(chunk.view_of(), limit) }
+    }
+}
+
+/// Ends a process and everything it started. A group that is already gone is not an error.
+fn kill_group(id: u32) needs { std.sys.Process } {
+    let command = std.sys.command("kill")
+    std.sys.arg(mut command, "-TERM")
+    std.sys.arg(mut command, "--")
+    std.sys.arg(mut command, "-$id")
+    command.stdout = .Null
+    command.stderr = .Null
+    // `kill` itself failing to run leaves the direct kill of the leader as the fallback.
+    let _sent: bool = try { let _ = std.sys.Process.run_status(command)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs the program to its end and collects what it wrote. The time limit ends it and everything it
+/// started.
+pub fn run(inv: Invocation) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    run_cancellable(inv, never)?
+}
+
+/// Like `run`, also ending the program and what it started when `cancel` is cancelled.
+pub fn run_cancellable(inv: Invocation, cancel: std.tasks.CancelSource) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+    // A stop that was asked for before the start means the program never runs.
+    if cancel.is_cancelled() { fail Failure.Cancelled }
+
+    let command = std.sys.command(inv.program)
+    for argument in inv.arguments { std.sys.arg(mut command, argument) }
+    if inv.directory.len > 0 { std.sys.in_dir(mut command, inv.directory) }
+    if inv.environment.len() > 0 { command.env = .Some(environment_for(inv.environment)) }
+    // Its own group lets a stop reach the helpers it started.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(command, options)?) } catch {
+        std.sys.IoError { kind, path } => {
+            fail Failure.NotStarted { reason: "${std.sys.io(kind, path)}" }
+        }
+    }
+    let .Some(child) = move started else { fail Failure.NotStarted { reason: "no process" } }
+    let id = child.pid()
+
+    let input = std.bytes.of_str(inv.input)
+    let written: u64 = 0
+    let feeding = true
+    let out = Channel { kept: std.bytes.Bytes.new() }
+    let errors = Channel { kept: std.bytes.Bytes.new() }
+    let timer = std.time.Timer.start()
+    let stopped: Option<Failure> = .None
+    let exit: Option<std.sys.Exit> = .None
+    let ended_ns: u64 = 0
+
+    loop {
+        // Input goes in pieces that never block, so a program that does not read cannot hold up the limit.
+        if feeding {
+            if written < input.len() {
+                let rest = input.view_of()
+                try { written += child.write_some(rest[written..rest.len])? } catch {
+                    std.sys.IoError { kind, path: _ } => match kind {
+                        .WouldBlock => {}
+                        // A program that ended without reading says why itself.
+                        _ => { feeding = false; child.close_stdin() }
+                    }
+                }
+            } else {
+                feeding = false
+                child.close_stdin()
+            }
+        }
+
+        read_channel(mut child, mut out, false, inv.limit, if out.open { POLL_NS } else { 0 })
+        read_channel(mut child, mut errors, true, inv.limit, 0)
+
+        if exit is .None {
+            exit = try { child.try_wait()? } catch {
+                std.sys.IoError { kind, path } => {
+                    child.abort()
+                    fail Failure.NotStarted { reason: "${std.sys.io(kind, path)}" }
+                }
+            }
+            if exit is .Some(_) { ended_ns = timer.elapsed_ns() }
+        }
+
+        if exit is .Some(_) {
+            if (!out.open && !errors.open) || timer.elapsed_ns() - ended_ns >= DRAIN_NS { break () }
+        } else if stopped is .None {
+            if cancel.is_cancelled() {
+                stopped = .Some(.Cancelled)
+            } else if inv.timeout_ns > 0 && timer.elapsed_ns() >= inv.timeout_ns {
+                stopped = .Some(.TimedOut { limit_ns: inv.timeout_ns })
+            }
+            if stopped is .Some(_) {
+                kill_group(id)
+                // The program itself is killed as well, in case it ignores the request.
+                // It may have ended in the meantime, which is what was asked for.
+                let _killed: bool = try { std.sys.Process.kill(id.to_u64(), 9)?; true } catch { std.os.Errno { .. } => false }
+            }
+        }
+        // With both channels closed nothing above waits, so the loop paces itself.
+        if !out.open && !errors.open && exit is .None { std.sys.Clock.sleep(std.time.nanos(POLL_NS)) }
+    }
+    child.abort()
+
+    let status = exit ?? .Unknown
+    let success = match status { .Code { code } => code == 0, _ => false }
+    // A program that ended well in spite of the request succeeded by itself.
+    if !success && stopped is .Some(failure) { fail failure }
+    let code: Option<u8> = match status { .Code { code } => .Some(code), _ => .None }
+    Output {
+        code,
+        success,
+        stdout: std.text.from_utf8_lossy(out.kept.view_of()),
+        stderr: std.text.from_utf8_lossy(errors.kept.view_of()),
+        truncated: out.truncated || errors.truncated,
+    }
+}

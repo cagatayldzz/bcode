@@ -1,0 +1,16 @@
+namespace ws.product
+
+/// The name of an environment variable the app reads: `<prefix>_<suffix>`.
+pub fn env_name(suffix: str) -> str {
+    "${ENV_PREFIX}_$suffix"
+}
+
+/// The value of one of the app's environment variables (`env_var("DATA_DIR")` reads `<prefix>_DATA_DIR`).
+pub fn env_var(suffix: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(env_name(suffix))
+}
+
+/// The name in lower case, for file names and commands.
+pub fn slug() -> str {
+    std.text.lower(NAME)
+}

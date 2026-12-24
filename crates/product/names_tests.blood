@@ -1,0 +1,6 @@
+namespace ws.product
+
+test "environment names and the slug follow product.toml" {
+    assert env_name("DATA_DIR") == "${ENV_PREFIX}_DATA_DIR"
+    assert slug() == std.text.lower(NAME)
+}

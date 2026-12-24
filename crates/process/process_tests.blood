@@ -1,0 +1,172 @@
+namespace ws.process
+
+/// A fixture script, run by the shell so that no file permission is needed. The path is made
+/// absolute with `pwd`, because one test runs the script from another folder.
+fn script(name: str, move rest: Vec<str>) -> Invocation needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+    let here = std.text.trim(run(Invocation { program: "pwd" })?.stdout)
+    let arguments: Vec<str> = ["$here/crates/process/fixtures/$name"]
+    for word in rest { arguments.push(word.clone()) }
+    Invocation { program: "sh", arguments: move arguments }
+}
+
+/// Whether the process with this id still exists.
+fn alive(id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    try { run(Invocation { program: "kill", arguments: ["-0", id.clone()] })?.success } catch {
+        Failure.NotStarted { .. } | Failure.TimedOut { .. } | Failure.Cancelled => false
+    }
+}
+
+/// Waits in real time: these tests watch real processes, so a simulated clock would not help.
+fn pause(seconds: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Failure } {
+    let _ = run(Invocation { program: "sleep", arguments: [seconds.clone()] })?
+}
+
+test "a program reports its output, its code and its surroundings" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let invocation = script("report.sh", ["hello", "3"])?
+        invocation.environment.push(Variable { name: "PROCESS_FIXTURE", value: "set" })
+        invocation.directory = dir.path()
+        let output = run(invocation)?
+        assert output.code == .Some(3u8) && !output.success
+        assert std.text.contains(output.stdout, "out:hello") && std.text.contains(output.stdout, "env:set")
+        // The system may name the temporary folder through a link, so only its last part is compared.
+        let parts = std.text.split(dir.path(), "/")
+        assert std.text.contains(output.stdout, parts[parts.len() - 1])
+        assert std.text.trim(output.stderr) == "err:hello"
+        assert output.last_line() == "err:hello"
+        assert !output.truncated
+    }
+}
+
+test "a missing program is reported as not started" {
+    provide { std.sys.Host } {
+        let refused: Option<str> = try {
+            let _ = run(Invocation { program: "this-program-does-not-exist" })?
+            .None
+        } catch {
+            Failure.NotStarted { reason } => .Some(Failure.message(.NotStarted { reason: reason.clone() }))
+            Failure.TimedOut { .. } | Failure.Cancelled => .None
+        }
+        let .Some(sentence) = refused else { std.test.fail_msg("the program was reported as started"); return }
+        assert std.text.starts_with(sentence, "Could not run it:")
+    }
+}
+
+test "a program that runs too long is stopped with everything it started" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pid_file = dir.join("helper.pid")?
+        let invocation = script("parent.sh", [pid_file.clone()])?
+        invocation.timeout_ns = 300000000
+        let timer = std.time.Timer.start()
+        let timed_out = try {
+            let _ = run(invocation)?
+            false
+        } catch {
+            Failure.TimedOut { .. } => true
+            Failure.NotStarted { .. } | Failure.Cancelled => false
+        }
+        assert timed_out
+        assert timer.elapsed_ms() < 10000
+        // The helper the script started goes with it.
+        let helper = std.text.trim(std.sys.Fs.read_text(pid_file)?)
+        let waited: u64 = 0
+        while alive(helper) && waited < 100 {
+            pause("0.05")?
+            waited += 1
+        }
+        assert !alive(helper)
+    }
+}
+
+test "a stop request ends a running program" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let invocation = script("parent.sh", [dir.join("pid")?])?
+        // A stuck run would hang the test without this.
+        invocation.timeout_ns = 10000000000
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let cancelled = false
+        scope {
+            // A flag nothing sets gives the program 300 ms of real time before the request.
+            let never = std.sync.WaitFlag.new()
+            let stopper = fork {
+                let _ = never.wait_timeout(300000000)
+                source.cancel()
+            }
+            cancelled = try {
+                let _ = run_cancellable(invocation, source)?
+                false
+            } catch {
+                Failure.Cancelled => true
+                Failure.NotStarted { .. } | Failure.TimedOut { .. } => false
+            }
+            assert stopper.join() is .Ok(_)
+            never.close()
+        }
+        assert cancelled
+        assert Failure.message(.Cancelled) == CANCELLED
+    }
+}
+
+test "a stop asked before the start means the program never runs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let marker = dir.join("ran")?
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        source.cancel()
+        let cancelled = try {
+            let _ = run_cancellable(script("marker.sh", [marker.clone()])?, source)?
+            false
+        } catch {
+            Failure.Cancelled => true
+            Failure.NotStarted { .. } | Failure.TimedOut { .. } => false
+        }
+        assert cancelled && !std.sys.Fs.exists(marker)?
+        // Without a stop request the same program runs.
+        let _ = run(script("marker.sh", [marker.clone()])?)?
+        assert std.sys.Fs.exists(marker)?
+    }
+}
+
+test "output beyond the limit is read and dropped without blocking the program" {
+    provide { std.sys.Host } {
+        let invocation = script("flood.sh", [])?
+        invocation.limit = 1000
+        let output = run(invocation)?
+        assert output.success
+        assert output.stdout.len == 1000
+        assert output.truncated
+    }
+}
+
+test "input reaches the program, and a program that ignores it still ends" {
+    provide { std.sys.Host } {
+        let echoed = run(Invocation { program: "cat", input: "ğüş input", timeout_ns: 10000000000 })?
+        assert echoed.stdout == "ğüş input"
+        // Far more input than a pipe holds, to a program that never reads it.
+        let ignored = run(Invocation { program: "true", input: std.text.repeat("x", 1000000), timeout_ns: 10000000000 })?
+        assert ignored.success
+    }
+}
+
+test "a helper that keeps the pipes open does not hold up the run" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pid_file = dir.join("helper.pid")?
+        let timer = std.time.Timer.start()
+        let output = run(script("escaped.sh", [pid_file.clone()])?)?
+        assert output.success && std.text.trim(output.stdout) == "done"
+        assert timer.elapsed_ms() < 3000
+        // The helper is not part of the run any more; the test ends it itself.
+        let _ = run(Invocation { program: "kill", arguments: [std.text.trim(std.sys.Fs.read_text(pid_file)?)] })?
+    }
+}

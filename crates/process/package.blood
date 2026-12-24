@@ -1,0 +1,6 @@
+/// `ws.process`: running external programs the same way everywhere.
+Package {
+    name: "ws.process"
+    version: "0.1.0"
+    test_caps: [.Env, .Fs, .Process]
+}

@@ -1,0 +1,39 @@
+namespace ws.version
+
+/// Whether `latest` is a newer release than `installed`. Versions compare by their numeric
+/// components; anything that does not parse is never newer, so an unusual version string cannot
+/// produce a false update prompt.
+pub fn is_newer(latest: str, installed: str) -> bool {
+    let .Some(left) = components(latest) else { return false }
+    let .Some(right) = components(installed) else { return false }
+    let length = if left.len() > right.len() { left.len() } else { right.len() }
+    for i in 0..length {
+        // A missing component counts as zero.
+        let a = if i < left.len() { left[i] } else { 0 }
+        let b = if i < right.len() { right[i] } else { 0 }
+        if a != b { return a > b }
+    }
+    false
+}
+
+/// The dot-separated numeric components before any `-` or `+` suffix; `.None` when one is not a number.
+fn components(version: str) -> Option<Vec<u64>> {
+    let core = std.text.trim(version)
+    while std.text.starts_with(core, "v") { core = after_first(core) }
+    for mark in ["-", "+"] { core = std.text.split(core, mark)[0].clone() }
+    let numbers: Vec<u64> = []
+    for part in std.text.split(core, ".") {
+        let number: Option<u64> = try { .Some(std.num.parse_u64(part)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        let .Some(n) = number else { return .None }
+        numbers.push(n)
+    }
+    .Some(move numbers)
+}
+
+/// `text` without its first byte, which the caller knows to be one ASCII character.
+fn after_first(text: str) -> str {
+    try { std.text.strip_prefix(text, "v")? } catch { NotFound { .. } => text.clone() }
+}

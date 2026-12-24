@@ -1,7 +1,7 @@
 namespace ws.app
 
 /// The workspace packages a manifest may name. A new package gets a row here and in `may_depend`.
-const PACKAGES: [str; 5] = ["crates/crypto", "crates/product", "crates/app", "apps/desktop", "tools/genproduct"]
+const PACKAGES: [str; 7] = ["crates/crypto", "crates/process", "crates/version", "crates/product", "crates/app", "apps/desktop", "tools/genproduct"]
 
 /// The packages that may declare native code. Each is reviewed by the rules in `docs/decisions/crypto.md`.
 const FFI_PACKAGES: [str; 1] = ["crates/crypto"]
@@ -18,6 +18,8 @@ fn may_use_ffi(folder: str) -> bool {
 fn may_depend(folder: str, dep: str) -> bool {
     match folder {
         "crates/crypto" => false
+        "crates/process" => false
+        "crates/version" => false
         "crates/product" => false
         "crates/app" => dep == "ws.product"
         "apps/desktop" => dep == "ws.app"
