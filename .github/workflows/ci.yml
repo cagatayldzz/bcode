@@ -21,6 +21,8 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch the Tree-sitter grammars
         run: sh scripts/fetch-grammars.sh
+      # Blood's own packages named in package.lock are downloaded before anything reads them.
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood lint
