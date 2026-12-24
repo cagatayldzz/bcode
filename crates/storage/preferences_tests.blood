@@ -1,0 +1,143 @@
+namespace ws.storage
+
+/// The preferences a file with this content gives.
+fn loaded_from(file: str, content: str) -> Preferences needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(file, content)?
+    Preferences.load(file)
+}
+
+/// Saves the settings and reads them back.
+fn assert_round_trip(file: str, saved: Preferences) needs { std.sys.Fs } fails { std.sys.IoError } {
+    saved.save(file)?
+    assert Preferences.load(file) == saved
+}
+
+test "preferences survive a save and load" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        let saved = Preferences.new()
+        saved.agents.favorites = ["claude/Opus"]
+        saved.agents.default_agent = "codex"
+        saved.agents.mode = "Auto"
+        saved.agents.plan = true
+        saved.agents.chat = false
+        saved.agents.set_provider("codex", AgentProvider { disabled: true, label: "Mine" })
+        saved.agents.accounts = [AgentAccount { id: "7", agent: "codex", name: "Account 2" }]
+        saved.agents.selected.set("codex", "7")
+        saved.agents.automations = [Automation { id: "1", every: .Week, enabled: true, last_run: 5 }]
+        saved.agents.skipped_updates.set("codex", "1.2.3")
+        saved.theme = .Dark
+        saved.palette = .Carbon
+        saved.font = .Inter
+        saved.code_font = "Menlo"
+        saved.window_opacity = 70
+        saved.projects_dir = .Some("/work")
+        saved.code_font_size = 15
+        saved.explorer_font_size = 18
+        saved.auto_save = true
+        saved.preview_editors = false
+        saved.hide_minimap = true
+        saved.devices_ready = true
+        saved.commit_instructions = .Some("Be brief.")
+        saved.branch_after_turn = false
+        saved.merge_after_turn = true
+        saved.check_updates = false
+        saved.welcome_shown = true
+        saved.locale = "tr"
+        saved.conventional_commits = true
+        saved.terminal_scrollback = 5000
+        saved.sidebar_width = .Some(412)
+        saved.language_projects = ["/work/app"]
+        saved.agent_environment = ["EXAMPLE_API_KEY"]
+        saved.enabled_language_servers = ["python"]
+        saved.offered_language_servers = ["rust", "go"]
+        saved.shell_integration = false
+        saved.command_finished_notice = false
+        saved.favorite_commands = ["Settings"]
+        saved.sidebar_hidden = true
+        saved.terminal_dock = .Bottom
+        saved.set_experiment(.TerminalDragDock, true)
+        saved.theme_colors.set("dark.text", "#abcdef")
+        saved.language_server_programs.set("rust", "/opt/tools/rust-analyzer")
+        assert_round_trip(file, saved)?
+    }
+}
+
+test "missing, damaged and malformed preferences give the defaults" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        assert Preferences.load(file) == Preferences.new()
+        assert loaded_from(file, "{ not json")? == Preferences.new()
+        let odd = loaded_from(file, r#"{"schema_version":1,"theme":42,"font":"comic","code_font_size":9999,"explorer_font_size":-3,"terminal_scrollback":"many","locale":7}"#)?
+        assert odd.theme == .System && odd.font == .Geist
+        assert odd.code_font_size == 24 && odd.explorer_font_size == 14
+        assert odd.terminal_scrollback == DEFAULT_TERMINAL_SCROLLBACK && odd.locale == ""
+    }
+}
+
+test "older files keep the defaults of the settings they lack" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        let old = loaded_from(file, r#"{"theme": "dark"}"#)?
+        assert !old.auto_save && old.branch_after_turn && old.check_updates
+        assert old.code_font_size == 13 && old.explorer_font_size == 14 && old.language_projects.is_empty()
+        assert !loaded_from(file, r#"{"check_updates": false}"#)?.check_updates
+        let small = loaded_from(file, r#"{"code_font_size": 2, "explorer_font_size": 400}"#)?
+        assert small.code_font_size == 9 && small.explorer_font_size == 24
+        assert loaded_from(file, r#"{"font": "github"}"#)?.font == .GitHub
+        assert loaded_from(file, r#"{"font": "comic"}"#)?.font == .Geist
+        assert loaded_from(file, r#"{"palette":"nothing-like-it"}"#)?.palette == .GitHub
+        assert loaded_from(file, r#"{"disabled_language_servers": ["go"]}"#)?.enabled_language_servers.is_empty()
+        let servers = loaded_from(file, r#"{"enabled_language_servers": ["rust"], "offered_language_servers": ["rust", "go"]}"#)?
+        assert servers.enabled_language_servers == ["rust"] && servers.offered_language_servers == ["rust", "go"]
+    }
+}
+
+test "commit instructions and the own palette are told apart from the built-in ones" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        let saved = Preferences.new()
+        assert saved.commit_instructions.is_none()
+        let choices: Vec<Option<str>> = [.None, .Some(""), .Some("Short subjects.")]
+        for instructions in choices {
+            saved.commit_instructions = instructions.clone()
+            assert_round_trip(file, saved)?
+        }
+        saved.palette = .Own
+        assert_round_trip(file, saved)?
+    }
+}
+
+test "experiments are off until turned on and unknown names are dropped" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        for experiment in EXPERIMENTS { assert !Preferences.new().experiment_enabled(experiment) }
+        let loaded = loaded_from(file, r#"{"experiments": ["terminal_drag_dock", "removed_long_ago"]}"#)?
+        assert loaded.experiment_enabled(.TerminalDragDock) && loaded.experiments.len() == 1
+        loaded.set_experiment(.TerminalDragDock, false)
+        assert !loaded.experiment_enabled(.TerminalDragDock)
+    }
+}
+
+test "adopting an appearance leaves the other settings alone" {
+    let mine = Preferences.new()
+    mine.auto_save = true
+    let theirs = Preferences.new()
+    theirs.window_opacity = 80
+    theirs.code_font = "Menlo"
+    theirs.code_font_size = 15
+    assert !mine.same_appearance(theirs)
+    mine.adopt_appearance(theirs)
+    assert mine.same_appearance(theirs)
+    assert mine.window_opacity == 80 && mine.code_font == "Menlo" && mine.auto_save
+}

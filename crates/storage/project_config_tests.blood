@@ -1,0 +1,78 @@
+namespace ws.storage
+
+/// The path of a file of the config folder, made on the way.
+fn config_file(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(root, config_folder())
+    std.sys.Fs.make_dir_all(folder)?
+    std.path.join(folder, name)
+}
+
+test "settings override only what they name and bad values are reported" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("project")?
+        assert ProjectConfig.load(root).problems.is_empty()
+        let file = config_file(root, "settings.json")?
+        std.sys.write_text(file, r#"{"tab_size": 4, "format_on_save": true, "line_endings": "lf"}"#)?
+        let config = ProjectConfig.load(root)
+        assert config.problems.is_empty()
+        let stored = ProjectEditorSettings { tab_size: 2, hard_tabs: true, line_endings: .Preserve, format_on_save: false }
+        assert config.editor.apply(stored) == ProjectEditorSettings { tab_size: 4, hard_tabs: true, line_endings: .Lf, format_on_save: true }
+        std.sys.write_text(file, r#"{"tab_size": 99, "hard_tabs": "yes", "format_on_save": true}"#)?
+        let bad = ProjectConfig.load(root)
+        assert bad.problems.len() == 2 && bad.editor.format_on_save == .Some(true) && bad.editor.tab_size.is_none()
+    }
+}
+
+test "damaged JSON names its file and does not stop the others" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("project")?
+        std.sys.write_text(config_file(root, "settings.json")?, "{ not json")?
+        std.sys.write_text(config_file(root, "extensions.json")?, r#"{"recommendations": ["issues", "issues", "Bad Id"]}"#)?
+        let config = ProjectConfig.load(root)
+        assert config.problems.len() == 2
+        assert config.problems[0].starts_with("settings.json") && config.problems[1].starts_with("extensions.json")
+        assert config.recommended_extensions == ["issues"]
+    }
+}
+
+test "tasks need a name and a one-line command, and names are unique" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("project")?
+        std.sys.write_text(config_file(root, "tasks.json")?, r#"{"tasks": [
+            {"name": "test", "command": "make test"},
+            {"name": "test", "command": "make test again"},
+            {"name": "-rf", "command": "ls"},
+            {"name": "multi", "command": "one\ntwo"},
+            {"name": "", "command": "ls"},
+            {"name": "dev", "command": "bun run dev"}
+        ]}"#)?
+        let config = ProjectConfig.load(root)
+        assert config.tasks.len() == 2 && config.tasks[0].name == "test" && config.tasks[1].name == "dev"
+        assert config.tasks[0].command == "make test"
+        assert config.problems.len() == 4
+    }
+}
+
+test "agent instructions are trimmed, and unusable files are reported" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("project")?
+        let file = config_file(root, "agents.md")?
+        std.sys.write_text(file, "\n  Run the tests before you finish.\n\n")?
+        assert ProjectConfig.load(root).agent_instructions == .Some("Run the tests before you finish.")
+        std.sys.write_text(file, std.text.repeat("x", 40 * 1024))?
+        let long = ProjectConfig.load(root)
+        assert long.agent_instructions.is_none() && long.problems.len() == 1 && long.problems[0].starts_with("agents.md")
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.make_dir_all(config_file(root, "tasks.json")?)?
+        std.sys.write_text(config_file(root, "settings.json")?, std.text.repeat(" ", 300 * 1024))?
+        assert ProjectConfig.load(root).problems.len() == 2
+    }
+}

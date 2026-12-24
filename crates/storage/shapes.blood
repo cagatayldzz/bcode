@@ -1,0 +1,169 @@
+namespace ws.storage
+
+// What the nested values of the persisted documents are made of, so that a save can tell a field this
+// build does not know from one it removed itself.
+
+/// The layout of one value inside a document, as far as carrying unknown fields over needs it.
+pub enum Shape {
+    /// A value that is replaced as a whole: a text, a number, or a list or map with no fields of its own.
+    Value
+    /// An object with a fixed set of fields. A field that is not listed is one a newer build wrote.
+    Fields { fields: Vec<Field> }
+    /// The changed theme colors, whose known names are too many to list.
+    ThemeKeys
+    /// An object whose keys are data (a project folder, a profile name): a key that is gone was removed
+    /// on purpose.
+    Entries { inner: Box<Shape> }
+    /// A list of objects, matched between two saves by the `identity` fields. Without them they are
+    /// matched by their known content.
+    Items { identity: Vec<str>, inner: Box<Shape> }
+    /// A node of a terminal layout, which holds two more nodes when it is a split.
+    TerminalNode
+}
+
+/// One named field of an object and its layout.
+pub struct Field { name: str, shape: Shape }
+
+/// Fields that are each replaced as a whole.
+fn plain_fields(names: Vec<str>) -> Vec<Field> {
+    let fields: Vec<Field> = []
+    for name in names { fields.push(Field { name: name.clone(), shape: .Value }) }
+    fields
+}
+
+/// An object made of fields that are each replaced as a whole.
+fn plain_shape(names: Vec<str>) -> Shape { .Fields { fields: plain_fields(names) } }
+
+/// A list of objects matched by `identity`.
+fn items_shape(identity: Vec<str>, move inner: Shape) -> Shape {
+    let names: Vec<str> = []
+    for name in identity { names.push(name.clone()) }
+    .Items { identity: names, inner: Box.new(move inner) }
+}
+
+/// An object keyed by data.
+fn entries_shape(move inner: Shape) -> Shape { .Entries { inner: Box.new(move inner) } }
+
+/// The fields of a terminal layout node.
+fn node_fields() -> Vec<Field> {
+    let fields = plain_fields(["directory", "columns"])
+    fields.push(Field { name: "first", shape: .TerminalNode })
+    fields.push(Field { name: "second", shape: .TerminalNode })
+    fields
+}
+
+/// `new` with the fields of `old` that `shape` does not know, at every depth.
+pub fn carry_unknown(new: std.json.Value, old: std.json.Value, shape: Shape) -> std.json.Value {
+    match shape {
+        .Value => new.clone()
+        .TerminalNode => carry_fields(new, old, node_fields())
+        .Fields { fields } => carry_fields(new, old, fields)
+        .ThemeKeys => {
+            if !new.is_object() || !old.is_object() { return new.clone() }
+            let members = members_of(new)
+            for kept in members_of(old) {
+                if !is_theme_key(kept.key) && !has_member(new, kept.key) { members.push(kept.clone()) }
+            }
+            object_value(members)
+        }
+        .Entries { inner } => {
+            if !new.is_object() || !old.is_object() { return new.clone() }
+            let members = members_of(new)
+            for item in mut members {
+                if has_member(old, item.key) { item.value = carry_unknown(item.value, value_at(old, item.key), inner.view()) }
+            }
+            object_value(members)
+        }
+        .Items { identity, inner } => {
+            if !new.is_array() || !old.is_array() { return new.clone() }
+            carry_items(items_of(new), items_of(old), identity, inner.view())
+        }
+    }
+}
+
+/// The case of an object with listed fields: a known field is this build's to write, and only what is
+/// inside it may hold something unknown.
+fn carry_fields(new: std.json.Value, old: std.json.Value, fields: Vec<Field>) -> std.json.Value {
+    if !new.is_object() || !old.is_object() { return new.clone() }
+    let members = members_of(new)
+    for kept in members_of(old) {
+        let known = false
+        for field in fields {
+            if field.name != kept.key { continue }
+            known = true
+            for item in mut members {
+                if item.key == kept.key { item.value = carry_unknown(item.value, kept.value, field.shape) }
+            }
+        }
+        if !known && !has_member(new, kept.key) { members.push(kept.clone()) }
+    }
+    object_value(members)
+}
+
+/// Pairs the entries of two lists and carries the unknown fields of each pair.
+fn carry_items(new: Vec<std.json.Value>, old: Vec<std.json.Value>, identity: Vec<str>, shape: Shape) -> std.json.Value {
+    let marks: Vec<std.json.Value> = []
+    let used: Vec<bool> = []
+    for item in old {
+        marks.push(mark_of(item, identity, shape))
+        used.push(false)
+    }
+    // The position in `old` of each new entry, or the length of `old` for one without a partner.
+    let partners: Vec<u64> = []
+    for item in new {
+        let wanted = mark_of(item, identity, shape)
+        let found = old.len()
+        for at in 0..old.len() {
+            if found == old.len() && !used[at] && same_json(marks[at], wanted) { found = at }
+        }
+        if found < old.len() { used[found] = true }
+        partners.push(found)
+    }
+    // In a list of the same length an entry without a partner was renamed or edited where it stands.
+    if new.len() == old.len() {
+        for at in 0..partners.len() {
+            if partners[at] == old.len() && !used[at] {
+                partners[at] = at
+                used[at] = true
+            }
+        }
+    }
+    let result: Vec<std.json.Value> = []
+    for i in 0..new.len() {
+        if partners[i] < old.len() {
+            result.push(carry_unknown(new[i], old[partners[i]], shape))
+        } else {
+            result.push(new[i].clone())
+        }
+    }
+    list_value(move result)
+}
+
+/// What tells an entry apart: its identity fields, or everything this build knows about it.
+fn mark_of(item: std.json.Value, identity: Vec<str>, shape: Shape) -> std.json.Value {
+    if identity.len() == 0 || !item.is_object() { return known_part(item, shape) }
+    let members: Vec<Member> = []
+    for key in identity {
+        if has_member(item, key) { members.push(member(key, value_at(item, key))) }
+    }
+    object_value(members)
+}
+
+/// A value without the fields `shape` does not know.
+fn known_part(value: std.json.Value, shape: Shape) -> std.json.Value {
+    match shape {
+        .TerminalNode => known_fields(value, node_fields())
+        .Fields { fields } => known_fields(value, fields)
+        _ => value.clone()
+    }
+}
+
+/// The listed fields of an object, in the order of the list.
+fn known_fields(value: std.json.Value, fields: Vec<Field>) -> std.json.Value {
+    if !value.is_object() { return value.clone() }
+    let members: Vec<Member> = []
+    for field in fields {
+        if has_member(value, field.name) { members.push(member(field.name, known_part(value_at(value, field.name), field.shape))) }
+    }
+    object_value(members)
+}

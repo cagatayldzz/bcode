@@ -1,0 +1,75 @@
+namespace ws.storage
+
+/// The documents of `testdata/gcode`, written the way gCode writes them.
+const GCODE_DOCUMENTS: [str; 12] = ["preferences.json", "projects.json", "profiles.json", "recent.json", "trust.json", "environments.json", "keybindings.json", "notifications.json", "ssh_profiles.json", "templates.json", "terminal_layouts.json", "window.json"]
+
+/// Loads one document and saves it again.
+fn load_and_save(name: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match name {
+        "preferences.json" => Preferences.load(file).save(file)?
+        "projects.json" => ProjectList.load(file).save(file)?
+        "profiles.json" => ProfileList.load(file).save(file)?
+        "recent.json" => RecentList.load(file).save(file)?
+        "trust.json" => Trust.load(file).save(file)?
+        "environments.json" => Environments.load(file).save(file)?
+        "keybindings.json" => KeyOverrides.load(file).save(file)?
+        "notifications.json" => NotificationHistory.load(file).save(file)?
+        "ssh_profiles.json" => SshProfiles.load(file).save(file)?
+        "templates.json" => Templates.load(file).save(file)?
+        "terminal_layouts.json" => TerminalLayouts.load(file).save(file)?
+        _ => {
+            if WindowPlacement.load(file) is .Some(placement) { placement.save(file)? }
+        }
+    }
+}
+
+test "loading and saving a copy of gCode's documents changes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        for name in GCODE_DOCUMENTS {
+            // The repository ends every file with a newline; gCode writes one only after `trust.json`.
+            let kept = std.sys.Fs.read_text("crates/storage/testdata/gcode/$name")?
+            let original = if name == "trust.json" { kept.clone() } else { kept[0..kept.len() - 1].clone() }
+            let file = dir.join(name)?
+            std.sys.write_text(file, original)?
+            load_and_save(name, file)?
+            std.test.assert_eq(name, std.sys.Fs.read_text(file)?, original)
+        }
+    }
+}
+
+test "the one-time import copies projects and settings and never writes into its source" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let source = dir.join("other")?
+        let destination = dir.join("mine")?
+        std.sys.Fs.make_dir_all(std.path.join(source, "profiles/work"))?
+        std.sys.write_text(std.path.join(source, "projects.json"), "{\"projects\":[]}")?
+        std.sys.write_text(std.path.join(source, "preferences.json"), "not json")?
+        std.sys.write_text(std.path.join(source, "trust.json"), "{}")?
+        std.sys.write_text(std.path.join(source, "profiles/work/projects.json"), "{}")?
+        std.sys.Fs.make_dir_all(destination)?
+        assert import_data(dir.join("missing")?, destination)? == 0
+        assert import_data(source, destination)? == 3
+        assert std.sys.Fs.read_text(std.path.join(destination, "projects.json"))? == "{\"projects\":[]}"
+        assert std.sys.Fs.exists(std.path.join(destination, "profiles/work/projects.json"))?
+        assert !std.sys.Fs.exists(std.path.join(destination, "trust.json"))?
+        // What is already there wins, and the source is as it was.
+        std.sys.write_text(std.path.join(source, "projects.json"), "newer")?
+        assert import_data(source, destination)? == 0
+        assert std.sys.Fs.list(source)?.len() == 4
+    }
+}
+
+test "the data directory follows the home folder unless the environment names it" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/someone")
+        let expected = "/home/someone/Library/Application Support/${ws.product.NAME}"
+        assert data_dir() == expected
+        assert index_dir() == std.path.join(expected, "index")
+        std.sys.Env.TestControl.set(ws.product.env_name("DATA_DIR"), "/elsewhere")
+        assert data_dir() == "/elsewhere"
+    }
+}

@@ -1,0 +1,32 @@
+namespace ws.storage
+
+/// Whether the file holds exactly this placement.
+fn holds(file: str, x: f32, width: f32, mode: WindowMode) -> bool needs { std.sys.Fs } {
+    let .Some(found) = WindowPlacement.load(file) else { return false }
+    found.x == x && found.width == width && found.mode == mode
+}
+
+test "a window placement survives a save and a later one replaces it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("window.json")?
+        assert WindowPlacement.load(file).is_none()
+        WindowPlacement { x: 120.5f32, y: 80.0f32, width: 1500.0f32, height: 900.0f32, mode: .Maximized }.save(file)?
+        assert holds(file, 120.5f32, 1500.0f32, .Maximized)
+        WindowPlacement { x: -400.0f32, y: 20.0f32, width: 800.0f32, height: 600.0f32, mode: .Fullscreen }.save(file)?
+        assert holds(file, -400.0f32, 800.0f32, .Fullscreen)
+    }
+}
+
+test "unusable window files are ignored" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("window.json")?
+        for contents in ["{", "[]", r#"{"x":0,"y":0,"width":800}"#, r#"{"x":1e100,"y":0,"width":800,"height":600}"#, r#"{"x":0,"y":0,"width":0,"height":0}"#] {
+            std.sys.write_text(file, contents)?
+            assert WindowPlacement.load(file).is_none()
+        }
+    }
+}

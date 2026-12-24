@@ -1,0 +1,104 @@
+namespace ws.storage
+
+// A workspace as a file that can move to another machine: the projects, their categories and looks, with
+// nothing that belongs to this one.
+
+/// The format this build writes; a file of a newer one is refused instead of half read.
+pub const WORKSPACE_FORMAT_VERSION: u64 = 1
+
+/// What reading an exported workspace gave.
+pub struct Imported {
+    list: ProjectList
+    /// Projects whose folder does not exist here. They are kept: the user decides what to do with them.
+    missing: Vec<str>
+}
+
+/// An address without the user name, password or token in front of the host.
+pub fn clean_url(url: str) -> str {
+    let parts = url.split("://")
+    if parts.len() < 2 { return url.clone() }
+    let scheme = parts[0].clone()
+    let rest = url[scheme.len() + 3..url.len()].clone()
+    let pieces = rest.split("/")
+    let authority = pieces[0].clone()
+    let path = if rest.len() > authority.len() { rest[authority.len() + 1..rest.len()].clone() } else { "" }
+    let names = authority.split("@")
+    let host = names[names.len() - 1].clone()
+    if path.len() == 0 { "$scheme://$host" } else { "$scheme://$host/$path" }
+}
+
+/// A path as the export writes it: `~/…` under the home folder, otherwise as it is.
+fn portable_path(path: str, home: str) -> str {
+    if path == home { return "~" }
+    if !is_inside(path, home) { return path.clone() }
+    let prefix = if home.ends_with("/") { home.len() } else { home.len() + 1 }
+    let rest = path[prefix..path.len()].clone()
+    "~/$rest"
+}
+
+/// The inverse of `portable_path` on the machine that reads the file.
+fn local_path(text: str, home: str) -> str {
+    if text == "~" { return home.clone() }
+    if !text.starts_with("~/") { return text.clone() }
+    let path = home.clone()
+    let below = text[2..text.len()].clone()
+    for part in below.split("/") {
+        if part.len() > 0 { path = std.path.join(path, part) }
+    }
+    path
+}
+
+/// The workspace as text. Which project was open is not part of it: that is a state of this machine.
+pub fn export_workspace(list: ProjectList, home: str) -> str {
+    let projects: Vec<std.json.Value> = []
+    for project in list.projects {
+        let remote: std.json.Value = if project.remote_url is .Some(url) { text_value(clean_url(url)) } else { .Null }
+        projects.push(object_value([
+            member("path", text_value(portable_path(project.path, home)))
+            member("category", optional_value(project.category))
+            member("name", optional_value(project.name))
+            member("icon", optional_value(project.icon))
+            member("color", optional_value(project.color))
+            member("favorite", bool_value(project.favorite))
+            member("favorite_branches", strings_value(project.favorite_branches))
+            member("remote_url", remote)]))
+    }
+    pretty_json(object_value([
+        member("format_version", number_value(WORKSPACE_FORMAT_VERSION))
+        member("projects", list_value(move projects))
+        member("categories", categories_value(list.categories))]))
+}
+
+/// Reads an exported workspace for the machine whose home folder is `home`.
+pub fn import_workspace(text: str, home: str) -> Imported needs { std.sys.Fs } fails { Refused } {
+    let .Some(root) = parse_json(text) else { fail Refused { message: "This is not a workspace file: it is not valid JSON." } }
+    let .Some(version) = number_at(root, "format_version") else { fail Refused { message: "This is not a workspace file: it has no format version." } }
+    if version > WORKSPACE_FORMAT_VERSION {
+        fail Refused { message: "This workspace file was written by a newer version (format $version); update the app to read it." }
+    }
+    let list = ProjectList.new()
+    for item in items_of(value_at(root, "categories")) {
+        if text_at(item, "id") is .Some(id) {
+            list.categories.push(Category { id: id.clone(), name: text_at(item, "name") ?? "", collapsed: bool_at(item, "collapsed", false) })
+        }
+    }
+    for item in items_of(value_at(root, "projects")) {
+        let written = text_at(item, "path") ?? ""
+        if written.len() == 0 { continue }
+        let project = Project.new(local_path(written, home))
+        // A category that the file does not define is dropped rather than left dangling.
+        if text_at(item, "category") is .Some(id) && list.has_category(id) { project.category = .Some(id.clone()) }
+        project.name = text_at(item, "name")
+        project.icon = text_at(item, "icon")
+        project.color = text_at(item, "color")
+        project.favorite = bool_at(item, "favorite", false)
+        project.favorite_branches = strings_of(value_at(item, "favorite_branches"))
+        if text_at(item, "remote_url") is .Some(url) { project.remote_url = .Some(clean_url(url)) }
+        if list.position(project.path).is_none() { list.projects.push(move project) }
+    }
+    let missing: Vec<str> = []
+    for project in list.projects {
+        if kind_of(project.path).is_none() { missing.push(project.path.clone()) }
+    }
+    Imported { list, missing }
+}

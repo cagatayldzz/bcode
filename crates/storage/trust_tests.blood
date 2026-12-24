@@ -1,0 +1,142 @@
+namespace ws.storage
+
+/// A grant for a project and kind, or for all of them.
+fn granting(secret: str, project: Option<str>, process: Option<ProcessKind>) -> Grant {
+    Grant { secret: secret.clone(), project: project.clone(), process }
+}
+
+test "everything is denied by default and a grant needs a trusted project" {
+    let trust = Trust.new()
+    assert !trust.is_trusted("/work/app")
+    assert !trust.allows("TOKEN", "/work/app", .Shell)
+    trust.grant(granting("TOKEN", .None, .None))
+    assert !trust.allows("TOKEN", "/work/app", .Shell)
+    trust.trust("/work/app")
+    assert trust.allows("TOKEN", "/work/app", .Shell)
+    assert !trust.allows("OTHER", "/work/app", .Shell)
+}
+
+test "grants are scoped by project and process" {
+    let trust = Trust.new()
+    trust.trust("/work/a")
+    trust.trust("/work/b")
+    trust.grant(granting("TOKEN", .Some("/work/a"), .Some(.Agent)))
+    assert trust.allows("TOKEN", "/work/a", .Agent)
+    assert !trust.allows("TOKEN", "/work/a", .Shell)
+    assert !trust.allows("TOKEN", "/work/b", .Agent)
+}
+
+test "revoking a grant or trust takes the access back" {
+    let trust = Trust.new()
+    trust.trust("/work/a")
+    trust.grant(granting("TOKEN", .None, .None))
+    trust.grant(granting("PROJECT_ONLY", .Some("/work/a"), .None))
+    trust.revoke(granting("TOKEN", .None, .None))
+    assert !trust.allows("TOKEN", "/work/a", .Shell)
+    assert trust.allows("PROJECT_ONLY", "/work/a", .Shell)
+    trust.distrust("/work/a")
+    trust.trust("/work/a")
+    assert !trust.allows("PROJECT_ONLY", "/work/a", .Shell)
+}
+
+test "a deleted or renamed secret does not keep its access" {
+    let trust = Trust.new()
+    trust.trust("/work/a")
+    trust.grant(granting("OLD", .None, .None))
+    trust.rename_secret("OLD", "NEW")
+    assert trust.allows("NEW", "/work/a", .Shell) && !trust.allows("OLD", "/work/a", .Shell)
+    trust.forget_secret("NEW")
+    assert !trust.allows("NEW", "/work/a", .Shell)
+}
+
+test "the access list merges grants and needs trust" {
+    let trust = Trust.new()
+    trust.grant(granting("ZED", .None, .Some(.Shell)))
+    trust.grant(granting("ALPHA", .Some("/work/a"), .None))
+    trust.grant(granting("ALPHA", .None, .Some(.Agent)))
+    trust.grant(granting("OTHER", .Some("/work/b"), .None))
+    assert trust.access_for("/work/a").is_empty()
+    trust.trust("/work/a")
+    let access = trust.access_for("/work/a")
+    assert access.len() == 2 && access[0].secret == "ALPHA" && access[1].secret == "ZED"
+    assert access[0].kinds.len() == 3 && access[0].project_grant
+    assert access[1].kinds.len() == 1 && !access[1].project_grant
+}
+
+test "trust is saved privately, and full access goes with the trust of its project" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("nested/trust.json")?
+        let trust = Trust.new()
+        trust.trust("/work/a")
+        trust.confirm_full_access("/work/a")
+        trust.grant(granting("TOKEN", .Some("/work/a"), .Some(.Script)))
+        trust.grant(granting("ANY", .None, .None))
+        trust.save(file)?
+        let saved = Trust.load(file)
+        assert saved == trust && saved.full_access_confirmed("/work/a")
+        assert mode_of(file)? == 384u16
+        saved.distrust("/work/a")
+        assert !saved.full_access_confirmed("/work/a")
+    }
+}
+
+test "a missing or damaged file trusts nothing, and an unknown kind is never widened" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("trust.json")?
+        assert Trust.load(file) == Trust.new()
+        std.sys.write_text(file, "not json")?
+        assert Trust.load(file) == Trust.new()
+        std.sys.write_text(file, r#"{"projects": ["/work/a"], "grants": [{"secret": "TOKEN", "process": "drone"}, {"secret": "OK"}]}"#)?
+        let trust = Trust.load(file)
+        assert !trust.allows("TOKEN", "/work/a", .Shell) && trust.allows("OK", "/work/a", .Shell)
+        // A grant another program adds is seen when the file is read again.
+        std.sys.write_text(file, r#"{"projects": ["/work/a"], "grants": [{"secret": "TOKEN", "project": "/work/a", "process": "shell"}]}"#)?
+        assert Trust.load(file).allows("TOKEN", "/work/a", .Shell)
+        assert !Trust.load(file).allows("TOKEN", "/work/a", .Script)
+    }
+}
+
+test "old language approvals become trusted projects" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let project = dir.join("app")?
+        let gone = dir.join("gone")?
+        std.sys.Fs.make_dir_all(project)?
+        let preferences_path = dir.join("preferences.json")?
+        let trust_path = dir.join("trust.json")?
+        let preferences = Preferences.new()
+        preferences.language_projects = [project.clone(), gone.clone()]
+        preferences.save(preferences_path)?
+        assert migrate_language_approvals(preferences_path, trust_path)? == 2
+        assert Trust.load(trust_path).is_trusted(project) && !Trust.load(trust_path).is_trusted(gone)
+        assert Preferences.load(preferences_path).language_projects.is_empty()
+        assert migrate_language_approvals(preferences_path, trust_path)? == 0
+    }
+}
+
+test "a failed migration keeps the old approvals" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let project = dir.join("app")?
+        std.sys.Fs.make_dir_all(project)?
+        let preferences_path = dir.join("preferences.json")?
+        let preferences = Preferences.new()
+        preferences.language_projects = [project.clone()]
+        preferences.save(preferences_path)?
+        // A folder where the trust file should be makes the write fail.
+        let trust_path = dir.join("trust.json")?
+        std.sys.Fs.make_dir_all(trust_path)?
+        let failed = try {
+            let _moved = migrate_language_approvals(preferences_path, trust_path)?
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert failed
+        assert Preferences.load(preferences_path).language_projects == [project]
+    }
+}

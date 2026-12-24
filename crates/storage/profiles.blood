@@ -1,0 +1,185 @@
+namespace ws.storage
+
+/// The id of the profile that exists from the start. Its data stays directly in the data directory, so
+/// nothing had to move when profiles were added.
+pub const DEFAULT_PROFILE: str = "default"
+
+/// A separate set of projects, settings and connected accounts, like a browser profile.
+@derive(std.Eq)
+pub struct Profile {
+    /// Stable; names the profile's folder and never changes when the profile is renamed.
+    id: str
+    name: str
+}
+
+/// The profile every installation has.
+pub fn Profile.builtin() -> Profile { Profile { id: DEFAULT_PROFILE.clone(), name: "Default" } }
+
+/// Whether this is the built-in profile, whose storage and deletion rules differ.
+pub fn Profile.is_default(profile: Profile) -> bool { profile.id == DEFAULT_PROFILE }
+
+/// The folder of the profile's files: the data directory itself for the default profile, else
+/// `profiles/<id>`.
+pub fn Profile.dir(profile: Profile) -> str needs { std.sys.Env } {
+    if profile.is_default() { data_dir() } else { std.path.join(std.path.join(data_dir(), "profiles"), profile.id) }
+}
+
+/// The project list owned by this profile.
+pub fn Profile.projects_path(profile: Profile) -> str needs { std.sys.Env } { std.path.join(profile.dir(), "projects.json") }
+
+/// The preferences owned by this profile.
+pub fn Profile.preferences_path(profile: Profile) -> str needs { std.sys.Env } { std.path.join(profile.dir(), "preferences.json") }
+
+/// The account metadata owned by this profile.
+pub fn Profile.accounts_path(profile: Profile) -> str needs { std.sys.Env } { std.path.join(profile.dir(), "accounts.json") }
+
+/// The trusted projects and credential grants owned by this profile.
+pub fn Profile.trust_path(profile: Profile) -> str needs { std.sys.Env } { std.path.join(profile.dir(), "trust.json") }
+
+/// The prefix of this profile's entries in the Keychain, so that the same account connected in two
+/// profiles keeps two tokens. None for the default profile, whose entries existed before profiles.
+pub fn Profile.keychain_namespace(profile: Profile) -> Option<str> {
+    if profile.is_default() { .None } else { .Some(profile.id.clone()) }
+}
+
+/// The profiles and the one that was used last (`profiles.json`).
+@derive(std.Eq)
+pub struct ProfileList {
+    profiles: Vec<Profile>
+    /// The id of the profile a new window opens with when no window says otherwise.
+    last: str
+}
+
+/// The built-in profile alone, selected.
+pub fn ProfileList.new() -> ProfileList { ProfileList { profiles: [Profile.builtin()], last: DEFAULT_PROFILE.clone() } }
+
+/// The profile registry shared by the application's windows.
+pub fn ProfileList.default_path() -> str needs { std.sys.Env } { std.path.join(data_dir(), "profiles.json") }
+
+/// Reads the list; a missing or damaged file gives the default profile alone, which is always listed.
+pub fn ProfileList.load(path: str) -> ProfileList needs { std.sys.Fs } {
+    let .Some(root) = read_document(path, .Profiles) else { return ProfileList.new() }
+    let list = ProfileList { profiles: [], last: DEFAULT_PROFILE.clone() }
+    for item in items_of(value_at(root, "profiles")) {
+        let .Some(id) = text_at(item, "id") else { continue }
+        if !valid_profile_id(id) || list.get(id).is_some() { continue }
+        let name = text_at(item, "name") ?? id.clone()
+        if std.text.trim(name).len() == 0 { name = id.clone() }
+        list.profiles.push(Profile { id: id.clone(), name })
+    }
+    if list.get(DEFAULT_PROFILE).is_none() {
+        let profiles: Vec<Profile> = [Profile.builtin()]
+        for profile in list.profiles { profiles.push(profile.clone()) }
+        list.profiles = profiles
+    }
+    if text_at(root, "last") is .Some(last) && list.get(last).is_some() { list.last = last.clone() }
+    list
+}
+
+/// Persists the profile identities and the last profile used.
+pub fn ProfileList.save(list: ProfileList, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let profiles: Vec<std.json.Value> = []
+    for profile in list.profiles {
+        profiles.push(object_value([member("id", text_value(profile.id)), member("name", text_value(profile.name))]))
+    }
+    let value = object_value([member("profiles", list_value(move profiles)), member("last", text_value(list.last))])
+    write_document(path, .Profiles, value)?
+}
+
+/// The profile with this stable id.
+pub fn ProfileList.get(list: ProfileList, id: str) -> Option<Profile> {
+    for profile in list.profiles {
+        if profile.id == id { return .Some(profile.clone()) }
+    }
+    .None
+}
+
+/// The profile a window opens with by default: the one used last.
+pub fn ProfileList.last_used(list: ProfileList) -> Profile { list.get(list.last) ?? Profile.builtin() }
+
+/// Remembers the profile a window was last used with.
+pub fn ProfileList.set_last(mut list: ProfileList, id: str) {
+    if list.get(id).is_some() { list.last = id.clone() }
+}
+
+/// Adds a profile with this name; its id comes from the name and is made unique. A blank name gives none.
+pub fn ProfileList.add(mut list: ProfileList, name: str) -> Option<Profile> {
+    let trimmed = std.text.trim(name)
+    if trimmed.len() == 0 { return .None }
+    // Every run of characters that are not ASCII letters or digits becomes one "-".
+    let base = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if is_ascii_letter(byte) || is_ascii_digit(byte) {
+            if gap && base.len() > 0 { base.push_byte(45u8) }
+            gap = false
+            base.push_byte(std.text.ascii_lower(byte))
+        } else {
+            gap = true
+        }
+    }
+    let stem = base.to_str() ?? ""
+    if stem.len() == 0 { stem = "profile" }
+    let id = stem.clone()
+    let number: u64 = 2
+    while list.get(id).is_some() {
+        id = "$stem-$number"
+        number += 1
+    }
+    let profile = Profile { id, name: trimmed.clone() }
+    list.profiles.push(profile.clone())
+    .Some(profile)
+}
+
+/// Renames a profile; a blank name changes nothing.
+pub fn ProfileList.rename(mut list: ProfileList, id: str, name: str) {
+    let trimmed = std.text.trim(name)
+    if trimmed.len() == 0 { return }
+    for profile in mut list.profiles {
+        if profile.id == id { profile.name = trimmed.clone() }
+    }
+}
+
+/// Removes a profile from the list; the default profile cannot be removed. Returns the removed profile,
+/// whose files the caller deletes.
+pub fn ProfileList.remove(mut list: ProfileList, id: str) -> Option<Profile> {
+    if id == DEFAULT_PROFILE { return .None }
+    let .Some(removed) = list.get(id) else { return .None }
+    let profiles: Vec<Profile> = []
+    for profile in list.profiles {
+        if profile.id != id { profiles.push(profile.clone()) }
+    }
+    list.profiles = profiles
+    if list.last == removed.id { list.last = DEFAULT_PROFILE.clone() }
+    .Some(removed)
+}
+
+/// Whether the byte is an ASCII letter.
+fn is_ascii_letter(byte: u8) -> bool { (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) }
+
+/// Whether the byte is an ASCII digit.
+fn is_ascii_digit(byte: u8) -> bool { byte >= 48u8 && byte <= 57u8 }
+
+/// Whether every byte is an ASCII letter, a digit or one of the bytes of `extra`.
+fn only_name_bytes(text: str, extra: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if is_ascii_letter(byte) || is_ascii_digit(byte) { continue }
+        let allowed = false
+        for at in 0..extra.len() {
+            if extra.byte(at) == byte { allowed = true }
+        }
+        if !allowed { return false }
+    }
+    true
+}
+
+/// An id becomes a folder name, so it holds no path separators or dots.
+pub fn valid_profile_id(id: str) -> bool { id.len() > 0 && only_name_bytes(id, "-_") }
+
+/// Deletes the files of a removed profile (never the default profile's, which share the data directory).
+pub fn delete_profile_files(profile: Profile) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if profile.is_default() || !valid_profile_id(profile.id) { return }
+    std.sys.Fs.remove_tree(profile.dir())?
+}

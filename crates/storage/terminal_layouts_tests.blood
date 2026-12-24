@@ -1,0 +1,90 @@
+namespace ws.storage
+
+/// One shell.
+fn pane(directory: str) -> SavedNode { .Pane { directory: directory.clone() } }
+
+/// A complete tree of splits `depth` levels deep, every pane in its own folder.
+fn tree(depth: u64, prefix: str) -> SavedNode {
+    if depth == 0 { return pane(prefix) }
+    SavedNode.split(depth % 2 == 0, tree(depth - 1, "${prefix}a"), tree(depth - 1, "${prefix}b"))
+}
+
+/// The folders of the panes, in reading order.
+fn folders_of(node: SavedNode, mut out: Vec<str>) {
+    match node {
+        .Pane { directory } => out.push(directory.clone())
+        .Split { first, second, .. } => {
+            folders_of(first.view(), mut out)
+            folders_of(second.view(), mut out)
+        }
+    }
+}
+
+/// The layout kept for a project, or an empty one.
+fn layout_of(layouts: TerminalLayouts, project: str) -> SavedLayout { layouts.get(project) ?? SavedLayout {} }
+
+test "a layout with splits survives a save and load, and an empty one forgets the project" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("terminal_layouts.json")?
+        let split = SavedNode.split(true, pane("/work/app"), SavedNode.split(false, pane("/work/app/web"), pane("/work/app/api")))
+        let layout = SavedLayout { tabs: [pane("/work/app"), split], active: 1 }
+        let layouts = TerminalLayouts.new()
+        let _cut = layouts.set("/work/app", layout.clone())
+        layouts.save(file)?
+        assert layout_of(TerminalLayouts.load(file), "/work/app") == layout
+        let _empty = layouts.set("/work/app", SavedLayout {})
+        assert layouts.projects.is_empty()
+    }
+}
+
+test "layouts are cut to their bounds and the shown tab stays shown" {
+    let layouts = TerminalLayouts.new()
+    let many: Vec<SavedNode> = []
+    for index in 0..MAX_TABS + 5 { many.push(pane("/p/$index")) }
+    let cut = layouts.set("/p", SavedLayout { tabs: move many, active: 99 })
+    let kept = layout_of(layouts, "/p")
+    assert kept.tabs.len() == MAX_TABS && kept.active == MAX_TABS - 1
+    assert cut == LayoutCut { merged_panes: 0, dropped_tabs: 5 }
+    assert tree(MAX_LAYOUT_DEPTH, "/f").panes() == 16
+    let budget = layouts.set("/q", SavedLayout { tabs: [tree(MAX_LAYOUT_DEPTH, "/f"), tree(MAX_LAYOUT_DEPTH, "/f"), pane("/last")], active: 2 })
+    let left = layout_of(layouts, "/q")
+    assert left.tabs.len() == 2 && left.tabs[1] == pane("/last") && left.active == 1
+    assert budget == LayoutCut { merged_panes: 0, dropped_tabs: 1 }
+}
+
+test "splits nested too deep are merged and the tab survives" {
+    let layouts = TerminalLayouts.new()
+    let deep = SavedNode.split(true, tree(MAX_LAYOUT_DEPTH + 1, "/d"), pane("/sibling"))
+    let cut = layouts.set("/p", SavedLayout { tabs: [pane("/one"), deep], active: 1 })
+    let layout = layout_of(layouts, "/p")
+    assert layout.tabs.len() == 2 && layout.active == 1
+    assert cut.merged_panes == 24 && cut.dropped_tabs == 0
+    assert layout.tabs[1].panes() == 9
+    let found: Vec<str> = []
+    folders_of(layout.tabs[1], mut found)
+    assert found.contains("/sibling") && found.contains("/daaaaa")
+    let at_bound = tree(MAX_LAYOUT_DEPTH, "/b")
+    assert layouts.set("/b", SavedLayout { tabs: [at_bound.clone()], active: 0 }).is_empty()
+    assert layout_of(layouts, "/b").tabs[0] == at_bound
+}
+
+test "damaged entries are ignored and deep ones are merged on load" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("terminal_layouts.json")?
+        let deep = r#"{"directory":"/x"}"#
+        for _level in 0..8u64 {
+            let wrapped = "{\"columns\":true,\"first\":$deep,\"second\":{\"directory\":\"/y\"}}"
+            deep = wrapped
+        }
+        std.sys.write_text(file, "{\"schema_version\":1,\"projects\":{\"/ok\":{\"active\":0,\"tabs\":[{\"directory\":\"/ok\"},{\"columns\":\"yes\"}]},\"/deep\":{\"tabs\":[$deep]},\"/empty\":{\"tabs\":[]}}}")?
+        let loaded = TerminalLayouts.load(file)
+        assert loaded.projects.len() == 2
+        assert layout_of(loaded, "/ok").tabs == [pane("/ok")]
+        let panes = layout_of(loaded, "/deep").tabs[0].panes()
+        assert panes > 1 && panes <= 16
+    }
+}

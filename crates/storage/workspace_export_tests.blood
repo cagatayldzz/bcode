@@ -1,0 +1,55 @@
+namespace ws.storage
+
+/// A workspace with one project under the home folder and one elsewhere.
+fn sample_workspace(home: str) -> ProjectList {
+    let app = Project.new(std.path.join(home, "code/app"))
+    app.name = .Some("App")
+    app.category = .Some("work")
+    app.favorite = true
+    app.favorite_branches = ["main"]
+    app.remote_url = .Some("https://octocat:ghp_secret@github.com/octo/app.git")
+    let elsewhere = Project.new("/srv/shared")
+    elsewhere.category = .Some("gone")
+    ProjectList { projects: [app, elsewhere], categories: [Category { id: "work", name: "Work", collapsed: true }], active: .Some(std.path.join(home, "code/app")) }
+}
+
+/// Why a workspace file is refused, or empty when it is read.
+fn workspace_refusal(text: str) -> str needs { std.sys.Fs } {
+    try {
+        let _imported = import_workspace(text, "/h")?
+        ""
+    } catch { Refused { message } => message.clone() }
+}
+
+test "an export has no home path, no token and no open project" {
+    let text = export_workspace(sample_workspace("/Users/someone"), "/Users/someone")
+    assert !text.contains("someone") && !text.contains("ghp_secret") && !text.contains("octocat:")
+    assert text.contains("~/code/app") && text.contains("https://github.com/octo/app.git")
+    assert !text.contains("active")
+}
+
+test "an import maps the home folder and reports missing folders" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let receiver = dir.join("home")?
+        std.sys.Fs.make_dir_all(std.path.join(receiver, "code/app"))?
+        let text = export_workspace(sample_workspace("/Users/someone"), "/Users/someone")
+        let empty = Imported { list: ProjectList.new(), missing: [] }
+        let imported = try { import_workspace(text, receiver)? } catch { Refused { .. } => empty }
+        assert imported.list.projects.len() == 2
+        assert imported.list.projects[0].path == std.path.join(receiver, "code/app")
+        assert imported.list.projects[0].category == .Some("work") && imported.list.projects[0].favorite
+        assert imported.list.categories[0].name == "Work"
+        assert imported.list.projects[1].category.is_none() && imported.list.active.is_none()
+        assert imported.missing == ["/srv/shared"]
+    }
+}
+
+test "files that are not workspaces or are from the future are refused" {
+    provide { std.sys.Host } {
+        assert workspace_refusal("not json").len() > 0
+        assert workspace_refusal("{}").contains("format version")
+        assert workspace_refusal(r#"{"format_version":99}"#).contains("newer")
+    }
+}

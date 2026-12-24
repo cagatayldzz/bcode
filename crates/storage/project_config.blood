@@ -1,0 +1,221 @@
+namespace ws.storage
+
+// The config folder of a project: settings, tasks, recommended extensions and agent instructions that the
+// team shares by committing them. Everything in it is data; nothing here runs by itself.
+
+/// The name of the folder inside a project: a dot and the product's name in lower case.
+pub fn config_folder() -> str {
+    let slug = ws.product.slug()
+    ".$slug"
+}
+
+/// The largest a file of the folder may be; a larger one is reported and left out.
+const MAX_CONFIG_BYTES: u64 = 262144
+
+/// The longest the agent instructions may be: they are handed to the agent as a command-line argument.
+const MAX_INSTRUCTIONS_BYTES: u64 = 32768
+
+/// The most tasks used.
+const MAX_TASKS: u64 = 100
+
+/// The longest task name, in characters.
+const MAX_NAME_CHARS: u64 = 64
+
+/// The longest task command, in characters.
+const MAX_COMMAND_CHARS: u64 = 2000
+
+/// The editor settings a project's `settings.json` gives; what it leaves out stays as the user set it.
+@derive(Copy, std.Eq)
+pub struct EditorOverrides {
+    tab_size: Option<u64>
+    hard_tabs: Option<bool>
+    line_endings: Option<LineEndings>
+    format_on_save: Option<bool>
+}
+
+/// No override.
+pub fn EditorOverrides.new() -> EditorOverrides { EditorOverrides { tab_size: .None, hard_tabs: .None, line_endings: .None, format_on_save: .None } }
+
+/// `stored` with the settings of the file on top.
+pub fn EditorOverrides.apply(overrides: EditorOverrides, stored: ProjectEditorSettings) -> ProjectEditorSettings {
+    ProjectEditorSettings {
+        tab_size: overrides.tab_size ?? stored.tab_size
+        hard_tabs: overrides.hard_tabs ?? stored.hard_tabs
+        line_endings: overrides.line_endings ?? stored.line_endings
+        format_on_save: overrides.format_on_save ?? stored.format_on_save
+    }
+}
+
+/// Whether the project defines no editor setting.
+pub fn EditorOverrides.is_empty(overrides: EditorOverrides) -> bool { overrides == EditorOverrides.new() }
+
+/// A command from `tasks.json`: a name to pick from the list and the shell command it runs.
+@derive(std.Eq)
+pub struct ConfigTask { name: str, command: str }
+
+/// What the config folder of a project says.
+pub struct ProjectConfig {
+    editor: EditorOverrides
+    tasks: Vec<ConfigTask> = []
+    /// The ids of the extensions the project recommends.
+    recommended_extensions: Vec<str> = []
+    /// What to tell an agent when its session starts in this project.
+    agent_instructions: Option<str> = .None
+    /// Why a file was not used, to show the user.
+    problems: Vec<str> = []
+}
+
+/// The text of an optional project file: none when it is not there, a refusal when it cannot be used.
+fn config_text(path: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    try {
+        let target = std.sys.Fs.resolve(path)?
+        let status = std.sys.Fs.stat(target)?
+        if !(status.kind is .File) { fail Refused { message: "it is not a regular file" } }
+        if status.len > MAX_CONFIG_BYTES { fail Refused { message: "it is too large" } }
+        .Some(std.sys.Fs.read_text(target)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .None } else { fail Refused { message: "it cannot be read" } }
+        std.Malformed { .. } => { fail Refused { message: "it is not UTF-8 text" } }
+        _ => ?
+    }
+}
+
+/// The object a project file holds: none when the file is missing or unusable, which is then noted.
+fn config_object(folder: str, file: str, mut problems: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        let .Some(text) = config_text(std.path.join(folder, file))? else { return .None }
+        let .Some(value) = parse_json(text) else { fail Refused { message: "it is not valid JSON" } }
+        if !value.is_object() { fail Refused { message: "it must hold a JSON object" } }
+        .Some(value.clone())
+    } catch {
+        Refused { message } => {
+            problems.push("$file: $message")
+            .None
+        }
+    }
+}
+
+/// Reads the folder of the project at `root`. A missing folder or file gives the defaults; a file that
+/// cannot be used is left out and named in `problems`, and the others still count.
+pub fn ProjectConfig.load(root: str) -> ProjectConfig needs { std.sys.Fs } {
+    let config = ProjectConfig { editor: EditorOverrides.new() }
+    let folder = std.path.join(root, config_folder())
+    if !is_dir(folder) { return config }
+    let problems: Vec<str> = []
+    if config_object(folder, "settings.json", mut problems) is .Some(object) { config.editor = parse_settings(object, mut problems) }
+    if config_object(folder, "tasks.json", mut problems) is .Some(object) { config.tasks = parse_tasks(object, mut problems) }
+    if config_object(folder, "extensions.json", mut problems) is .Some(object) { config.recommended_extensions = parse_recommendations(object, mut problems) }
+    try {
+        if config_text(std.path.join(folder, "agents.md"))? is .Some(written) {
+            let text = std.text.trim(written)
+            if text.len() > MAX_INSTRUCTIONS_BYTES {
+                problems.push("agents.md: longer than ${MAX_INSTRUCTIONS_BYTES / 1024} KB, so it is not used.")
+            } else if text.len() > 0 && !text.contains("\0") {
+                config.agent_instructions = .Some(text.clone())
+            }
+        }
+    } catch { Refused { message } => { problems.push("agents.md: $message") } }
+    config.problems = problems
+    config
+}
+
+/// The editor overrides of the file; an invalid entry is reported without discarding the valid ones.
+fn parse_settings(object: std.json.Value, mut problems: Vec<str>) -> EditorOverrides {
+    let editor = EditorOverrides.new()
+    if has_member(object, "tab_size") {
+        let size = number_at(object, "tab_size") ?? 0
+        if size >= 1 && size <= 16 { editor.tab_size = .Some(size) } else { problems.push("settings.json: tab_size must be a number from 1 to 16.") }
+    }
+    if has_member(object, "hard_tabs") {
+        editor.hard_tabs = value_at(object, "hard_tabs").as_bool()
+        if editor.hard_tabs.is_none() { problems.push("settings.json: hard_tabs must be true or false.") }
+    }
+    if has_member(object, "line_endings") {
+        editor.line_endings = LineEndings.from_name(text_at(object, "line_endings") ?? "")
+        if editor.line_endings.is_none() { problems.push("settings.json: line_endings must be \"preserve\", \"lf\" or \"crlf\".") }
+    }
+    if has_member(object, "format_on_save") {
+        editor.format_on_save = value_at(object, "format_on_save").as_bool()
+        if editor.format_on_save.is_none() { problems.push("settings.json: format_on_save must be true or false.") }
+    }
+    editor
+}
+
+/// The number of characters of a text, and whether one of them is a control character.
+fn has_control_character(text: str) -> bool {
+    for character in text.chars() {
+        if character < 32u32 || (character >= 127u32 && character < 160u32) { return true }
+    }
+    false
+}
+
+/// The number of characters of a text.
+fn character_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _character in text.chars() { count += 1 }
+    count
+}
+
+/// The tasks of the file, validated before they reach the task picker.
+fn parse_tasks(object: std.json.Value, mut problems: Vec<str>) -> Vec<ConfigTask> {
+    let tasks: Vec<ConfigTask> = []
+    if !has_member(object, "tasks") { return tasks }
+    let listed = value_at(object, "tasks")
+    if !listed.is_array() {
+        problems.push("tasks.json: \"tasks\" must be a list.")
+        return tasks
+    }
+    let items = items_of(listed)
+    for index in 0..items.len() {
+        if tasks.len() >= MAX_TASKS {
+            problems.push("tasks.json: only the first $MAX_TASKS tasks are used.")
+            break
+        }
+        let name = std.text.trim(text_at(items[index], "name") ?? "")
+        let command = std.text.trim(text_at(items[index], "command") ?? "")
+        let name_ok = name.len() > 0 && character_count(name) <= MAX_NAME_CHARS && !name.starts_with("-") && !has_control_character(name)
+        let command_ok = command.len() > 0 && character_count(command) <= MAX_COMMAND_CHARS && !command.contains("\n") && !command.contains("\r") && !command.contains("\0")
+        let used = false
+        for task in tasks {
+            if task.name == name { used = true }
+        }
+        if !name_ok || !command_ok {
+            problems.push("tasks.json: task ${index + 1} needs a short name and a one-line command.")
+        } else if used {
+            problems.push("tasks.json: the name \"$name\" is used twice; the first one counts.")
+        } else {
+            tasks.push(ConfigTask { name: name.clone(), command: command.clone() })
+        }
+    }
+    tasks
+}
+
+/// Whether the text is a usable extension id.
+fn is_extension_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        if !((byte >= 97u8 && byte <= 122u8) || is_ascii_digit(byte) || byte == 45u8) { return false }
+    }
+    true
+}
+
+/// The extension recommendations of the file.
+fn parse_recommendations(object: std.json.Value, mut problems: Vec<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    if !has_member(object, "recommendations") { return ids }
+    let listed = value_at(object, "recommendations")
+    if !listed.is_array() {
+        problems.push("extensions.json: \"recommendations\" must be a list of extension ids.")
+        return ids
+    }
+    for item in items_of(listed) {
+        let id = item.as_str() ?? ""
+        if !is_extension_id(id) {
+            problems.push("extensions.json: an extension id is lowercase letters, digits and dashes.")
+        } else if !ids.contains(id) {
+            ids.push(id.clone())
+        }
+    }
+    ids
+}

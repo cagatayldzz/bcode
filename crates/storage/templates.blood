@@ -1,0 +1,122 @@
+namespace ws.storage
+
+// Project templates: folders the user marked, copied into a new folder to start a project. A copy leaves
+// out what belongs to one checkout or one machine.
+
+/// The most files a template may hold.
+pub const MAX_TEMPLATE_FILES: u64 = 5000
+
+/// The most bytes a template may hold.
+pub const MAX_TEMPLATE_BYTES: u64 = 209715200
+
+/// Folders that are never copied.
+const SKIPPED_FOLDERS: [str; 9] = [".git", "node_modules", "target", "build", "dist", ".venv", "venv", "DerivedData", "__pycache__"]
+
+/// One template.
+@derive(std.Eq)
+pub struct Template { name: str, folder: str }
+
+/// The templates the user saved.
+@derive(std.Eq)
+pub struct Templates { items: Vec<Template> = [] }
+
+/// No template.
+pub fn Templates.new() -> Templates { Templates { items: [] } }
+
+/// The file in the data directory.
+pub fn Templates.default_path() -> str needs { std.sys.Env } { std.path.join(data_dir(), "templates.json") }
+
+/// Reads the templates; a missing or damaged file gives none.
+pub fn Templates.load(path: str) -> Templates needs { std.sys.Fs } {
+    let templates = Templates.new()
+    let .Some(root) = read_json(path) else { return templates }
+    for item in items_of(value_at(root, "templates")) {
+        let .Some(name) = text_at(item, "name") else { continue }
+        let .Some(folder) = text_at(item, "folder") else { continue }
+        templates.items.push(Template { name: name.clone(), folder: folder.clone() })
+    }
+    templates
+}
+
+/// Persists the templates.
+pub fn Templates.save(templates: Templates, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<std.json.Value> = []
+    for item in templates.items { items.push(object_value([member("name", text_value(item.name)), member("folder", text_value(item.folder))])) }
+    write_json(path, object_value([member("templates", list_value(move items))]))?
+}
+
+/// Forgets a template; its folder stays.
+pub fn Templates.remove(mut templates: Templates, name: str) {
+    let items: Vec<Template> = []
+    for item in templates.items {
+        if item.name != name { items.push(item.clone()) }
+    }
+    templates.items = items
+}
+
+/// Saves a folder as a template; one of the same name is replaced.
+pub fn Templates.add(mut templates: Templates, name: str, folder: str) {
+    templates.remove(name)
+    templates.items.push(Template { name: name.clone(), folder: folder.clone() })
+}
+
+/// Whether a file holds settings or secrets of one machine. Example files (`.env.example`) are kept.
+fn is_machine_file(name: str) -> bool {
+    let example = name.ends_with(".example") || name.ends_with(".sample") || name.ends_with(".template")
+    name == ".DS_Store" || ((name == ".env" || name.starts_with(".env.")) && !example) || name.ends_with(".pem") || name.ends_with(".key")
+}
+
+/// The files to copy, relative to the template. Links are not followed or copied.
+fn template_files(template: str) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let folders: Vec<str> = [""]
+    let files: Vec<str> = []
+    let bytes: u64 = 0
+    let next: u64 = 0
+    while next < folders.len() {
+        let folder = folders[next].clone()
+        next += 1
+        try {
+            for entry in std.sys.Fs.list(std.path.join(template, folder))? {
+                let relative = std.path.join(folder, entry.name)
+                if entry.kind is .Dir {
+                    if !is_skipped_folder(entry.name) { folders.push(relative) }
+                } else if entry.kind is .File && !is_machine_file(entry.name) {
+                    bytes += std.sys.Fs.stat(std.path.join(template, relative))?.len
+                    files.push(relative)
+                }
+            }
+        } catch { std.sys.IoError { path, .. } => fail Refused { message: "Could not read the template: $path" } }
+        if files.len() > MAX_TEMPLATE_FILES || bytes > MAX_TEMPLATE_BYTES {
+            fail Refused { message: "This folder is too large to be a template (at most 5,000 files and 200 MB)." }
+        }
+    }
+    files.sort()
+    files
+}
+
+/// Whether a folder of this name is left out of a copy.
+fn is_skipped_folder(name: str) -> bool {
+    for skipped in SKIPPED_FOLDERS {
+        if name == skipped { return true }
+    }
+    false
+}
+
+/// Copies a template into `destination`, which must not exist or be empty, and returns how many files were
+/// written. Nothing is run and no file that exists is overwritten.
+pub fn create_from_template(template: str, destination: str) -> u64 needs { std.sys.Fs } fails { Refused } {
+    if !is_dir(template) { fail Refused { message: "The template's folder is gone." } }
+    if is_inside(destination, template) { fail Refused { message: "Choose a folder outside the template." } }
+    let occupied = try { std.sys.Fs.list(destination)?.len() > 0 } catch { std.sys.IoError { .. } => false }
+    if occupied { fail Refused { message: "Choose a new or empty folder." } }
+    let files = template_files(template)?
+    try {
+        std.sys.Fs.make_dir_all(destination)?
+        for file in files {
+            let target = std.path.join(destination, file)
+            std.sys.Fs.make_dir_all(parent_folder(target))?
+            let _bytes = std.sys.Fs.copy_file(std.path.join(template, file), target)?
+        }
+    } catch { std.sys.IoError { path, .. } => fail Refused { message: "Could not create the project: $path" } }
+    files.len()
+}

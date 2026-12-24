@@ -1,6 +1,7 @@
 // Narrow C entry points over Monocypher. Every buffer arrives as a pointer and its length, and a
 // length the algorithm cannot take is refused here, so the Blood side needs no unsafe code.
 
+#include <CommonCrypto/CommonDigest.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -51,4 +52,20 @@ int32_t ws_crypto_ed25519_verify(const uint8_t *public_key, size_t public_key_le
                                  const uint8_t *message, size_t message_len) {
     if (public_key_len != 32 || signature_len != 64) return -1;
     return crypto_ed25519_check(signature, public_key, message, message_len);
+}
+
+// SHA-256 through CommonCrypto. `out` is exactly the digest's length. Returns 0, or -1 for a wrong length.
+int32_t ws_crypto_sha256(const uint8_t *data, size_t data_len, uint8_t *out, size_t out_len) {
+    if (out_len != CC_SHA256_DIGEST_LENGTH) return -1;
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    // CommonCrypto counts in 32 bits, so longer data goes in pieces.
+    while (data_len > 0) {
+        CC_LONG step = data_len > (1u << 30) ? (1u << 30) : (CC_LONG)data_len;
+        CC_SHA256_Update(&context, data, step);
+        data += step;
+        data_len -= step;
+    }
+    CC_SHA256_Final(out, &context);
+    return 0;
 }

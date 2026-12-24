@@ -1,0 +1,19 @@
+{
+  "projects": [
+    "/work/app"
+  ],
+  "full_access": [],
+  "grants": [
+    {
+      "secret": "TOKEN",
+      "project": "/work/app",
+      "process": "shell"
+    },
+    {
+      "secret": "ANY",
+      "project": null,
+      "process": null
+    }
+  ],
+  "schema_version": 1
+}

@@ -1,0 +1,165 @@
+namespace ws.storage
+
+/// Writes text atomically, for the tests.
+fn put_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_atomic(path, std.bytes.of_str(text).view_of())? }
+
+/// The permission bits of a file.
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 511u16 }
+
+test "an atomic write replaces the file and leaves no temporary file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("a.txt")?
+        put_atomic(file, "first")?
+        put_atomic(file, "second")?
+        assert std.sys.Fs.read_text(file)? == "second"
+        assert std.sys.Fs.list(parent_folder(file))?.len() == 1
+    }
+}
+
+test "an atomic write leaves an existing temporary sibling untouched" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("data.txt")?
+        let sibling = dir.join("data.txt.tmp")?
+        let other = dir.join("other.txt")?
+        std.sys.write_text(other, "unrelated")?
+        std.sys.Fs.symlink(other, sibling)?
+        put_atomic(file, "saved")?
+        assert std.sys.Fs.read_text(file)? == "saved"
+        assert std.sys.Fs.read_link(sibling)? == other
+        assert std.sys.Fs.read_text(other)? == "unrelated"
+    }
+}
+
+test "an atomic write keeps the permissions and keeps a symbolic link a link" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("script.sh")?
+        let link = dir.join("link.sh")?
+        replace_file(file, std.bytes.of_str("old").view_of(), PRIVATE_FOLDER_MODE)?
+        std.sys.Fs.symlink(file, link)?
+        put_atomic(link, "new")?
+        assert mode_of(file)? == 448u16
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert std.sys.Fs.read_text(file)? == "new"
+    }
+}
+
+test "a JSON write keeps the previous file as a backup and a damaged one is set aside" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("data.json")?
+        write_json(file, object_value([member("n", number_value(1))]))?
+        write_json(file, object_value([member("n", number_value(2))]))?
+        assert number_at(read_json(file) ?? .Null, "n") == .Some(2u64)
+        assert number_at(read_json("$file.bak") ?? .Null, "n") == .Some(1u64)
+        std.sys.write_text(file, "{ broken")?
+        assert number_at(read_json(file) ?? .Null, "n") == .Some(1u64)
+        assert std.sys.Fs.read_text("$file.corrupt")? == "{ broken"
+    }
+}
+
+test "a corrupt project list without a backup loads empty" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("projects.json")?
+        std.sys.write_text(file, "not json")?
+        assert ProjectList.load(file).projects.is_empty()
+        assert std.sys.Fs.exists("$file.corrupt")?
+    }
+}
+
+test "a private write is owner-only and narrows an older copy" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("secret.json")?
+        let wide = dir.join("wide.json")?
+        write_private(file, std.bytes.of_str("one").view_of())?
+        assert mode_of(file)? == 384u16
+        write_new(wide, std.bytes.of_str("one").view_of())?
+        write_private(wide, std.bytes.of_str("two").view_of())?
+        assert std.sys.Fs.read_text(wide)? == "two"
+        assert mode_of(wide)? == 384u16
+        assert std.sys.Fs.list(parent_folder(file))?.len() == 2
+    }
+}
+
+test "a new file never goes through a symbolic link" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let existing = dir.join("existing")?
+        let to_file = dir.join("to-file")?
+        let dangling = dir.join("dangling")?
+        let missing = dir.join("missing")?
+        std.sys.write_text(existing, "keep")?
+        std.sys.Fs.symlink(existing, to_file)?
+        std.sys.Fs.symlink(missing, dangling)?
+        for link in [to_file, dangling.clone()] {
+            let refused = try {
+                write_new(link, std.bytes.of_str("planted").view_of())?
+                false
+            } catch { std.sys.IoError { .. } => true }
+            assert refused
+        }
+        // A private write through a dangling link is refused instead of creating the place it points at.
+        let refused = try {
+            write_private(dangling, std.bytes.of_str("secret").view_of())?
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert refused
+        assert std.sys.Fs.read_text(existing)? == "keep"
+        assert !std.sys.Fs.exists(missing)?
+    }
+}
+
+test "concurrent atomic writes leave one complete file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("data.txt")?
+        std.tasks.par_for(["a", "b", "c", "d", "e", "f", "g", "h"]) { letter =>
+            // A write that fails shows below: the file would be missing or a temporary file left behind.
+            try { put_atomic(file, std.text.repeat(letter, 65536))? } catch { std.sys.IoError { .. } => {} }
+        }
+        let contents = std.sys.Fs.read_text(file)?
+        assert contents.len() == 65536
+        assert contents == std.text.repeat(contents[0..1].clone(), 65536)
+        assert std.sys.Fs.list(parent_folder(file))?.len() == 1
+    }
+}
+
+test "a save against a replaced version is refused and a deleted file is recreated only while vacant" {
+    // The lock service of this package cannot be provided by its own tests (its layer needs a C service),
+    // so the check it runs under the lock is tested directly.
+    provide { std.sys.Host, ws.crypto.Native } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("file.txt")?
+        std.sys.write_text(file, "old")?
+        let original = FileVersion.read(file)?
+        std.sys.write_text(file, "one")?
+        assert !write_checked(file, std.bytes.of_str("local").view_of(), original)?
+        let newest = FileVersion.read(file)?
+        assert write_checked(file, std.bytes.of_str("local").view_of(), newest)?
+        assert std.sys.Fs.read_text(file)? == "local"
+        let before = FileVersion.read(file)?
+        std.sys.Fs.remove(file)?
+        assert !write_checked(file, std.bytes.of_str("edited").view_of(), before)?
+        let absent = FileVersion.read(file)?
+        assert absent.is_none()
+        std.sys.write_text(file, "replaced externally")?
+        assert !write_checked(file, std.bytes.of_str("edited").view_of(), absent)?
+        std.sys.Fs.remove(file)?
+        assert write_checked(file, std.bytes.of_str("edited").view_of(), absent)?
+        assert std.sys.Fs.read_text(file)? == "edited"
+        assert std.sys.Fs.list(parent_folder(file))?.len() == 1
+    }
+}

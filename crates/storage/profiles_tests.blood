@@ -1,0 +1,70 @@
+namespace ws.storage
+
+test "a missing file gives the default profile alone" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let list = ProfileList.load(dir.join("profiles.json")?)
+        assert list == ProfileList.new()
+        assert list.last_used() == Profile.builtin()
+    }
+}
+
+test "profiles round trip and keep the last used" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("profiles.json")?
+        let list = ProfileList.new()
+        let work = list.add("Work") ?? Profile.builtin()
+        list.set_last(work.id)
+        list.save(file)?
+        let loaded = ProfileList.load(file)
+        assert loaded == list && loaded.last_used() == work
+    }
+}
+
+test "ids are unique and safe as folder names" {
+    let list = ProfileList.new()
+    let first = list.add("My Work / Safebit") ?? Profile.builtin()
+    let second = list.add("My Work / Safebit") ?? Profile.builtin()
+    let symbols = list.add("***") ?? Profile.builtin()
+    assert first.id == "my-work-safebit" && second.id == "my-work-safebit-2" && symbols.id == "profile"
+    assert list.add("   ").is_none()
+}
+
+test "the default profile is always listed and cannot be removed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("profiles.json")?
+        std.sys.write_text(file, r#"{"profiles":[{"id":"work","name":"Work"},{"id":"../evil","name":"Evil"}],"last":"gone"}"#)?
+        let list = ProfileList.load(file)
+        assert list.profiles.len() == 2 && list.profiles[0].id == DEFAULT_PROFILE && list.profiles[1].id == "work"
+        assert list.last == DEFAULT_PROFILE
+        assert list.remove(DEFAULT_PROFILE).is_none()
+    }
+}
+
+test "renaming keeps the id and removing the last used falls back to the default" {
+    let list = ProfileList.new()
+    let work = list.add("Work") ?? Profile.builtin()
+    list.rename(work.id, "  Safebit ")
+    list.rename(work.id, "   ")
+    let renamed = list.get(work.id) ?? Profile.builtin()
+    assert renamed.name == "Safebit"
+    list.set_last(work.id)
+    assert list.remove(work.id).is_some()
+    assert list.last == DEFAULT_PROFILE
+}
+
+test "only the default profile uses the data directory itself" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set(ws.product.env_name("DATA_DIR"), "/data")
+        let other = Profile { id: "work", name: "Work" }
+        assert Profile.builtin().dir() == "/data"
+        assert other.dir() == "/data/profiles/work"
+        assert Profile.builtin().keychain_namespace().is_none()
+        assert other.keychain_namespace() == .Some("work")
+    }
+}

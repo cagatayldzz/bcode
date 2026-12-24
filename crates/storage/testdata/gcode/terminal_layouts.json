@@ -1,0 +1,19 @@
+{
+  "projects": {
+    "/work/app": {
+      "active": 0,
+      "tabs": [
+        {
+          "columns": true,
+          "first": {
+            "directory": "/work/app"
+          },
+          "second": {
+            "directory": "/work/app/web"
+          }
+        }
+      ]
+    }
+  },
+  "schema_version": 1
+}

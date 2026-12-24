@@ -1,0 +1,55 @@
+namespace ws.storage
+
+test "a launch that never finished makes the next one safe, and finishing clears it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = dir.join("data")?
+        let first = begin_launch_in(data, false, false)
+        assert !first.safe && first.failures == 0 && !first.forced
+        let second = begin_launch_in(data, false, false)
+        assert second.safe && second.failures == 1 && !second.forced
+        assert begin_launch_in(data, false, false).failures == 2
+        finish_launch_in(data, false)
+        assert !begin_launch_in(data, false, false).safe
+        finish_launch_in(data, false)
+        let forced = begin_launch_in(data, false, true)
+        assert forced.safe && forced.forced && forced.failures == 0
+        std.sys.write_text(marker_path(data, false), "garbage")?
+        assert begin_launch_in(data, false, false).safe
+    }
+}
+
+test "development and installed builds use separate markers" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = dir.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.write_text(marker_path(data, false), "1")?
+        assert !begin_launch_in(data, true, false).safe
+        finish_launch_in(data, true)
+        assert std.sys.Fs.read_text(marker_path(data, false))? == "1"
+    }
+}
+
+test "one process begins once and only the first window takes the safe start" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = dir.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.write_text(marker_path(data, false), "1")?
+        provide { std.sys.Env.Test, ws.storage.Launch.Guard(false) } {
+            std.sys.Env.TestControl.set(ws.product.env_name("DATA_DIR"), data)
+            let outcome = ws.storage.Launch.begin()
+            assert outcome.safe && outcome.failures == 1
+            assert ws.storage.Launch.begin() == outcome
+            assert ws.storage.Launch.safe_start_pending()
+            assert ws.storage.Launch.take_safe_start() == .Some(outcome)
+            assert ws.storage.Launch.take_safe_start().is_none()
+            ws.storage.Launch.finish()
+            assert !std.sys.Fs.exists(ws.storage.Launch.marker())?
+        }
+    }
+}

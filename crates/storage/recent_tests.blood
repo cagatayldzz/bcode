@@ -1,0 +1,58 @@
+namespace ws.storage
+
+test "the newest entry comes first, once per profile, and the list is bounded" {
+    let list = RecentList.new()
+    list.touch_file("default", "/work/a.rs")
+    list.touch_file("default", "/work/b.rs")
+    list.touch_file("default", "/work/a.rs")
+    assert list.files.len() == 2 && list.files[0].path == "/work/a.rs" && list.files[1].path == "/work/b.rs"
+    list.touch_project("default", "/work/a")
+    list.touch_project("work", "/work/a")
+    assert list.projects.len() == 2 && list.projects[0].profile == "work"
+    for number in 0..50u64 { list.touch_file("default", "/work/$number.rs") }
+    assert list.files.len() == 20 && list.files[0].path == "/work/49.rs"
+}
+
+test "forgetting a project or a profile forgets its entries and nothing else" {
+    let list = RecentList.new()
+    list.touch_project("default", "/work/a")
+    list.touch_project("default", "/work/b")
+    list.touch_file("default", "/work/a/src/main.rs")
+    list.touch_file("default", "/work/b/src/main.rs")
+    list.forget_project("default", "/work/a")
+    assert list.projects.len() == 1 && list.files.len() == 1 && list.files[0].path == "/work/b/src/main.rs"
+    list.forget_profile("default")
+    assert list.projects.is_empty() && list.files.is_empty()
+}
+
+test "the list survives a save and load" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("recent.json")?
+        let list = RecentList.new()
+        list.touch_project("default", "/work/a")
+        list.touch_file("work", "/work/a/x.rs")
+        list.save(file)?
+        assert RecentList.load(file) == list
+    }
+}
+
+test "a menu shares its places between projects and files" {
+    let list = RecentList.new()
+    for number in 0..9u64 {
+        list.touch_file("default", "/work/$number.rs")
+        list.touch_project("default", "/work/p$number")
+    }
+    let menu = list.menu_entries(10, 5)
+    assert menu.files.len() == 5 && menu.projects.len() == 5 && menu.files[0].path == "/work/8.rs"
+    let few = RecentList.new()
+    few.touch_project("default", "/work/a")
+    for number in 0..20u64 { few.touch_file("default", "/work/$number.rs") }
+    let mostly_files = few.menu_entries(10, 5)
+    assert mostly_files.files.len() == 9 && mostly_files.projects.len() == 1
+    let only = RecentList.new()
+    for number in 0..12u64 { only.touch_project("default", "/work/p$number") }
+    let mostly_projects = only.menu_entries(10, 5)
+    assert mostly_projects.files.len() == 0 && mostly_projects.projects.len() == 10
+}

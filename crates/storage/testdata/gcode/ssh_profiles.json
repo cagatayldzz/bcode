@@ -1,0 +1,12 @@
+{
+  "profiles": [
+    {
+      "name": "box",
+      "host": "example.org",
+      "user": null,
+      "port": 22,
+      "identity_file": null
+    }
+  ],
+  "schema_version": 1
+}

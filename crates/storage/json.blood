@@ -1,0 +1,195 @@
+namespace ws.storage
+
+/// One named value of an object, in the order it is written.
+pub struct Member { key: str, value: std.json.Value }
+
+/// A value of the wrong kind where a stored document needs another one.
+struct Mismatch {}
+
+/// A JSON text value.
+pub fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+/// A JSON text value, or `null` for none.
+pub fn optional_value(text: Option<str>) -> std.json.Value {
+    if text is .Some(value) { text_value(value) } else { .Null }
+}
+
+/// A JSON boolean.
+pub fn bool_value(value: bool) -> std.json.Value { .Bool { value } }
+
+/// A JSON whole number.
+pub fn number_value(value: u64) -> std.json.Value { .Number { value: std.json.Number { text: "$value" } } }
+
+/// A JSON number with a fraction. A whole value keeps its `.0`, as gCode writes it.
+pub fn float_value(value: f64) -> std.json.Value {
+    let text = std.json.encode(value)
+    if !text.contains(".") && !text.contains("e") { text.push(".0") }
+    .Number { value: std.json.Number { text } }
+}
+
+/// A JSON array.
+pub fn list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let entries: buf<std.json.Value> = std.buf.new()
+    for item in items { entries.push(item.clone()) }
+    .List { items: entries }
+}
+
+/// A JSON array of texts.
+pub fn strings_value(texts: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for text in texts { items.push(text_value(text)) }
+    list_value(move items)
+}
+
+/// One member of an object.
+pub fn member(key: str, value: std.json.Value) -> Member { Member { key: key.clone(), value: value.clone() } }
+
+/// A JSON object with the members in the given order.
+pub fn object_value(members: Vec<Member>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    for item in members {
+        keys.push(item.key.clone())
+        values.push(item.value.clone())
+    }
+    .Object { keys, values }
+}
+
+/// The members of an object, in order; anything else has none.
+pub fn members_of(value: std.json.Value) -> Vec<Member> {
+    let found: Vec<Member> = []
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { found.push(Member { key: keys[i].clone(), value: values[i].clone() }) }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// The entries of an array; anything else has none.
+pub fn items_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { found.push(items[i].clone()) }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// Whether the object has a member of this name.
+pub fn has_member(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+/// The member of an object, or `null` when it is not there.
+pub fn value_at(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+/// The text member of an object, when it is there and is a text.
+pub fn text_at(value: std.json.Value, key: str) -> Option<str> { value_at(value, key).as_str() }
+
+/// The boolean member of an object, or `fallback`.
+pub fn bool_at(value: std.json.Value, key: str, fallback: bool) -> bool { value_at(value, key).as_bool() ?? fallback }
+
+/// The whole number member of an object, when it is there and is one.
+pub fn number_at(value: std.json.Value, key: str) -> Option<u64> { value_at(value, key).as_u64() }
+
+/// The texts of an array; other entries are dropped, and anything else gives none.
+pub fn strings_of(value: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    for item in items_of(value) {
+        if item.as_str() is .Some(text) { found.push(text.clone()) }
+    }
+    found
+}
+
+/// The object with `key` set to `value`: replaced where it stands, or added at the end.
+pub fn with_member(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let members = members_of(object)
+    let found = false
+    for item in mut members {
+        if item.key == key {
+            item.value = value.clone()
+            found = true
+        }
+    }
+    if !found { members.push(member(key, value)) }
+    object_value(members)
+}
+
+/// Whether two values say the same; the order of the members of an object does not count.
+pub fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { .. } => {
+            if !b.is_object() { return false }
+            let mine = members_of(a)
+            if mine.len() != members_of(b).len() { return false }
+            for item in mine {
+                if !has_member(b, item.key) || !same_json(item.value, value_at(b, item.key)) { return false }
+            }
+            true
+        }
+        .List { .. } => {
+            if !b.is_array() { return false }
+            let mine = items_of(a)
+            let theirs = items_of(b)
+            if mine.len() != theirs.len() { return false }
+            for i in 0..mine.len() {
+                if !same_json(mine[i], theirs[i]) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+/// The text of a value as the documents are written: indented by two spaces.
+pub fn pretty_json(value: std.json.Value) -> str {
+    let compact = value.encode()
+    // The encoder's own output is always valid, so the fallback is never taken.
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact.clone() }
+}
+
+/// The value a text holds, or none when it is not JSON.
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// A text member for a typed record: the fallback when missing, a mismatch for any other kind.
+fn record_text(record: std.json.Value, key: str, fallback: str) -> str fails { Mismatch } {
+    if !has_member(record, key) { return fallback.clone() }
+    let .Some(text) = text_at(record, key) else { fail Mismatch {} }
+    text.clone()
+}
+
+/// A boolean member for a typed record.
+fn record_bool(record: std.json.Value, key: str, fallback: bool) -> bool fails { Mismatch } {
+    if !has_member(record, key) { return fallback }
+    let .Some(flag) = value_at(record, key).as_bool() else { fail Mismatch {} }
+    flag
+}
+
+/// A whole number member for a typed record.
+fn record_number(record: std.json.Value, key: str, fallback: u64) -> u64 fails { Mismatch } {
+    if !has_member(record, key) { return fallback }
+    let .Some(number) = number_at(record, key) else { fail Mismatch {} }
+    number
+}
+
+/// The entries of an array member for a typed record; missing gives none.
+fn record_list(record: std.json.Value, key: str) -> Vec<std.json.Value> fails { Mismatch } {
+    if !has_member(record, key) { return [] }
+    let value = value_at(record, key)
+    if !value.is_array() { fail Mismatch {} }
+    items_of(value)
+}
+
+/// The members of an object member for a typed record; missing gives none.
+fn record_members(record: std.json.Value, key: str) -> Vec<Member> fails { Mismatch } {
+    if !has_member(record, key) { return [] }
+    let value = value_at(record, key)
+    if !value.is_object() { fail Mismatch {} }
+    members_of(value)
+}

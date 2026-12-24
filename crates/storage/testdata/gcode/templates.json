@@ -1,0 +1,8 @@
+{
+  "templates": [
+    {
+      "name": "web",
+      "folder": "/work/templates/web"
+    }
+  ]
+}

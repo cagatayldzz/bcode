@@ -1,0 +1,137 @@
+namespace ws.storage
+
+// The keys the user changed (`keybindings.json`), and the rules that make a key text usable.
+
+/// The modifiers a key text can start with, as the keymap spells them.
+const MODIFIERS: [str; 6] = ["cmd", "ctrl", "alt", "shift", "fn", "secondary"]
+
+/// One command whose keys the user set. Empty `keys` means the command has no key.
+@derive(std.Eq)
+pub struct Override {
+    /// The action's name, as the keymap knows it.
+    action: str
+    keys: str
+}
+
+/// One key of the keymap: the command, its keys and where it applies (none is everywhere).
+@derive(std.Eq)
+pub struct KeyEntry { action: str, keys: str, context: Option<str> }
+
+/// The user's changes, in the order they were made.
+@derive(std.Eq)
+pub struct KeyOverrides { entries: Vec<Override> = [] }
+
+/// No change.
+pub fn KeyOverrides.new() -> KeyOverrides { KeyOverrides { entries: [] } }
+
+/// The file shared by every profile.
+pub fn KeyOverrides.default_path() -> str needs { std.sys.Env } { std.path.join(data_dir(), "keybindings.json") }
+
+/// Reads the changes; a missing or damaged file gives none, and an entry with keys that cannot be used is
+/// skipped.
+pub fn KeyOverrides.load(path: str) -> KeyOverrides needs { std.sys.Fs } {
+    let changes = KeyOverrides.new()
+    let .Some(root) = read_document(path, .Keybindings) else { return changes }
+    for item in items_of(value_at(root, "bindings")) {
+        let .Some(action) = text_at(item, "action") else { continue }
+        let .Some(written) = text_at(item, "keys") else { continue }
+        if std.text.trim(written).len() == 0 {
+            changes.entries.push(Override { action: action.clone(), keys: "" })
+        } else {
+            try { changes.entries.push(Override { action: action.clone(), keys: normalize_keys(written)? }) } catch { Refused { .. } => {} }
+        }
+    }
+    changes
+}
+
+/// Persists the changes.
+pub fn KeyOverrides.save(changes: KeyOverrides, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bindings: Vec<std.json.Value> = []
+    for entry in changes.entries { bindings.push(object_value([member("action", text_value(entry.action)), member("keys", text_value(entry.keys))])) }
+    write_document(path, .Keybindings, object_value([member("bindings", list_value(move bindings))]))?
+}
+
+/// Takes a command back to its default keys.
+pub fn KeyOverrides.reset(mut changes: KeyOverrides, action: str) {
+    let entries: Vec<Override> = []
+    for entry in changes.entries {
+        if entry.action != action { entries.push(entry.clone()) }
+    }
+    changes.entries = entries
+}
+
+/// Sets the keys of a command, replacing an earlier change of it.
+pub fn KeyOverrides.set(mut changes: KeyOverrides, action: str, keys: str) {
+    changes.reset(action)
+    changes.entries.push(Override { action: action.clone(), keys: keys.clone() })
+}
+
+/// The change of a command, if there is one.
+pub fn KeyOverrides.get(changes: KeyOverrides, action: str) -> Option<Override> {
+    for entry in changes.entries {
+        if entry.action == action { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+/// Checks the form of a key text (`cmd-shift-k`, or chords like `cmd-k cmd-c`) and returns it in one
+/// spelling: lower case, one space between chords.
+pub fn normalize_keys(text: str) -> str fails { Refused } {
+    let chords: Vec<str> = []
+    for part in text.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+        if part.len() > 0 { chords.push(part.clone()) }
+    }
+    if chords.len() == 0 { fail Refused { message: "Enter keys, for example cmd-shift-k." } }
+    if chords.len() > 2 { fail Refused { message: "A shortcut has at most two keys pressed one after the other." } }
+    let spelled: Vec<str> = []
+    for chord in chords {
+        let rest = std.text.lower(chord)
+        let modifiers: Vec<str> = []
+        // Modifiers come first; whatever is left is the key itself, which may be a "-".
+        loop {
+            let found = ""
+            for modifier in MODIFIERS {
+                if found.len() == 0 && rest.starts_with("$modifier-") && rest.len() > modifier.len() + 1 { found = modifier.clone() }
+            }
+            if found.len() == 0 { break }
+            if modifiers.contains(found) { fail Refused { message: "\"$found\" appears twice in $chord." } }
+            let tail = rest[found.len() + 1..rest.len()].clone()
+            modifiers.push(found.clone())
+            rest = tail
+        }
+        let characters: u64 = 0
+        for _character in rest.chars() { characters += 1 }
+        if characters == 0 || (characters > 1 && !only_name_bytes(rest, "_")) { fail Refused { message: "\"$chord\" is not a key. Use a letter, a digit or a name like enter, escape or f5." } }
+        // A key press with no modifier would take the key away from typing.
+        if modifiers.len() == 0 && characters == 1 { fail Refused { message: "\"$chord\" needs cmd, ctrl or alt, or it would stop that key from typing." } }
+        if modifiers.len() == 0 {
+            spelled.push(rest.clone())
+        } else {
+            let joined = std.text.join(modifiers, "-")
+            spelled.push("$joined-$rest")
+        }
+    }
+    std.text.join(spelled, " ")
+}
+
+/// Whether two places can both have the keyboard at once: everywhere overlaps every place.
+fn contexts_overlap(a: Option<str>, b: Option<str>) -> bool {
+    let .Some(mine) = a else { return true }
+    let .Some(theirs) = b else { return true }
+    mine == theirs
+}
+
+/// The commands that already use these keys where `entry` applies. A key that starts another command's
+/// two-key shortcut counts too, because pressing it would wait for the second key instead of running.
+pub fn conflicts(entries: Vec<KeyEntry>, entry: KeyEntry) -> Vec<KeyEntry> {
+    let found: Vec<KeyEntry> = []
+    if entry.keys.len() == 0 { return found }
+    for other in entries {
+        if other.action == entry.action || other.keys.len() == 0 || !contexts_overlap(other.context, entry.context) { continue }
+        let mine_chord = entry.keys.contains(" ")
+        let their_chord = other.keys.contains(" ")
+        let clashes = entry.keys == other.keys || (!mine_chord && their_chord && other.keys.starts_with("${entry.keys} ")) || (mine_chord && !their_chord && entry.keys.starts_with("${other.keys} "))
+        if clashes { found.push(other.clone()) }
+    }
+    found
+}

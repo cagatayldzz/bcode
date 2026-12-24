@@ -1,0 +1,213 @@
+namespace ws.storage
+
+/// The mode a new public file asks for (`0666`), which the process umask then narrows.
+const PUBLIC_MODE: u32 = 438
+
+/// The mode of a file only its owner reads and writes (`0600`).
+pub const PRIVATE_MODE: u32 = 384
+
+/// The mode of a folder only its owner enters (`0700`).
+pub const PRIVATE_FOLDER_MODE: u32 = 448
+
+/// Where a path leads after following links, when something is there. A link that leads nowhere fails
+/// `NotFound`, so nothing is ever created at the place it points to.
+fn existing_target(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = try {
+        let _stat = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: failed } => {
+            if !(kind is .NotFound) { fail std.sys.IoError { kind, path: failed.clone() } }
+            false
+        }
+    }
+    if !there { return .None }
+    let target = std.sys.Fs.resolve(path)?
+    let _stat = std.sys.Fs.lstat(target)?
+    .Some(target)
+}
+
+/// A name for a temporary file beside `target`, on the same file system.
+fn temporary_beside(target: str) -> str needs { std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed(leaf_name(target))
+    let folder = parent_folder(target)
+    let name = ".tmp-${seed.0}-${seed.1}"
+    if folder.len() == 0 { name } else { std.path.join(folder, name) }
+}
+
+/// Writes a complete temporary file of the given mode and flushes it to the disk.
+fn stage(temporary: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), std.sys.OpenHow.CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move file)
+    errdefer remove_quiet(temporary)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.sync(file, std.os.SyncMode.Stable)?
+}
+
+/// Removes a file when that is possible; used to tidy up after a failure.
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Puts a staged file of the given mode in the place of `target`.
+fn replace_file(target: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temporary = temporary_beside(target)
+    stage(temporary, bytes, mode)?
+    errdefer remove_quiet(temporary)
+    std.sys.Fs.rename(temporary, target)?
+}
+
+/// Writes `bytes` to `path` so that a crash or a full disk never leaves half a file. A symbolic link is
+/// followed, so the link stays a link, and the permissions of an existing file are kept.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if existing_target(path)? is .Some(target) {
+        std.sys.Fs.write_durable(target, bytes, std.os.SyncMode.Stable)?
+    } else {
+        replace_file(path, bytes, PUBLIC_MODE)?
+    }
+}
+
+/// Like `write_atomic`, but the file is private to the user from the moment it exists, also when an
+/// earlier copy was readable by others.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = existing_target(path)? ?? path.clone()
+    replace_file(target, bytes, PRIVATE_MODE)?
+}
+
+/// Creates a new file atomically and refuses to replace a destination that already exists.
+pub fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    publish_new(path, bytes, PUBLIC_MODE)?
+}
+
+/// Publishes a complete new file of the given mode. A hard link never replaces what is already there.
+fn publish_new(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temporary = temporary_beside(path)
+    stage(temporary, bytes, mode)?
+    defer remove_quiet(temporary)
+    std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))?
+}
+
+/// The contents and resolved destination a file had when it was read.
+@derive(std.Eq)
+pub struct FileVersion {
+    target: str
+    /// SHA-256 of the contents.
+    digest: Vec<u8>
+}
+
+/// The version that corresponds to contents the caller already has.
+pub fn FileVersion.from_contents(path: str, bytes: [u8]) -> FileVersion needs { std.sys.Fs, ws.crypto.Native } {
+    let target = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    FileVersion { target, digest: ws.crypto.sha256(bytes) }
+}
+
+/// The same file identity with other contents.
+pub fn FileVersion.with_contents(version: FileVersion, bytes: [u8]) -> FileVersion needs { ws.crypto.Native } {
+    FileVersion { target: version.target.clone(), digest: ws.crypto.sha256(bytes) }
+}
+
+/// The current version of the file, or none when nothing is there.
+pub fn FileVersion.read(path: str) -> Option<FileVersion> needs { std.sys.Fs, ws.crypto.Native } fails { std.sys.IoError } {
+    let .Some(target) = existing_target(path)? else { return .None }
+    if !(std.sys.Fs.stat(target)?.kind is .File) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+    let bytes = std.sys.Fs.read(target)?
+    .Some(FileVersion { target, digest: ws.crypto.sha256(bytes.view_of()) })
+}
+
+/// Saves of editor files. The windows of different profiles may edit the same file, so the check of the
+/// disk version and the replacement happen under one lock.
+pub service ws.storage.Writes {
+    /// Writes `bytes` when the file still is the `expected` version (none: it still does not exist).
+    /// Returns false, leaving the disk alone, otherwise.
+    fn write_if_current(path: str, bytes: [u8], expected: Option<FileVersion>) -> bool fails { std.sys.IoError }
+}
+
+/// The lock of this process and the disk.
+pub layer ws.storage.Writes.Locked: ws.storage.Writes needs { std.sys.Fs, ws.crypto.Native } {
+    let writes: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn write_if_current(path: str, bytes: [u8], expected: Option<FileVersion>) -> bool fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(writes) { mut count =>
+            count += 1
+            write_checked(path, bytes, expected)?
+        }
+    }
+}
+
+/// The body of `write_if_current`: stages the replacement, rechecks the version, then publishes it.
+fn write_checked(path: str, bytes: [u8], expected: Option<FileVersion>) -> bool needs { std.sys.Fs, ws.crypto.Native } fails { std.sys.IoError } {
+    let .Some(wanted) = expected else {
+        return try {
+            write_new(path, bytes)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: failed } => {
+                if !(kind is .Exists) { fail std.sys.IoError { kind, path: failed.clone() } }
+                false
+            }
+        }
+    }
+    // A file that was removed meanwhile is not recreated.
+    let .Some(target) = existing_target(path)? else { return false }
+    let temporary = temporary_beside(target)
+    // The copy gives the staged file the permissions of the original before the text goes in.
+    let _copied = std.sys.Fs.copy_file(target, temporary)?
+    defer remove_quiet(temporary)
+    let file = std.sys.Fs.open(temporary, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.sync(file, std.os.SyncMode.Stable)?
+    let .Some(current) = FileVersion.read(path)? else { return false }
+    if current != wanted || current.target != target { return false }
+    std.sys.Fs.rename(temporary, target)?
+    true
+}
+
+/// Writes a JSON file atomically. The file it replaces stays beside it as `<name>.bak`, so a bad write can
+/// be recovered.
+pub fn write_json(path: str, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = parent_folder(path)
+    if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+    if is_file(path) {
+        // The backup is best effort: a failed copy must not stop the save.
+        let _copied: bool = try {
+            let source = std.sys.Fs.resolve(path)?
+            let _bytes = std.sys.Fs.copy_file(source, "$path.bak")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    let text = pretty_json(value)
+    write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+/// Reads a JSON file. A file that is not valid JSON is kept as `<name>.corrupt` and the last backup is
+/// read instead; a missing file gives none unless a previous read set a damaged copy aside.
+pub fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let corrupt = "$path.corrupt"
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        if parse_json(text) is .Some(value) {
+            .Some(value.clone())
+        } else {
+            let _moved: bool = try {
+                std.sys.Fs.rename(path, corrupt)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            read_json_backup(path)
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound && is_file(corrupt) { read_json_backup(path) } else { .None }
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Reads the last saved backup without moving it, so another interrupted recovery can retry.
+fn read_json_backup(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try { parse_json(std.sys.Fs.read_text("$path.bak")?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}

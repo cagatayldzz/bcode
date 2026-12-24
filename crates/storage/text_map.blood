@@ -1,0 +1,64 @@
+namespace ws.storage
+
+/// One name and its text.
+@derive(std.Eq)
+pub struct TextEntry { key: str, value: str }
+
+/// Texts by name, kept in the order of the names, which is the order they are written in.
+@derive(std.Eq)
+pub struct TextMap { entries: Vec<TextEntry> = [] }
+
+/// An empty map.
+pub fn TextMap.new() -> TextMap { TextMap { entries: [] } }
+
+/// The number of names.
+pub fn TextMap.len(map: TextMap) -> u64 { map.entries.len() }
+
+/// Whether there is no name.
+pub fn TextMap.is_empty(map: TextMap) -> bool { map.entries.len() == 0 }
+
+/// The text of a name.
+pub fn TextMap.get(map: TextMap, key: str) -> Option<str> {
+    for entry in map.entries {
+        if entry.key == key { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+/// Sets the text of a name.
+pub fn TextMap.set(mut map: TextMap, key: str, value: str) {
+    let entries: Vec<TextEntry> = []
+    let placed = false
+    for entry in map.entries {
+        if !placed && std.text.cmp(key, entry.key) is .Less {
+            entries.push(TextEntry { key: key.clone(), value: value.clone() })
+            placed = true
+        }
+        if entry.key == key {
+            entries.push(TextEntry { key: key.clone(), value: value.clone() })
+            placed = true
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    if !placed { entries.push(TextEntry { key: key.clone(), value: value.clone() }) }
+    map.entries = entries
+}
+
+/// Removes a name; returns whether it was there.
+pub fn TextMap.remove(mut map: TextMap, key: str) -> bool {
+    let before = map.entries.len()
+    let entries: Vec<TextEntry> = []
+    for entry in map.entries {
+        if entry.key != key { entries.push(entry.clone()) }
+    }
+    map.entries = entries
+    map.entries.len() != before
+}
+
+/// The map as a JSON object.
+pub fn TextMap.to_json(map: TextMap) -> std.json.Value {
+    let members: Vec<Member> = []
+    for entry in map.entries { members.push(member(entry.key, text_value(entry.value))) }
+    object_value(members)
+}

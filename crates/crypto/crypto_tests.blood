@@ -107,3 +107,11 @@ test "the signature of a gcode release verifies, and a changed list does not" {
         assert !verify_signature(key.view_of(), signature.view_of(), list.view_of())
     }
 }
+
+test "SHA-256 gives the published digest" {
+    provide { std.sys.Host, ws.crypto.Native } {
+        let digest = sha256(std.bytes.of_str("abc").view_of())
+        assert digest.len() == 32
+        assert digest[0] == 0xbau8 && digest[1] == 0x78u8 && digest[30] == 0x15u8 && digest[31] == 0xadu8
+    }
+}

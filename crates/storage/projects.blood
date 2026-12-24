@@ -1,0 +1,428 @@
+namespace ws.storage
+
+/// Whether saves keep a file's line endings or use an explicit convention.
+@derive(Copy, std.Eq)
+pub enum LineEndings { Preserve, Lf, Crlf }
+
+/// The persisted name of the policy.
+pub fn LineEndings.name(endings: LineEndings) -> str {
+    match endings {
+        .Preserve => "preserve"
+        .Lf => "lf"
+        .Crlf => "crlf"
+    }
+}
+
+/// The policy with this persisted name.
+pub fn LineEndings.from_name(name: str) -> Option<LineEndings> {
+    match name {
+        "preserve" => .Some(.Preserve)
+        "lf" => .Some(.Lf)
+        "crlf" => .Some(.Crlf)
+        _ => .None
+    }
+}
+
+/// Whether the saved file uses CRLF, given what the original used.
+pub fn LineEndings.crlf(endings: LineEndings, original: bool) -> bool {
+    match endings {
+        .Preserve => original
+        .Lf => false
+        .Crlf => true
+    }
+}
+
+/// The editor text with the policy applied, ready to be written.
+pub fn LineEndings.encode(endings: LineEndings, text: str) -> str {
+    if endings == .Preserve { return text.clone() }
+    let unix = text.replace("\r\n", "\n")
+    if endings == .Crlf { unix.replace("\n", "\r\n") } else { unix }
+}
+
+/// Per-project editor options, used when a file has no override of its own.
+@derive(Copy, std.Eq)
+pub struct ProjectEditorSettings { tab_size: u64, hard_tabs: bool, line_endings: LineEndings, format_on_save: bool }
+
+/// The options of a newly added project.
+pub fn ProjectEditorSettings.new() -> ProjectEditorSettings {
+    ProjectEditorSettings { tab_size: 2, hard_tabs: false, line_endings: .Preserve, format_on_save: false }
+}
+
+/// A saved command of a project, run from the card of a conversation.
+@derive(std.Eq)
+pub struct ProjectAction {
+    name: str = ""
+    /// The name of its icon; empty is the play mark.
+    icon: str = ""
+    /// One line or more for the shell, started in the project's folder.
+    command: str = ""
+    /// Its terminal opens in the panel at the right instead of the drawer under the conversation.
+    right: bool = false
+}
+
+/// A folder the user works in.
+@derive(std.Eq)
+pub struct Project {
+    path: str
+    /// The id of the category the project is in, if any.
+    category: Option<str> = .None
+    /// The name shown instead of the folder's name.
+    name: Option<str> = .None
+    /// The name of the icon shown instead of the first letter.
+    icon: Option<str> = .None
+    /// The color of the avatar, as `#rrggbb`.
+    color: Option<str> = .None
+    /// Starred by the user: listed first in the project menu.
+    favorite: bool = false
+    /// Added or opened by the user: it stays in the navigator.
+    listed: bool = false
+    /// Kept at the top of the navigator.
+    pinned: bool = false
+    /// Assistants switched off for this project, by id.
+    disabled_assistants: Vec<str> = []
+    /// Branches the user starred: listed first in the branch menu.
+    favorite_branches: Vec<str> = []
+    /// Commits the user bookmarked, by full id.
+    bookmarked_commits: Vec<str> = []
+    /// Where the repository was cloned from, as last seen: what "Clone Again" uses.
+    remote_url: Option<str> = .None
+    editor: ProjectEditorSettings
+    /// Commands the user saved for this project.
+    actions: Vec<ProjectAction> = []
+}
+
+/// An entry for a folder with the default settings.
+pub fn Project.new(path: str) -> Project { Project { path: path.clone(), editor: ProjectEditorSettings.new() } }
+
+/// The folder's name.
+pub fn Project.folder_name(project: Project) -> str {
+    let name = leaf_name(project.path)
+    if name.len() == 0 { project.path.clone() } else { name }
+}
+
+/// The name shown in the interface: the one the user chose, or the folder's.
+pub fn Project.display_name(project: Project) -> str {
+    if project.name is .Some(name) { name.clone() } else { project.folder_name() }
+}
+
+/// A group of projects in the rail.
+@derive(std.Eq)
+pub struct Category {
+    id: str
+    /// Empty for a category the user has not named.
+    name: str
+    /// Shown as one tile instead of its projects.
+    collapsed: bool
+}
+
+/// The projects in the sidebar and the one that was open last (`projects.json`).
+@derive(std.Eq)
+pub struct ProjectList { projects: Vec<Project> = [], categories: Vec<Category> = [], active: Option<str> = .None }
+
+/// An empty list.
+pub fn ProjectList.new() -> ProjectList { ProjectList { projects: [], categories: [], active: .None } }
+
+/// A text member that is left out when it is empty.
+fn filled_text(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(text) = text_at(value, key) else { return .None }
+    if text.len() == 0 { .None } else { .Some(text.clone()) }
+}
+
+/// The stored editor settings; any value of the wrong kind gives the defaults.
+fn editor_from(value: std.json.Value) -> ProjectEditorSettings {
+    if !value.is_object() { return ProjectEditorSettings.new() }
+    try {
+        let size = record_number(value, "tab_size", 2)?
+        let name = record_text(value, "line_endings", "preserve")?
+        let .Some(endings) = LineEndings.from_name(name) else { fail Mismatch {} }
+        ProjectEditorSettings {
+            tab_size: std.num.clamp<u64>(size, 1, 8)
+            hard_tabs: record_bool(value, "hard_tabs", false)?
+            line_endings: endings
+            format_on_save: record_bool(value, "format_on_save", false)?
+        }
+    } catch { Mismatch { .. } => ProjectEditorSettings.new() }
+}
+
+/// The stored actions; one entry of the wrong kind drops them all.
+fn actions_from(value: std.json.Value) -> Vec<ProjectAction> {
+    try {
+        let actions: Vec<ProjectAction> = []
+        for item in items_of(value) {
+            if !item.is_object() { fail Mismatch {} }
+            actions.push(ProjectAction {
+                name: record_text(item, "name", "")?
+                icon: record_text(item, "icon", "")?
+                command: record_text(item, "command", "")?
+                right: record_bool(item, "right", false)?
+            })
+        }
+        actions
+    } catch { Mismatch { .. } => [] }
+}
+
+/// Reads the list; a missing or damaged file gives an empty list.
+pub fn ProjectList.load(path: str) -> ProjectList needs { std.sys.Fs } {
+    let list = ProjectList.new()
+    let .Some(root) = read_document(path, .Projects) else { return list }
+    for item in items_of(value_at(root, "categories")) {
+        if !item.is_object() { continue }
+        let name = text_at(item, "name") ?? ""
+        let id = text_at(item, "id") ?? name.clone()
+        if !has_member(item, "id") && name.len() == 0 { continue }
+        if !list.has_category(id) { list.categories.push(Category { id: id.clone(), name: name.clone(), collapsed: bool_at(item, "collapsed", false) }) }
+    }
+    for item in items_of(value_at(root, "projects")) {
+        let .Some(folder) = text_at(item, "path") else { continue }
+        // A project never points at a category that does not exist.
+        let category = text_at(item, "category")
+        if category is .Some(id) && !list.has_category(id) { category = .None }
+        list.projects.push(Project {
+            path: folder.clone()
+            category
+            name: filled_text(item, "name")
+            icon: text_at(item, "icon")
+            color: text_at(item, "color")
+            favorite: bool_at(item, "favorite", false)
+            listed: bool_at(item, "listed", false)
+            pinned: bool_at(item, "pinned", false)
+            disabled_assistants: strings_of(value_at(item, "disabled_assistants"))
+            favorite_branches: strings_of(value_at(item, "favorite_branches"))
+            bookmarked_commits: strings_of(value_at(item, "bookmarked_commits"))
+            remote_url: filled_text(item, "remote_url")
+            editor: editor_from(value_at(item, "editor"))
+            actions: actions_from(value_at(item, "actions"))
+        })
+    }
+    list.active = text_at(root, "active")
+    list
+}
+
+/// Persists the project entries, categories and active selection.
+pub fn ProjectList.save(list: ProjectList, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let projects: Vec<std.json.Value> = []
+    for project in list.projects {
+        let editor = object_value([
+            member("tab_size", number_value(project.editor.tab_size))
+            member("hard_tabs", bool_value(project.editor.hard_tabs))
+            member("line_endings", text_value(project.editor.line_endings.name()))
+            member("format_on_save", bool_value(project.editor.format_on_save))])
+        let actions: Vec<std.json.Value> = []
+        for action in project.actions {
+            actions.push(object_value([
+                member("name", text_value(action.name))
+                member("icon", text_value(action.icon))
+                member("command", text_value(action.command))
+                member("right", bool_value(action.right))]))
+        }
+        projects.push(object_value([
+            member("path", text_value(project.path))
+            member("category", optional_value(project.category))
+            member("name", optional_value(project.name))
+            member("icon", optional_value(project.icon))
+            member("color", optional_value(project.color))
+            member("favorite", bool_value(project.favorite))
+            member("listed", bool_value(project.listed))
+            member("pinned", bool_value(project.pinned))
+            member("disabled_assistants", strings_value(project.disabled_assistants))
+            member("favorite_branches", strings_value(project.favorite_branches))
+            member("bookmarked_commits", strings_value(project.bookmarked_commits))
+            member("remote_url", optional_value(project.remote_url))
+            member("editor", editor)
+            member("actions", list_value(move actions))]))
+    }
+    let value = object_value([
+        member("projects", list_value(move projects))
+        member("categories", categories_value(list.categories))
+        member("active", optional_value(list.active))])
+    write_document(path, .Projects, value)?
+}
+
+/// The categories as they are written.
+fn categories_value(categories: Vec<Category>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for category in categories {
+        items.push(object_value([
+            member("id", text_value(category.id))
+            member("name", text_value(category.name))
+            member("collapsed", bool_value(category.collapsed))]))
+    }
+    list_value(move items)
+}
+
+/// Whether a category with this id exists.
+pub fn ProjectList.has_category(list: ProjectList, id: str) -> bool {
+    for category in list.categories {
+        if category.id == id { return true }
+    }
+    false
+}
+
+/// The position of the project at `path`.
+pub fn ProjectList.position(list: ProjectList, path: str) -> Option<u64> {
+    for i in 0..list.projects.len() {
+        if list.projects[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// The open project's path, or empty.
+fn ProjectList.active_path(list: ProjectList) -> str {
+    if list.active is .Some(path) { path.clone() } else { "" }
+}
+
+/// Adds a folder (once) and makes it the active project.
+pub fn ProjectList.add(mut list: ProjectList, path: str) {
+    if list.position(path).is_none() { list.projects.push(Project.new(path)) }
+    list.active = .Some(path.clone())
+    let _changed = list.list_active()
+}
+
+/// Keeps the open project in the navigator from now on. Returns whether that changed anything.
+pub fn ProjectList.list_active(mut list: ProjectList) -> bool {
+    let active = list.active_path()
+    for project in mut list.projects {
+        if project.path == active && !project.listed {
+            project.listed = true
+            return true
+        }
+    }
+    false
+}
+
+/// Adds folders that are not listed yet, keeping the project that is open. With none open, the first one
+/// opens. Returns how many were added.
+pub fn ProjectList.add_all(mut list: ProjectList, paths: Vec<str>) -> u64 {
+    let before = list.projects.len()
+    for path in paths {
+        if list.position(path).is_none() {
+            let project = Project.new(path)
+            project.listed = true
+            list.projects.push(move project)
+        }
+    }
+    if list.active.is_none() && list.projects.len() > 0 { list.active = .Some(list.projects[0].path.clone()) }
+    list.projects.len() - before
+}
+
+/// The projects whose folder is certainly gone. A folder that cannot be read for another reason (no
+/// permission, a disk that is not mounted) is not counted.
+pub fn ProjectList.missing_paths(list: ProjectList) -> Vec<str> needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    for project in list.projects {
+        let gone = try {
+            let target = std.sys.Fs.resolve(project.path)?
+            let _stat = std.sys.Fs.stat(target)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+        if gone { missing.push(project.path.clone()) }
+    }
+    missing
+}
+
+/// Removes a project from the list; the folder stays on disk.
+pub fn ProjectList.remove(mut list: ProjectList, path: str) {
+    let projects: Vec<Project> = []
+    for project in list.projects {
+        if project.path != path { projects.push(project.clone()) }
+    }
+    list.projects = projects
+    if list.active.is_some() && list.active_path() == path {
+        list.active = if list.projects.len() > 0 { .Some(list.projects[0].path.clone()) } else { .None }
+    }
+}
+
+/// Points a project at its new folder after it was moved, keeping its look, category, favorite and place.
+/// Returns false when `from` is not listed or `to` already is.
+pub fn ProjectList.relocate(mut list: ProjectList, from: str, to: str) -> bool {
+    if list.position(to).is_some() { return false }
+    let .Some(at) = list.position(from) else { return false }
+    list.projects[at].path = to.clone()
+    if list.active.is_some() && list.active_path() == from { list.active = .Some(to.clone()) }
+    true
+}
+
+/// Remembers where a project's repository comes from. Returns whether the list needs saving.
+pub fn ProjectList.set_remote_url(mut list: ProjectList, path: str, url: str) -> bool {
+    let trimmed = std.text.trim(url)
+    if trimmed.len() == 0 { return false }
+    let .Some(at) = list.position(path) else { return false }
+    let same = if list.projects[at].remote_url is .Some(current) { current == trimmed } else { false }
+    if same { return false }
+    list.projects[at].remote_url = .Some(trimmed.clone())
+    true
+}
+
+/// Appends a newly starred project to the favorites in display order, or removes its star.
+pub fn ProjectList.set_favorite(mut list: ProjectList, path: str, favorite: bool) {
+    let .Some(index) = list.position(path) else { return }
+    if list.projects[index].favorite == favorite { return }
+    list.projects[index].favorite = favorite
+    if !favorite { return }
+    // Only the newly starred project moves, behind the last favorite; the others keep their order.
+    let last = index
+    for i in index..list.projects.len() {
+        if list.projects[i].favorite { last = i }
+    }
+    let projects: Vec<Project> = []
+    for i in 0..list.projects.len() {
+        if i != index { projects.push(list.projects[i].clone()) }
+        if i == last { projects.push(list.projects[index].clone()) }
+    }
+    list.projects = projects
+}
+
+/// The texts with `text` taken out and, when `keep` is set, added at the end.
+fn toggled(texts: Vec<str>, text: str, keep: bool) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in texts {
+        if item != text { result.push(item.clone()) }
+    }
+    if keep { result.push(text.clone()) }
+    result
+}
+
+/// Stars or unstars a branch of a project.
+pub fn ProjectList.set_favorite_branch(mut list: ProjectList, path: str, branch: str, favorite: bool) {
+    let .Some(at) = list.position(path) else { return }
+    let branches = toggled(list.projects[at].favorite_branches, branch, favorite)
+    list.projects[at].favorite_branches = branches
+}
+
+/// Bookmarks a commit of a project, or takes the bookmark away.
+pub fn ProjectList.set_bookmark(mut list: ProjectList, path: str, commit: str, bookmarked: bool) {
+    let .Some(at) = list.position(path) else { return }
+    let commits = toggled(list.projects[at].bookmarked_commits, commit, bookmarked)
+    list.projects[at].bookmarked_commits = commits
+}
+
+/// The bookmarked commits of a project, in the order they were bookmarked.
+pub fn ProjectList.bookmarks(list: ProjectList, path: str) -> Vec<str> {
+    let .Some(at) = list.position(path) else { return [] }
+    list.projects[at].bookmarked_commits.clone()
+}
+
+/// The starred branches of a project.
+pub fn ProjectList.favorite_branches(list: ProjectList, path: str) -> Vec<str> {
+    let .Some(at) = list.position(path) else { return [] }
+    list.projects[at].favorite_branches.clone()
+}
+
+/// The starred projects, in list order.
+pub fn ProjectList.favorites(list: ProjectList) -> Vec<Project> {
+    let found: Vec<Project> = []
+    for project in list.projects {
+        if project.favorite { found.push(project.clone()) }
+    }
+    found
+}
+
+/// Sets how a project looks in the rail. An empty name, icon or color goes back to the default.
+pub fn ProjectList.set_appearance(mut list: ProjectList, path: str, name: str, icon: Option<str>, color: Option<str>) {
+    let .Some(at) = list.position(path) else { return }
+    let trimmed = std.text.trim(name)
+    let folder = list.projects[at].folder_name()
+    list.projects[at].name = if trimmed.len() == 0 || trimmed == folder { .None } else { .Some(trimmed.clone()) }
+    list.projects[at].icon = icon.clone()
+    list.projects[at].color = color.clone()
+}

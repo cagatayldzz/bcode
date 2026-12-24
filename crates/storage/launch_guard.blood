@@ -1,0 +1,109 @@
+namespace ws.storage
+
+// A way back into an app that crashes while it starts. A marker file is written when a launch begins and
+// removed once the first window has been up for a moment. A marker that is still there at the next launch
+// means the previous one never finished, so that launch starts in safe mode.
+
+/// The marker file in the data directory; it holds how many launches in a row did not finish.
+const MARKER: str = "launching"
+
+/// Development builds share profile data with releases but track their own startup.
+const DEVELOPMENT_MARKER: str = "launching-dev"
+
+/// How a launch starts.
+@derive(Copy, std.Eq)
+pub struct LaunchOutcome {
+    /// Whether this launch starts in safe mode.
+    safe: bool
+    /// How many launches before this one started and never finished.
+    failures: u64
+    /// Whether safe mode was asked for rather than found out.
+    forced: bool
+}
+
+/// The marker file of a build in a data directory.
+pub fn marker_path(dir: str, development: bool) -> str {
+    if development { std.path.join(dir, DEVELOPMENT_MARKER) } else { std.path.join(dir, MARKER) }
+}
+
+/// Decides how the launch starts and leaves the marker behind. Writing is best effort: a folder that cannot
+/// be written costs the guard, never the launch.
+pub fn begin_launch_in(dir: str, development: bool, forced: bool) -> LaunchOutcome needs { std.sys.Fs } {
+    let marker = marker_path(dir, development)
+    // A marker that is there but cannot be understood counts as one failure.
+    let previous: u64 = try { std.num.parse_u64(std.text.trim(std.sys.Fs.read_text(marker)?))? } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { 0 } else { 1 }
+        std.Malformed { .. } => 1
+        std.Overflow { .. } => 1
+    }
+    let _written: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(marker, "${previous + 1}")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    LaunchOutcome { safe: forced || previous > 0, failures: previous, forced }
+}
+
+/// Marks the launch as finished, so the next one starts normally.
+pub fn finish_launch_in(dir: str, development: bool) needs { std.sys.Fs } { remove_quiet(marker_path(dir, development)) }
+
+/// Whether safe mode was asked for with the `--safe-mode` argument or the product's `SAFE_MODE` variable.
+fn safe_mode_asked() -> bool needs { std.sys.Env } {
+    let at: u64 = 0
+    loop {
+        let .Some(argument) = std.sys.Env.arg(at) else { break }
+        if argument == "--safe-mode" { return true }
+        at += 1
+    }
+    if ws.product.env_var("SAFE_MODE") is .Some(value) { value != "0" } else { false }
+}
+
+/// The launch of this process. Beginning twice does not count as a second launch.
+pub service ws.storage.Launch {
+    /// Begins the launch: safe mode is asked for, or chosen after a launch that did not finish.
+    fn begin() -> LaunchOutcome
+    /// Marks this launch as finished. Call it once a window has been up for a moment, and when the app quits.
+    fn finish()
+    /// The marker file the installer of an update watches to tell whether a new version starts.
+    fn marker() -> str
+    /// Whether a safe start is waiting for its window; it does not take the start.
+    fn safe_start_pending() -> bool
+    /// Takes the safe start: the first window that asks gets it, and later windows get none.
+    fn take_safe_start() -> Option<LaunchOutcome>
+}
+
+/// What the launch of this process has decided so far.
+struct LaunchState { begun: Option<LaunchOutcome>, pending: Option<LaunchOutcome> }
+
+/// The guard kept in the data directory. `development` marks a build that is not an installed release.
+pub layer ws.storage.Launch.Guard(move development: bool): ws.storage.Launch needs { std.sys.Fs, std.sys.Env } {
+    let state: std.sync.Shared<std.sync.Mutex<LaunchState>> =
+        std.sync.Shared.new_mutex<LaunchState>(LaunchState { begun: .None, pending: .None })
+
+    fn begin() -> LaunchOutcome {
+        let forced = safe_mode_asked()
+        let dir = data_dir()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.begun is .Some(outcome) {
+                outcome
+            } else {
+                let outcome = begin_launch_in(dir, development, forced)
+                s.begun = .Some(outcome)
+                if outcome.safe { s.pending = .Some(outcome) }
+                outcome
+            }
+        }
+    }
+    fn finish() { finish_launch_in(data_dir(), development) }
+    fn marker() -> str { marker_path(data_dir(), development) }
+    fn safe_start_pending() -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.pending.is_some() }
+    }
+    fn take_safe_start() -> Option<LaunchOutcome> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let taken = s.pending
+            s.pending = .None
+            taken
+        }
+    }
+}

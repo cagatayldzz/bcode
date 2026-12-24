@@ -1,0 +1,43 @@
+{
+  "projects": [
+    {
+      "path": "/work/app",
+      "category": "work",
+      "name": "App ç",
+      "icon": null,
+      "color": "#4d8dff",
+      "favorite": true,
+      "listed": true,
+      "pinned": false,
+      "disabled_assistants": [],
+      "favorite_branches": [
+        "main"
+      ],
+      "bookmarked_commits": [],
+      "remote_url": "https://github.com/octo/app.git",
+      "editor": {
+        "tab_size": 4,
+        "hard_tabs": false,
+        "line_endings": "preserve",
+        "format_on_save": false
+      },
+      "actions": [
+        {
+          "name": "Test",
+          "icon": "",
+          "command": "bun test",
+          "right": false
+        }
+      ]
+    }
+  ],
+  "categories": [
+    {
+      "id": "work",
+      "name": "Work",
+      "collapsed": false
+    }
+  ],
+  "active": "/work/app",
+  "schema_version": 1
+}

@@ -1,0 +1,44 @@
+namespace ws.storage
+
+/// What creating from a template says: the number of files, or why not.
+fn creation(template: str, destination: str) -> str needs { std.sys.Fs } {
+    try { "${create_from_template(template, destination)?}" } catch { Refused { message } => message.clone() }
+}
+
+test "a project is created without history, dependencies or secrets" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let template = dir.join("template")?
+        for file in ["src/main.rs", ".env", ".env.example", ".git/config", "node_modules/x/index.js", "server.key", ".gitignore"] {
+            let path = std.path.join(template, file)
+            std.sys.Fs.make_dir_all(parent_folder(path))?
+            std.sys.write_text(path, file)?
+        }
+        let destination = dir.join("new")?
+        assert creation(template, destination) == "3"
+        for kept in ["src/main.rs", ".env.example", ".gitignore"] { assert std.sys.Fs.exists(std.path.join(destination, kept))? }
+        for left in [".env", ".git", "server.key"] { assert !std.sys.Fs.exists(std.path.join(destination, left))? }
+        assert creation(template, destination).contains("empty")
+        assert creation(template, std.path.join(template, "inside")).contains("outside")
+        assert creation(dir.join("gone")?, dir.join("other")?).contains("gone")
+    }
+}
+
+test "templates survive a save and a name is used once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("templates.json")?
+        let templates = Templates.new()
+        templates.add("web", "/one")
+        templates.add("web", "/other")
+        templates.add("cli", "/one")
+        templates.save(file)?
+        let loaded = Templates.load(file)
+        assert loaded == templates && loaded.items.len() == 2
+        loaded.remove("cli")
+        assert loaded.items.len() == 1
+        assert Templates.load(dir.join("missing.json")?).items.is_empty()
+    }
+}

@@ -1,0 +1,78 @@
+namespace ws.storage
+
+/// How many notifications are kept; the oldest are dropped first.
+pub const KEPT_NOTIFICATIONS: u64 = 100
+
+/// The longest message kept, in characters: a failure can carry a whole command's output.
+pub const LONGEST_MESSAGE: u64 = 2000
+
+/// One notification.
+@derive(std.Eq)
+pub struct Notice {
+    /// When it was shown, in seconds since 1970.
+    time: u64
+    message: str
+}
+
+/// The kept notifications (`notifications.json`), newest first.
+@derive(std.Eq)
+pub struct NotificationHistory { notices: Vec<Notice> = [] }
+
+/// An empty history.
+pub fn NotificationHistory.new() -> NotificationHistory { NotificationHistory { notices: [] } }
+
+/// The file shared by every profile.
+pub fn NotificationHistory.default_path() -> str needs { std.sys.Env } { std.path.join(data_dir(), "notifications.json") }
+
+/// Reads the history; a missing or damaged file gives an empty one.
+pub fn NotificationHistory.load(path: str) -> NotificationHistory needs { std.sys.Fs } {
+    let history = NotificationHistory.new()
+    let .Some(root) = read_document(path, .Notifications) else { return history }
+    for item in items_of(value_at(root, "notices")) {
+        let .Some(time) = number_at(item, "time") else { continue }
+        let .Some(message) = text_at(item, "message") else { continue }
+        if history.notices.len() < KEPT_NOTIFICATIONS { history.notices.push(Notice { time, message: message.clone() }) }
+    }
+    history
+}
+
+/// Persists the history.
+pub fn NotificationHistory.save(history: NotificationHistory, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let notices: Vec<std.json.Value> = []
+    for notice in history.notices { notices.push(object_value([member("time", number_value(notice.time)), member("message", text_value(notice.message))])) }
+    write_document(path, .Notifications, object_value([member("notices", list_value(move notices))]))?
+}
+
+/// The first `count` characters of a text.
+fn first_characters(text: str, count: u64) -> str {
+    let characters: u64 = 0
+    for at in 0..text.len() {
+        if !text.is_char_boundary(at) { continue }
+        if characters == count { return text[0..at].clone() }
+        characters += 1
+    }
+    text.clone()
+}
+
+/// Adds a notification at the front and drops what no longer fits.
+pub fn NotificationHistory.push(mut history: NotificationHistory, time: u64, message: str) {
+    let notices: Vec<Notice> = [Notice { time, message: first_characters(message, LONGEST_MESSAGE) }]
+    for notice in history.notices {
+        if notices.len() < KEPT_NOTIFICATIONS { notices.push(notice.clone()) }
+    }
+    history.notices = notices
+}
+
+/// Removes the notification at this place; returns whether there was one.
+pub fn NotificationHistory.dismiss(mut history: NotificationHistory, index: u64) -> bool {
+    if index >= history.notices.len() { return false }
+    let notices: Vec<Notice> = []
+    for i in 0..history.notices.len() {
+        if i != index { notices.push(history.notices[i].clone()) }
+    }
+    history.notices = notices
+    true
+}
+
+/// Removes every notification.
+pub fn NotificationHistory.clear(mut history: NotificationHistory) { history.notices = [] }

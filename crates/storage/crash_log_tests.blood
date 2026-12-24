@@ -1,0 +1,34 @@
+namespace ws.storage
+
+test "a report names the time, thread, place and message" {
+    provide { std.sys.Env.Test } {
+        // 2026-11-26 08:47:38 UTC
+        let report = format_report(1795682858, "0.1.0", "main", "crates/app/app.blood:10:5", "cannot read the window", "0: frame")
+        for part in ["2026-11-26 08:47:38 UTC", "version:  0.1.0", "thread:   main", "location: crates/app/app.blood:10:5", "message:  cannot read the window", "0: frame"] {
+            assert report.contains(part)
+        }
+    }
+}
+
+test "a report shows neither the home folder nor a credential" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/Users/someone")
+        let token = std.text.concat("ghp_", "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3kL6")
+        let report = format_report(0, "0.1.0", "main", "/Users/someone/code/a.blood:1:1", "request failed with token $token", "")
+        assert !report.contains("/Users/someone") && report.contains("~/code/a.blood:1:1")
+        assert !report.contains(token) && report.contains("[REDACTED")
+    }
+}
+
+test "reports are written into the folder and only the newest stay" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let logs = dir.join("logs")?
+        let newest = ""
+        for index in 0..KEPT_REPORTS + 5 { newest = write_report(logs, "report $index", 1795769258 + index)? }
+        assert std.sys.Fs.list(logs)?.len() == KEPT_REPORTS
+        assert std.sys.Fs.read_text(newest)? == "report 24"
+        assert leaf_name(newest).starts_with("crash-") && newest.ends_with(".log")
+    }
+}

@@ -1,0 +1,53 @@
+namespace ws.storage
+
+/// A keymap entry.
+fn key_entry(action: str, keys: str, context: Option<str>) -> KeyEntry { KeyEntry { action: action.clone(), keys: keys.clone(), context: context.clone() } }
+
+/// The spelled keys, or "refused".
+fn spelled_keys(text: str) -> str {
+    try { normalize_keys(text)? } catch { Refused { .. } => "refused" }
+}
+
+test "key texts are checked and spelled one way" {
+    assert spelled_keys("  CMD-Shift-K ") == "cmd-shift-k"
+    assert spelled_keys("cmd-k   cmd-c") == "cmd-k cmd-c"
+    assert spelled_keys("cmd--") == "cmd--"
+    assert spelled_keys("f5") == "f5"
+    assert spelled_keys("shift-alt-up") == "shift-alt-up"
+    for bad in ["", "k", "cmd-cmd-k", "cmd-", "cmd-k cmd-c cmd-d", "cmd-sh!ft"] { assert spelled_keys(bad) == "refused" }
+}
+
+test "a key conflicts only where both commands can run" {
+    let keymap: Vec<KeyEntry> = [
+        key_entry("Save", "cmd-s", .None)
+        key_entry("Comment", "cmd-/", .Some("Editor"))
+        key_entry("Chord", "cmd-k cmd-c", .Some("Editor"))
+        key_entry("Clear", "cmd-k", .Some("Terminal"))]
+    assert conflicts(keymap, key_entry("Other", "cmd-/", .None)).len() == 1
+    assert conflicts(keymap, key_entry("Other", "cmd-/", .Some("Terminal"))).is_empty()
+    assert conflicts(keymap, key_entry("Save", "cmd-s", .None)).is_empty()
+    assert conflicts(keymap, key_entry("Other", "cmd-k", .Some("Editor")))[0].action == "Chord"
+    assert conflicts(keymap, key_entry("Other", "", .None)).is_empty()
+}
+
+test "key changes survive a save and unusable ones are skipped" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("keybindings.json")?
+        let changes = KeyOverrides.new()
+        changes.set("editor::Save", "cmd-alt-s")
+        changes.set("editor::Close", "")
+        changes.set("editor::Save", "cmd-shift-s")
+        changes.save(file)?
+        let loaded = KeyOverrides.load(file)
+        assert loaded.entries.len() == 2
+        assert loaded.get("editor::Save") == .Some(Override { action: "editor::Save", keys: "cmd-shift-s" })
+        assert loaded.get("editor::Close") == .Some(Override { action: "editor::Close", keys: "" })
+        std.sys.write_text(file, r#"{"schema_version":1,"bindings":[{"action":"a","keys":"zzz!"},{"action":"b","keys":"cmd-b"},{"keys":"cmd-c"}]}"#)?
+        let cleaned = KeyOverrides.load(file)
+        assert cleaned.entries.len() == 1 && cleaned.entries[0].action == "b"
+        cleaned.reset("b")
+        assert cleaned.entries.is_empty()
+    }
+}

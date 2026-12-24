@@ -1,0 +1,155 @@
+namespace ws.storage
+
+/// The paths of the projects, in list order.
+fn paths_of(projects: Vec<Project>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for project in projects { paths.push(project.path.clone()) }
+    paths
+}
+
+test "adding and removing keeps one entry per folder and a sensible active project" {
+    let list = ProjectList.new()
+    list.add("/work/a")
+    list.add("/work/b")
+    list.add("/work/a")
+    assert list.projects.len() == 2 && list.active == .Some("/work/a")
+    assert list.add_all(["/work/a", "/work/b", "/work/c"]) == 1
+    assert list.active == .Some("/work/a")
+    list.remove("/work/a")
+    assert list.active == .Some("/work/b")
+    let empty = ProjectList.new()
+    assert empty.add_all(["/work/b"]) == 1
+    assert empty.active == .Some("/work/b")
+}
+
+test "an added project stays listed and what its dialog keeps is saved" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("projects.json")?
+        let list = ProjectList.new()
+        list.add("/first")
+        assert list.add_all(["/second"]) == 1
+        list.add("/third")
+        for project in list.projects { assert project.listed }
+        list.projects[1].pinned = true
+        list.projects[1].disabled_assistants = ["other"]
+        list.save(file)?
+        assert ProjectList.load(file) == list
+        list.projects[0].listed = false
+        list.active = .Some("/first")
+        assert list.list_active()
+        assert !list.list_active()
+    }
+}
+
+test "the appearance of a project survives a save and goes back to the default" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("projects.json")?
+        let list = ProjectList.new()
+        list.add("/work/atlas")
+        assert list.projects[0].display_name() == "atlas"
+        list.set_appearance("/work/atlas", "  Maps  ", .Some("rocket"), .Some("#4d8dff"))
+        assert list.projects[0].display_name() == "Maps"
+        list.save(file)?
+        assert ProjectList.load(file) == list
+        list.set_appearance("/work/atlas", "atlas", .None, .None)
+        assert list.projects[0].name.is_none() && list.projects[0].icon.is_none() && list.projects[0].color.is_none()
+    }
+}
+
+test "older lists of plain paths still load with the defaults" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("projects.json")?
+        std.sys.write_text(file, r#"{"projects": ["/work/a", {"path": "/work/b"}], "active": "/work/b"}"#)?
+        let list = ProjectList.load(file)
+        assert list.projects.len() == 2 && list.categories.is_empty() && list.active == .Some("/work/b")
+        assert list.favorites().is_empty() && list.favorite_branches("/work/a").is_empty()
+        assert list.projects[0].editor == ProjectEditorSettings.new()
+        let custom = ProjectEditorSettings { tab_size: 4, hard_tabs: true, line_endings: .Crlf, format_on_save: true }
+        list.projects[1].editor = custom
+        list.projects[1].actions = [ProjectAction { name: "Test", icon: "flask-conical", command: "bun test", right: true }]
+        list.save(file)?
+        let reopened = ProjectList.load(file)
+        assert reopened == list
+    }
+}
+
+test "line endings are applied as chosen" {
+    assert LineEndings.Preserve.encode("a\r\nb\n") == "a\r\nb\n"
+    assert LineEndings.Lf.encode("a\r\nb\n") == "a\nb\n"
+    assert LineEndings.Crlf.encode("a\r\nb\n") == "a\r\nb\r\n"
+}
+
+test "only projects whose folder is gone are reported missing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let kept = dir.join("kept")?
+        let gone = dir.join("gone")?
+        std.sys.Fs.make_dir_all(kept)?
+        std.sys.Fs.make_dir_all(gone)?
+        let list = ProjectList.new()
+        assert list.add_all([kept.clone(), gone.clone()]) == 2
+        assert list.missing_paths().is_empty()
+        std.sys.Fs.remove_tree(gone)?
+        assert list.missing_paths() == [gone]
+    }
+}
+
+test "favorites append when starred and keep their order" {
+    let list = ProjectList.new()
+    for path in ["/work/a", "/work/b", "/work/c"] { list.add(path) }
+    assert list.favorites().is_empty()
+    list.set_favorite("/work/c", true)
+    list.set_favorite("/work/a", true)
+    list.set_favorite("/work/c", true)
+    list.set_favorite("/work/missing", true)
+    assert paths_of(list.favorites()) == ["/work/c", "/work/a"]
+    list.set_favorite("/work/c", false)
+    assert list.favorites().len() == 1
+    list.set_favorite("/work/c", true)
+    assert paths_of(list.favorites()) == ["/work/a", "/work/c"]
+}
+
+test "starred branches and bookmarks belong to their project" {
+    let list = ProjectList.new()
+    list.add("/work/a")
+    list.add("/work/b")
+    list.set_favorite_branch("/work/a", "develop", true)
+    list.set_favorite_branch("/work/a", "develop", true)
+    list.set_favorite_branch("/work/a", "feature/x", true)
+    list.set_favorite_branch("/work/b", "main", true)
+    list.set_favorite_branch("/work/missing", "main", true)
+    assert list.favorite_branches("/work/a") == ["develop", "feature/x"]
+    assert list.favorite_branches("/work/b") == ["main"]
+    list.set_bookmark("/work/a", "abc", true)
+    list.set_bookmark("/work/a", "def", true)
+    list.set_bookmark("/work/a", "abc", true)
+    assert list.bookmarks("/work/a") == ["def", "abc"]
+    list.set_bookmark("/work/a", "def", false)
+    assert list.bookmarks("/work/a") == ["abc"]
+    assert list.bookmarks("/work/b").is_empty()
+}
+
+test "relocating a project keeps its look and place, and remembers where it came from" {
+    let list = ProjectList.new()
+    list.add("/work/a")
+    list.add("/work/b")
+    list.set_appearance("/work/a", "Alpha", .Some("rocket"), .Some("#ff0000"))
+    list.set_favorite("/work/a", true)
+    list.active = .Some("/work/a")
+    assert list.set_remote_url("/work/a", "git@example.com:o/a.git")
+    assert !list.set_remote_url("/work/a", "git@example.com:o/a.git")
+    assert !list.set_remote_url("/work/a", "  ")
+    assert !list.set_remote_url("/work/none", "x")
+    assert list.relocate("/work/a", "/work/c")
+    assert list.projects[0].path == "/work/c" && list.projects[0].display_name() == "Alpha" && list.projects[0].favorite
+    assert list.projects[0].remote_url == .Some("git@example.com:o/a.git") && list.active == .Some("/work/c")
+    assert !list.relocate("/work/c", "/work/b")
+    assert !list.relocate("/work/missing", "/work/d")
+}

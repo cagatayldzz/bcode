@@ -5,6 +5,7 @@ pub extern service Native {
     fn argon2id(password: [u8], salt: [u8], memory_kib: u32, passes: u32, lanes: u32, mut out: [u8]) -> i32 = "ws_crypto_argon2id";
     fn xchacha20poly1305_open(key: [u8], nonce: [u8], ad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "ws_crypto_xchacha20poly1305_open";
     fn ed25519_verify(public_key: [u8], signature: [u8], message: [u8]) -> i32 = "ws_crypto_ed25519_verify";
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "ws_crypto_sha256";
 }
 
 /// The bytes of the authentication tag at the end of sealed data.
@@ -28,4 +29,13 @@ pub fn open_sealed(key: [u8], nonce: [u8], ad: [u8], sealed: [u8], mut plain: [u
 /// Whether `signature` is the Ed25519 signature of `message` under `public_key`.
 pub fn verify_signature(public_key: [u8], signature: [u8], message: [u8]) -> bool needs { ws.crypto.Native } {
     ws.crypto.Native.ed25519_verify(public_key, signature, message) == 0
+}
+
+/// The SHA-256 digest of `data` (CommonCrypto).
+pub fn sha256(data: [u8]) -> Vec<u8> needs { ws.crypto.Native } {
+    let digest: Vec<u8> = []
+    for _i in 0..32u64 { digest.push(0u8) }
+    // A digest buffer of the right length is the only thing the shim can refuse.
+    let _status = ws.crypto.Native.sha256(data, mut digest)
+    digest
 }

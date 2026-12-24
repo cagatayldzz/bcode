@@ -1,0 +1,370 @@
+namespace ws.storage
+
+/// A feature that is not part of the product yet: it is off until the user turns it on, and it may change
+/// or go away.
+@derive(Copy, std.Eq)
+pub enum Experiment { TerminalDragDock, InlineBlame, StickyScroll }
+
+/// Every experiment, in the order Settings lists them.
+pub const EXPERIMENTS: [Experiment; 3] = [Experiment.TerminalDragDock, Experiment.InlineBlame, Experiment.StickyScroll]
+
+/// The persisted name of the experiment.
+pub fn Experiment.id(experiment: Experiment) -> str {
+    match experiment {
+        .TerminalDragDock => "terminal_drag_dock"
+        .InlineBlame => "inline_blame"
+        .StickyScroll => "sticky_scroll"
+    }
+}
+
+/// The name Settings shows.
+pub fn Experiment.title(experiment: Experiment) -> str {
+    match experiment {
+        .TerminalDragDock => "Drag the terminal to a side"
+        .InlineBlame => "Inline blame"
+        .StickyScroll => "Sticky scroll"
+    }
+}
+
+/// What Settings says the experiment does.
+pub fn Experiment.description(experiment: Experiment) -> str {
+    match experiment {
+        .InlineBlame => "Writes who last changed the line with the cursor, and when, after its text."
+        .StickyScroll => "Keeps the lines that open the current function or block in sight above the text. Off for large files."
+        .TerminalDragDock => "Shows a grip at the top of the terminal panel. Drag it onto Full area, Below the editor or Right of the editor to move the panel. The Layout commands work without it."
+    }
+}
+
+/// Where the terminal panel shows.
+@derive(Copy, std.Eq)
+pub enum TerminalDock { Right, Bottom, Full }
+
+/// The persisted name of the side.
+fn TerminalDock.name(dock: TerminalDock) -> str {
+    match dock {
+        .Right => "right"
+        .Bottom => "bottom"
+        .Full => "full"
+    }
+}
+
+/// The side with this name; an unknown name is the default.
+fn TerminalDock.from_name(name: str) -> TerminalDock {
+    match name {
+        "bottom" => .Bottom
+        "full" => .Full
+        _ => .Right
+    }
+}
+
+/// Which colors the interface uses.
+@derive(Copy, std.Eq)
+pub enum ThemeChoice { System, Light, Dark }
+
+/// The persisted name of the theme choice.
+fn ThemeChoice.name(theme: ThemeChoice) -> str {
+    match theme {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+/// The theme choice with this name; an unknown name follows the system.
+fn ThemeChoice.from_name(name: str) -> ThemeChoice {
+    match name {
+        "light" => .Light
+        "dark" => .Dark
+        _ => .System
+    }
+}
+
+/// Which set of colors the appearances are painted with: GitHub's, neutral grays, or the product's own.
+@derive(Copy, std.Eq)
+pub enum PaletteChoice { GitHub, Carbon, Own }
+
+/// The persisted name of the palette.
+fn PaletteChoice.name(palette: PaletteChoice) -> str {
+    match palette {
+        .GitHub => "github"
+        .Carbon => "carbon"
+        .Own => "own"
+    }
+}
+
+/// The palette with this name; an unknown name is the default.
+fn PaletteChoice.from_name(name: str) -> PaletteChoice {
+    match name {
+        "carbon" => .Carbon
+        "own" => .Own
+        _ => .GitHub
+    }
+}
+
+/// Which fonts the interface and the code use: Geist (bundled), Inter (bundled), or what GitHub shows.
+@derive(Copy, std.Eq)
+pub enum FontChoice { Geist, Inter, GitHub }
+
+/// The persisted name of the font choice.
+fn FontChoice.name(font: FontChoice) -> str {
+    match font {
+        .Geist => "geist"
+        .Inter => "inter"
+        .GitHub => "github"
+    }
+}
+
+/// The font choice with this name; an unknown name is the default.
+fn FontChoice.from_name(name: str) -> FontChoice {
+    match name {
+        "inter" => .Inter
+        "github" => .GitHub
+        _ => .Geist
+    }
+}
+
+/// The family of the interface text.
+pub fn FontChoice.sans_family(font: FontChoice) -> str {
+    match font {
+        .Geist => "Geist"
+        .Inter => "Inter"
+        .GitHub => ".SystemUIFont"
+    }
+}
+
+/// The family of code and of the terminals.
+pub fn FontChoice.mono_family(font: FontChoice) -> str {
+    match font {
+        .Geist | .Inter => "Geist Mono"
+        .GitHub => "Menlo"
+    }
+}
+
+/// The range of the window's opacity, in percent. Lower than this the text stops being readable.
+pub const MIN_WINDOW_OPACITY: u64 = 40
+pub const MAX_WINDOW_OPACITY: u64 = 100
+
+/// The smallest and largest configurable font sizes, in pixels.
+pub const MIN_FONT_SIZE: u64 = 9
+pub const MAX_FONT_SIZE: u64 = 24
+
+/// The shortest and longest history a terminal can be set to keep, in lines.
+pub const MIN_TERMINAL_SCROLLBACK: u64 = 100
+pub const MAX_TERMINAL_SCROLLBACK: u64 = 100000
+
+/// The history a terminal keeps when the user has not chosen.
+pub const DEFAULT_TERMINAL_SCROLLBACK: u64 = 10000
+
+/// The size of code when the user has not chosen one.
+pub const DEFAULT_CODE_FONT_SIZE: u64 = 13
+
+/// The default font size of file and folder names in Explorer.
+pub const DEFAULT_EXPLORER_FONT_SIZE: u64 = 14
+
+/// The user's settings (`preferences.json`).
+@derive(std.Eq)
+pub struct Preferences {
+    theme: ThemeChoice = ThemeChoice.System
+    /// The colors of each appearance.
+    palette: PaletteChoice = PaletteChoice.GitHub
+    /// The fonts of the interface and of the code.
+    font: FontChoice = FontChoice.Geist
+    /// The family of code and terminals; empty follows the interface font.
+    code_font: str = ""
+    /// How solid the window is in the dark appearance, in percent.
+    window_opacity: u64 = 100
+    /// The folder new and cloned projects go into; none is the folder of the open project, else home.
+    projects_dir: Option<str> = .None
+    /// The size of the code in the editor and in changes, in pixels.
+    code_font_size: u64 = 13
+    /// The size of file and folder names in Explorer, in pixels.
+    explorer_font_size: u64 = 14
+    /// Write edited files to disk after a pause in typing.
+    auto_save: bool = false
+    /// Reuse a temporary tab when files are opened with a single click.
+    preview_editors: bool = true
+    /// Hide the overview of the file at the right edge of the editor.
+    hide_minimap: bool = false
+    /// The one-time setup of the device pane was completed.
+    devices_ready: bool = false
+    /// What the commit message generator follows besides its rules; none is the built-in text, empty none
+    /// at all.
+    commit_instructions: Option<str> = .None
+    /// Commit what a conversation changed to its own branch whenever a turn ends.
+    branch_after_turn: bool = true
+    /// Push that commit, open its pull request and merge it without asking.
+    merge_after_turn: bool = false
+    /// Ask GitHub for a newer release when the app starts.
+    check_updates: bool = true
+    /// The welcome dialog was shown once.
+    welcome_shown: bool = false
+    /// The language of the interface as a tag (`en`, `tr`); empty is English.
+    locale: str = ""
+    /// How many lines of history each new terminal keeps.
+    terminal_scrollback: u64 = 10000
+    /// Refuse a commit whose subject does not follow Conventional Commits.
+    conventional_commits: bool = false
+    /// The width the user gave the left column, in pixels; none is the built-in width.
+    sidebar_width: Option<u64> = .None
+    /// The projects whose language servers were approved before workspace trust existed.
+    language_projects: Vec<str> = []
+    /// Names of inherited variables that agent sessions may keep although they look like credentials.
+    agent_environment: Vec<str> = []
+    /// Language families whose server the user turned on.
+    enabled_language_servers: Vec<str> = []
+    /// Language families whose server was offered once.
+    offered_language_servers: Vec<str> = []
+    /// The program the user chose for a family's language server.
+    language_server_programs: TextMap
+    /// Have zsh and bash report where commands start and how they end.
+    shell_integration: bool = true
+    /// Announce a long terminal command that finished while the user was elsewhere.
+    command_finished_notice: bool = true
+    /// The palette commands the user starred, by their English title.
+    favorite_commands: Vec<str> = []
+    /// Colors changed on top of the built-in appearances.
+    theme_colors: TextMap
+    /// The sidebar was hidden.
+    sidebar_hidden: bool = false
+    /// Where the terminal panel was last shown.
+    terminal_dock: TerminalDock = TerminalDock.Right
+    /// The experiments the user turned on, in the order of `EXPERIMENTS`.
+    experiments: Vec<Experiment> = []
+    /// The choices about coding agents, their accounts and their automations.
+    agents: AgentPreferences
+}
+
+/// The initial settings, and the fallback values for incomplete files.
+pub fn Preferences.new() -> Preferences {
+    Preferences { language_server_programs: TextMap.new(), theme_colors: TextMap.new(), agents: AgentPreferences.new() }
+}
+
+/// Whether the user turned an experiment on.
+pub fn Preferences.experiment_enabled(preferences: Preferences, experiment: Experiment) -> bool {
+    for known in preferences.experiments {
+        if known == experiment { return true }
+    }
+    false
+}
+
+/// Turns an experiment on or off.
+pub fn Preferences.set_experiment(mut preferences: Preferences, experiment: Experiment, enabled: bool) {
+    let chosen: Vec<Experiment> = []
+    for known in EXPERIMENTS {
+        let on = if known == experiment { enabled } else { preferences.experiment_enabled(known) }
+        if on { chosen.push(known) }
+    }
+    preferences.experiments = chosen
+}
+
+/// Whether two sets of settings look the same. The appearance is shared by every profile.
+pub fn Preferences.same_appearance(preferences: Preferences, other: Preferences) -> bool {
+    preferences.theme == other.theme && preferences.palette == other.palette && preferences.theme_colors == other.theme_colors && preferences.window_opacity == other.window_opacity && preferences.font == other.font && preferences.code_font == other.code_font && preferences.code_font_size == other.code_font_size && preferences.explorer_font_size == other.explorer_font_size
+}
+
+/// Takes over everything the Appearance settings hold from `other`, leaving the rest as it is.
+pub fn Preferences.adopt_appearance(mut preferences: Preferences, other: Preferences) {
+    preferences.theme = other.theme
+    preferences.palette = other.palette
+    preferences.theme_colors = other.theme_colors.clone()
+    preferences.window_opacity = other.window_opacity
+    preferences.font = other.font
+    preferences.code_font = other.code_font.clone()
+    preferences.code_font_size = other.code_font_size
+    preferences.explorer_font_size = other.explorer_font_size
+}
+
+/// A stored size within the editor's range, or the fallback when it is missing.
+fn font_size(root: std.json.Value, key: str, fallback: u64) -> u64 {
+    if number_at(root, key) is .Some(size) { std.num.clamp<u64>(size, MIN_FONT_SIZE, MAX_FONT_SIZE) } else { fallback }
+}
+
+/// Reads the settings; a missing or damaged file gives the defaults.
+pub fn Preferences.load(path: str) -> Preferences needs { std.sys.Fs } {
+    let result = Preferences.new()
+    let .Some(root) = read_document(path, .Preferences) else { return result }
+    result.theme = ThemeChoice.from_name(text_at(root, "theme") ?? "")
+    result.palette = PaletteChoice.from_name(text_at(root, "palette") ?? "")
+    result.font = FontChoice.from_name(text_at(root, "font") ?? "")
+    result.code_font = text_at(root, "code_font") ?? ""
+    if number_at(root, "window_opacity") is .Some(percent) { result.window_opacity = std.num.clamp<u64>(percent, MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY) }
+    result.projects_dir = text_at(root, "projects_dir")
+    result.code_font_size = font_size(root, "code_font_size", DEFAULT_CODE_FONT_SIZE)
+    result.explorer_font_size = font_size(root, "explorer_font_size", DEFAULT_EXPLORER_FONT_SIZE)
+    result.auto_save = bool_at(root, "auto_save", false)
+    result.preview_editors = bool_at(root, "preview_editors", true)
+    result.hide_minimap = bool_at(root, "hide_minimap", false)
+    result.devices_ready = bool_at(root, "devices_ready", false)
+    result.commit_instructions = text_at(root, "commit_instructions")
+    result.branch_after_turn = bool_at(root, "branch_after_turn", true)
+    result.merge_after_turn = bool_at(root, "merge_after_turn", false)
+    result.check_updates = bool_at(root, "check_updates", true)
+    result.welcome_shown = bool_at(root, "welcome_shown", false)
+    result.locale = text_at(root, "locale") ?? ""
+    if number_at(root, "terminal_scrollback") is .Some(lines) { result.terminal_scrollback = std.num.clamp<u64>(lines, MIN_TERMINAL_SCROLLBACK, MAX_TERMINAL_SCROLLBACK) }
+    result.conventional_commits = bool_at(root, "conventional_commits", false)
+    if number_at(root, "sidebar_width") is .Some(width) && width <= 4294967295 { result.sidebar_width = .Some(width) }
+    result.language_projects = strings_of(value_at(root, "language_projects"))
+    result.agent_environment = strings_of(value_at(root, "agent_environment"))
+    result.enabled_language_servers = strings_of(value_at(root, "enabled_language_servers"))
+    result.offered_language_servers = strings_of(value_at(root, "offered_language_servers"))
+    for item in members_of(value_at(root, "language_server_programs")) {
+        if item.value.as_str() is .Some(program) { result.language_server_programs.set(item.key, program) }
+    }
+    result.shell_integration = bool_at(root, "shell_integration", true)
+    result.command_finished_notice = bool_at(root, "command_finished_notice", true)
+    result.favorite_commands = strings_of(value_at(root, "favorite_commands"))
+    result.theme_colors = valid_colors(value_at(root, "theme_colors"))
+    result.sidebar_hidden = bool_at(root, "sidebar_hidden", false)
+    result.terminal_dock = TerminalDock.from_name(text_at(root, "terminal_dock") ?? "")
+    // Unknown names (an experiment that was removed) are ignored instead of failing the whole file.
+    let names = strings_of(value_at(root, "experiments"))
+    for experiment in EXPERIMENTS {
+        if names.contains(experiment.id()) { result.experiments.push(experiment) }
+    }
+    if has_member(root, "agents") { result.agents = agents_from(value_at(root, "agents")) }
+    result
+}
+
+/// Persists the profile preferences.
+pub fn Preferences.save(preferences: Preferences, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let width: std.json.Value = if preferences.sidebar_width is .Some(value) { number_value(value) } else { .Null }
+    let experiments: Vec<str> = []
+    for experiment in preferences.experiments { experiments.push(experiment.id()) }
+    let value = object_value([
+        member("theme", text_value(preferences.theme.name()))
+        member("palette", text_value(preferences.palette.name()))
+        member("font", text_value(preferences.font.name()))
+        member("code_font", text_value(preferences.code_font))
+        member("window_opacity", number_value(preferences.window_opacity))
+        member("projects_dir", optional_value(preferences.projects_dir))
+        member("code_font_size", number_value(preferences.code_font_size))
+        member("explorer_font_size", number_value(preferences.explorer_font_size))
+        member("auto_save", bool_value(preferences.auto_save))
+        member("preview_editors", bool_value(preferences.preview_editors))
+        member("hide_minimap", bool_value(preferences.hide_minimap))
+        member("devices_ready", bool_value(preferences.devices_ready))
+        member("commit_instructions", optional_value(preferences.commit_instructions))
+        member("branch_after_turn", bool_value(preferences.branch_after_turn))
+        member("merge_after_turn", bool_value(preferences.merge_after_turn))
+        member("check_updates", bool_value(preferences.check_updates))
+        member("welcome_shown", bool_value(preferences.welcome_shown))
+        member("locale", text_value(preferences.locale))
+        member("conventional_commits", bool_value(preferences.conventional_commits))
+        member("terminal_scrollback", number_value(preferences.terminal_scrollback))
+        member("sidebar_width", width)
+        member("language_projects", strings_value(preferences.language_projects))
+        member("agent_environment", strings_value(preferences.agent_environment))
+        member("shell_integration", bool_value(preferences.shell_integration))
+        member("command_finished_notice", bool_value(preferences.command_finished_notice))
+        member("favorite_commands", strings_value(preferences.favorite_commands))
+        member("theme_colors", preferences.theme_colors.to_json())
+        member("sidebar_hidden", bool_value(preferences.sidebar_hidden))
+        member("terminal_dock", text_value(preferences.terminal_dock.name()))
+        member("experiments", strings_value(experiments))
+        member("agents", agents_value(preferences.agents))
+        member("enabled_language_servers", strings_value(preferences.enabled_language_servers))
+        member("offered_language_servers", strings_value(preferences.offered_language_servers))
+        member("language_server_programs", preferences.language_server_programs.to_json())])
+    write_document(path, .Preferences, value)?
+}

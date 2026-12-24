@@ -1,0 +1,96 @@
+namespace ws.storage
+
+/// The application data directory (`<prefix>_DATA_DIR` overrides it, mainly for tests).
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if ws.product.env_var("DATA_DIR") is .Some(dir) { return dir.clone() }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(std.path.join(home, "Library/Application Support"), ws.product.NAME)
+}
+
+/// Where the project indexes are kept (`index/` in the data directory). They are caches: deleting the
+/// folder only costs a new walk of each project.
+pub fn index_dir() -> str needs { std.sys.Env } { std.path.join(data_dir(), "index") }
+
+/// Whether the path is, after following links, a regular file.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.File) }
+
+/// Whether the path is, after following links, a folder.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.Dir) }
+
+/// What stands at the path after following links, when it can be told.
+pub fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let target = std.sys.Fs.resolve(path)?
+        .Some(std.sys.Fs.stat(target)?.kind)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The folder that holds a path; empty for a bare name.
+pub fn parent_folder(path: str) -> str { std.path.parent(path) ?? "" }
+
+/// The last part of a path.
+pub fn leaf_name(path: str) -> str {
+    let last = ""
+    for part in path.split("/") {
+        if part.len() > 0 { last = part.clone() }
+    }
+    last
+}
+
+/// Whether `path` is `folder` or lies inside it.
+pub fn is_inside(path: str, folder: str) -> bool {
+    if path == folder { return true }
+    let prefix = folder.clone()
+    if !prefix.ends_with("/") { prefix.push("/") }
+    path.starts_with(prefix)
+}
+
+/// Orders two paths part by part, so a folder comes before its neighbours that share a beginning.
+pub fn compare_paths(a: str, b: str) -> std.Ordering {
+    let mine = a.split("/")
+    let theirs = b.split("/")
+    let shared = std.num.min<u64>(mine.len(), theirs.len())
+    for i in 0..shared {
+        let order = std.text.cmp(mine[i], theirs[i])
+        if !(order is .Equal) { return order }
+    }
+    if mine.len() < theirs.len() { .Less } else if mine.len() > theirs.len() { .Greater } else { .Equal }
+}
+
+/// The files `import_data` copies from the data directory.
+const IMPORTED_FILES: [str; 9] = ["profiles.json", "projects.json", "preferences.json", "keybindings.json", "environments.json", "templates.json", "ssh_profiles.json", "terminal_layouts.json", "window.json"]
+
+/// The files `import_data` copies from each further profile.
+const IMPORTED_PROFILE_FILES: [str; 2] = ["projects.json", "preferences.json"]
+
+/// The one-time copy of projects and settings from the data directory of another installation, such as
+/// gCode's. The source is only read. A file the destination already has is left alone, and trust,
+/// accounts and secrets are never taken over. Returns how many files were copied.
+pub fn import_data(source: str, destination: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Importing a folder into itself has nothing to do.
+    if source == destination || !is_dir(source) { return 0 }
+    let copied: u64 = 0
+    for name in IMPORTED_FILES {
+        if import_file(std.path.join(source, name), std.path.join(destination, name))? { copied += 1 }
+    }
+    let profiles = std.path.join(source, "profiles")
+    if is_dir(profiles) {
+        for entry in std.sys.Fs.list(profiles)? {
+            if !(entry.kind is .Dir) || !valid_profile_id(entry.name) { continue }
+            for name in IMPORTED_PROFILE_FILES {
+                let file = "profiles/${entry.name}/$name"
+                if import_file(std.path.join(source, file), std.path.join(destination, file))? { copied += 1 }
+            }
+        }
+    }
+    copied
+}
+
+/// Copies one file to a place that is still empty.
+fn import_file(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_file(from) || std.sys.Fs.exists(to)? { return false }
+    std.sys.Fs.make_dir_all(parent_folder(to))?
+    let bytes = std.sys.Fs.read(from)?
+    write_new(to, bytes.view_of())?
+    true
+}

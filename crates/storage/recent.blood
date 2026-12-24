@@ -1,0 +1,117 @@
+namespace ws.storage
+
+/// How many files and projects the list keeps of each.
+const KEPT_RECENT: u64 = 20
+
+/// A file or project that was used lately, and the profile it belongs to.
+@derive(std.Eq)
+pub struct RecentEntry { profile: str, path: str }
+
+/// The files that were edited and the projects that were opened last, newest first (`recent.json`). It is
+/// shared by the profiles, so that the Dock menu can offer them all.
+@derive(std.Eq)
+pub struct RecentList { files: Vec<RecentEntry> = [], projects: Vec<RecentEntry> = [] }
+
+/// The places of a menu given to each of the two lists.
+pub struct RecentMenu { files: Vec<RecentEntry>, projects: Vec<RecentEntry> }
+
+/// An empty list.
+pub fn RecentList.new() -> RecentList { RecentList { files: [], projects: [] } }
+
+/// The recent-item file used by the application menus.
+pub fn RecentList.default_path() -> str needs { std.sys.Env } { std.path.join(data_dir(), "recent.json") }
+
+/// The entries with a path moved to the front for its profile, within the retention limit.
+fn touched(entries: Vec<RecentEntry>, profile: str, path: str) -> Vec<RecentEntry> {
+    let result: Vec<RecentEntry> = [RecentEntry { profile: profile.clone(), path: path.clone() }]
+    for entry in entries {
+        if (entry.profile != profile || entry.path != path) && result.len() < KEPT_RECENT { result.push(entry.clone()) }
+    }
+    result
+}
+
+/// The stored entries of one of the lists.
+fn entries_from(value: std.json.Value) -> Vec<RecentEntry> {
+    let entries: Vec<RecentEntry> = []
+    for item in items_of(value) {
+        let .Some(profile) = text_at(item, "profile") else { continue }
+        let .Some(path) = text_at(item, "path") else { continue }
+        if entries.len() < KEPT_RECENT { entries.push(RecentEntry { profile: profile.clone(), path: path.clone() }) }
+    }
+    entries
+}
+
+/// Reads the list; a missing or damaged file gives an empty list.
+pub fn RecentList.load(path: str) -> RecentList needs { std.sys.Fs } {
+    let .Some(root) = read_document(path, .Recent) else { return RecentList.new() }
+    RecentList { files: entries_from(value_at(root, "files")), projects: entries_from(value_at(root, "projects")) }
+}
+
+/// One of the lists as it is written.
+fn entries_value(entries: Vec<RecentEntry>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for entry in entries { items.push(object_value([member("profile", text_value(entry.profile)), member("path", text_value(entry.path))])) }
+    list_value(move items)
+}
+
+/// Persists the recent projects and files in their display order.
+pub fn RecentList.save(list: RecentList, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_document(path, .Recent, object_value([member("files", entries_value(list.files)), member("projects", entries_value(list.projects))]))?
+}
+
+/// Puts a file first: it was just edited.
+pub fn RecentList.touch_file(mut list: RecentList, profile: str, path: str) {
+    let files = touched(list.files, profile, path)
+    list.files = files
+}
+
+/// Puts a project first: it was just opened.
+pub fn RecentList.touch_project(mut list: RecentList, profile: str, path: str) {
+    let projects = touched(list.projects, profile, path)
+    list.projects = projects
+}
+
+/// Forgets a project and the files inside it.
+pub fn RecentList.forget_project(mut list: RecentList, profile: str, path: str) {
+    let projects: Vec<RecentEntry> = []
+    for entry in list.projects {
+        if entry.profile != profile || entry.path != path { projects.push(entry.clone()) }
+    }
+    list.projects = projects
+    let files: Vec<RecentEntry> = []
+    for entry in list.files {
+        if entry.profile != profile || !is_inside(entry.path, path) { files.push(entry.clone()) }
+    }
+    list.files = files
+}
+
+/// The first `count` entries.
+fn leading(entries: Vec<RecentEntry>, count: u64) -> Vec<RecentEntry> {
+    let result: Vec<RecentEntry> = []
+    for i in 0..std.num.min<u64>(count, entries.len()) { result.push(entries[i].clone()) }
+    result
+}
+
+/// What to offer in a menu of `total` places: the projects are never fewer than `min_projects` (when there
+/// are that many), and the files take the places left.
+pub fn RecentList.menu_entries(list: RecentList, total: u64, min_projects: u64) -> RecentMenu {
+    let reserved = std.num.min<u64>(list.projects.len(), min_projects)
+    let room = if total > reserved { total - reserved } else { 0 }
+    let files = std.num.min<u64>(list.files.len(), room)
+    let projects = std.num.min<u64>(list.projects.len(), total - files)
+    RecentMenu { files: leading(list.files, files), projects: leading(list.projects, projects) }
+}
+
+/// Forgets everything of a profile that was deleted.
+pub fn RecentList.forget_profile(mut list: RecentList, profile: str) {
+    let files: Vec<RecentEntry> = []
+    for entry in list.files {
+        if entry.profile != profile { files.push(entry.clone()) }
+    }
+    list.files = files
+    let projects: Vec<RecentEntry> = []
+    for entry in list.projects {
+        if entry.profile != profile { projects.push(entry.clone()) }
+    }
+    list.projects = projects
+}

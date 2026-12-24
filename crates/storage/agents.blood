@@ -1,0 +1,369 @@
+namespace ws.storage
+
+// What the user chose for the coding agents: how a new conversation starts, changes to each agent, extra
+// sign-ins and the prompts that run on a schedule.
+
+/// What was changed on one agent. An empty text keeps what the agent is offered with.
+@derive(std.Eq)
+pub struct AgentProvider {
+    disabled: bool = false
+    /// The name shown in place of the built-in one.
+    label: str = ""
+    /// The program's name or path.
+    command: str = ""
+    /// The names of the model and effort new conversations ask for.
+    model: str = ""
+    effort: str = ""
+    /// The option the first message is given with.
+    prompt_flag: str = ""
+    /// The option that goes on with an earlier session.
+    resume_flag: str = ""
+}
+
+/// The changes to one agent, by its id.
+@derive(std.Eq)
+pub struct ProviderEntry { agent: str, provider: AgentProvider }
+
+/// A second sign-in of an agent: the agent keeps it in a folder of its own.
+@derive(std.Eq)
+pub struct AgentAccount { id: str = "", agent: str = "", name: str = "" }
+
+/// The folder the agent keeps this sign-in in.
+pub fn AgentAccount.folder(account: AgentAccount) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(data_dir(), "agent-accounts"), account.id)
+}
+
+/// How often an automation runs.
+@derive(Copy, std.Eq)
+pub enum Every { Hour, Day, Week }
+
+/// Every choice, in the order it is offered.
+pub const EVERY_CHOICES: [Every; 3] = [Every.Hour, Every.Day, Every.Week]
+
+/// The words shown for the choice.
+pub fn Every.label(every: Every) -> str {
+    match every {
+        .Hour => "Every hour"
+        .Day => "Every day"
+        .Week => "Every week"
+    }
+}
+
+/// The persisted name of the choice.
+fn Every.name(every: Every) -> str {
+    match every {
+        .Hour => "hour"
+        .Day => "day"
+        .Week => "week"
+    }
+}
+
+/// The time between two runs, in seconds.
+pub fn Every.seconds(every: Every) -> u64 {
+    match every {
+        .Hour => 3600
+        .Day => 86400
+        .Week => 604800
+    }
+}
+
+/// A prompt an agent is given again and again, or once, while the app is open.
+@derive(std.Eq)
+pub struct Automation {
+    id: str = ""
+    name: str = ""
+    project: str = ""
+    agent: str = ""
+    prompt: str = ""
+    every: Every = Every.Day
+    enabled: bool = false
+    /// The start of the period now running, in seconds since the epoch: the next run is one period later.
+    last_run: u64 = 0
+    /// It runs a single time instead of every period.
+    once: bool = false
+    /// A run that happens once has happened.
+    completed: bool = false
+    /// The names of the model and effort its runs ask for; empty means what new conversations ask for.
+    model: str = ""
+    effort: str = ""
+    /// Later runs go on in the conversation of the earlier ones.
+    same_conversation: bool = false
+    /// The id of the conversation of the last run.
+    conversation: str = ""
+}
+
+/// Whether it should start at `now`. A time missed while the app was closed counts once.
+pub fn Automation.due(automation: Automation, now: u64) -> bool {
+    automation.enabled && !automation.completed && now >= automation.next_run()
+}
+
+/// When it starts next, in seconds since the epoch; the largest number when it does not fit.
+pub fn Automation.next_run(automation: Automation) -> u64 {
+    let period = automation.every.seconds()
+    let largest: u64 = 18446744073709551615
+    if automation.last_run > largest - period { largest } else { automation.last_run + period }
+}
+
+/// Notes that the run due at `now` is being started. Whole periods are skipped, so that the time of day
+/// stays where it was set.
+pub fn Automation.advance(mut automation: Automation, now: u64) {
+    if automation.once {
+        automation.enabled = false
+        automation.completed = true
+        automation.last_run = now
+    } else {
+        automation.skip_missed(now)
+    }
+}
+
+/// Moves the schedule past the times that have gone by without starting a run, keeping the time of day.
+pub fn Automation.skip_missed(mut automation: Automation, now: u64) {
+    if now <= automation.last_run { return }
+    let period = automation.every.seconds()
+    automation.last_run += (now - automation.last_run) / period * period
+}
+
+/// The first start of a run at `hour`:`minute` of the local clock after `now`, on `weekday` when one is
+/// given (Monday is 0). None when the time zone cannot be told.
+pub fn first_automation_run(now: u64, hour: u64, minute: u64, weekday: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    if hour > 23 || minute > 59 { return .None }
+    try {
+        let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: now.to_i64() * 1000000000 })?
+        let today = (now.to_i64() + offset) / 86400
+        let found: Option<u64> = .None
+        // Today, or one of the seven days that follow.
+        for ahead in 0..8u64 {
+            let day = today + ahead.to_i64()
+            let local = day * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60
+            // The offset at the wanted time itself, which differs from today's across a clock change.
+            let guess = std.sys.Clock.zone_offset(std.time.Timestamp { ns: (local - offset) * 1000000000 })?
+            let at = local - std.sys.Clock.zone_offset(std.time.Timestamp { ns: (local - guess) * 1000000000 })?
+            // 1970-01-01 was a Thursday, the fourth day of a week that starts on Monday.
+            let on_day = if weekday is .Some(wanted) { ((day + 3) % 7).to_u64() == wanted } else { true }
+            if found.is_none() && on_day && at > now.to_i64() { found = .Some(at.to_u64()) }
+        }
+        found
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// All the choices about agents. Every field has a default, so an older or partial file still loads.
+@derive(std.Eq)
+pub struct AgentPreferences {
+    /// The id of the agent a new conversation starts with; empty takes the first one that is on.
+    default_agent: str = ""
+    /// The permission mode new conversations ask for; empty leaves it to the agent's own settings.
+    mode: str = ""
+    /// Start in plan mode with the agents that have one.
+    plan: bool = false
+    /// Show an agent that can talk as a conversation instead of running it in a terminal.
+    chat: bool = true
+    /// The models starred in the model picker, as `agent/model`.
+    favorites: Vec<str> = []
+    /// What was changed on single agents, in the order of their ids.
+    providers: Vec<ProviderEntry> = []
+    /// The sign-ins added besides each agent's own.
+    accounts: Vec<AgentAccount> = []
+    /// The account new conversations of an agent use, by agent id.
+    selected: TextMap
+    /// The prompts that start on a schedule.
+    automations: Vec<Automation> = []
+    /// The program versions the user chose not to be offered, by agent id.
+    skipped_updates: TextMap
+}
+
+/// A conversation, with everything else left to the agent.
+pub fn AgentPreferences.new() -> AgentPreferences { AgentPreferences { selected: TextMap.new(), skipped_updates: TextMap.new() } }
+
+/// The changes made to one agent; the defaults when there are none.
+pub fn AgentPreferences.provider(agents: AgentPreferences, agent: str) -> AgentProvider {
+    for entry in agents.providers {
+        if entry.agent == agent { return entry.provider.clone() }
+    }
+    AgentProvider {}
+}
+
+/// Sets the changes of one agent, keeping the order of the ids.
+pub fn AgentPreferences.set_provider(mut agents: AgentPreferences, agent: str, provider: AgentProvider) {
+    let entries: Vec<ProviderEntry> = []
+    let placed = false
+    for entry in agents.providers {
+        if !placed && std.text.cmp(agent, entry.agent) is .Less {
+            entries.push(ProviderEntry { agent: agent.clone(), provider: provider.clone() })
+            placed = true
+        }
+        if entry.agent == agent {
+            entries.push(ProviderEntry { agent: agent.clone(), provider: provider.clone() })
+            placed = true
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    if !placed { entries.push(ProviderEntry { agent: agent.clone(), provider: provider.clone() }) }
+    agents.providers = entries
+}
+
+/// An added account by its id.
+pub fn AgentPreferences.account(agents: AgentPreferences, id: str) -> Option<AgentAccount> {
+    for account in agents.accounts {
+        if account.id == id { return .Some(account.clone()) }
+    }
+    .None
+}
+
+/// The added account new conversations of `agent` use, if one is chosen and still there.
+pub fn AgentPreferences.selected_account(agents: AgentPreferences, agent: str) -> Option<AgentAccount> {
+    let .Some(id) = agents.selected.get(agent) else { return .None }
+    let .Some(account) = agents.account(id) else { return .None }
+    if account.agent == agent { .Some(account) } else { .None }
+}
+
+/// Takes over everything profiles have in common from `other`. The automations stay: they name projects of
+/// one profile.
+pub fn AgentPreferences.adopt_shared(mut agents: AgentPreferences, other: AgentPreferences) {
+    let automations = agents.automations.clone()
+    agents = other.clone()
+    agents.automations = automations
+}
+
+/// Whether everything profiles have in common is already the same as in `other`.
+pub fn AgentPreferences.same_shared(agents: AgentPreferences, other: AgentPreferences) -> bool {
+    let adopted = agents.clone()
+    adopted.adopt_shared(other)
+    adopted == agents
+}
+
+/// Adds the accounts `other` has and these do not. Only those `signed_in_here` accepts are taken: a removed
+/// account can still be listed in a profile's file. The account in use is not taken over.
+pub fn AgentPreferences.gather_accounts(mut agents: AgentPreferences, other: AgentPreferences, signed_in_here: AgentAccount -> bool) {
+    for account in other.accounts {
+        if agents.account(account.id).is_none() && signed_in_here(account) { agents.accounts.push(account.clone()) }
+    }
+}
+
+/// The stored changes of one agent.
+fn provider_from(value: std.json.Value) -> AgentProvider fails { Mismatch } {
+    if !value.is_object() { fail Mismatch {} }
+    AgentProvider {
+        disabled: record_bool(value, "disabled", false)?
+        label: record_text(value, "label", "")?
+        command: record_text(value, "command", "")?
+        model: record_text(value, "model", "")?
+        effort: record_text(value, "effort", "")?
+        prompt_flag: record_text(value, "prompt_flag", "")?
+        resume_flag: record_text(value, "resume_flag", "")?
+    }
+}
+
+/// A stored automation.
+fn automation_from(value: std.json.Value) -> Automation fails { Mismatch } {
+    if !value.is_object() { fail Mismatch {} }
+    let every: Every = match record_text(value, "every", "day")? {
+        "hour" => .Hour
+        "day" => .Day
+        "week" => .Week
+        _ => { fail Mismatch {} }
+    }
+    Automation {
+        id: record_text(value, "id", "")?
+        name: record_text(value, "name", "")?
+        project: record_text(value, "project", "")?
+        agent: record_text(value, "agent", "")?
+        prompt: record_text(value, "prompt", "")?
+        every
+        enabled: record_bool(value, "enabled", false)?
+        last_run: record_number(value, "last_run", 0)?
+        once: record_bool(value, "once", false)?
+        completed: record_bool(value, "completed", false)?
+        model: record_text(value, "model", "")?
+        effort: record_text(value, "effort", "")?
+        same_conversation: record_bool(value, "same_conversation", false)?
+        conversation: record_text(value, "conversation", "")?
+    }
+}
+
+/// A stored map of texts.
+fn record_text_map(record: std.json.Value, key: str) -> TextMap fails { Mismatch } {
+    let map = TextMap.new()
+    for item in record_members(record, key)? {
+        let .Some(text) = item.value.as_str() else { fail Mismatch {} }
+        map.set(item.key, text)
+    }
+    map
+}
+
+/// The stored `agents` object.
+fn agents_from_record(value: std.json.Value) -> AgentPreferences fails { Mismatch } {
+    if !value.is_object() { fail Mismatch {} }
+    let agents = AgentPreferences.new()
+    agents.default_agent = record_text(value, "default_agent", "")?
+    agents.mode = record_text(value, "mode", "")?
+    agents.plan = record_bool(value, "plan", false)?
+    agents.chat = record_bool(value, "chat", true)?
+    for item in record_list(value, "favorites")? {
+        let .Some(text) = item.as_str() else { fail Mismatch {} }
+        agents.favorites.push(text.clone())
+    }
+    for item in record_members(value, "providers")? { agents.set_provider(item.key, provider_from(item.value)?) }
+    for item in record_list(value, "accounts")? {
+        if !item.is_object() { fail Mismatch {} }
+        agents.accounts.push(AgentAccount { id: record_text(item, "id", "")?, agent: record_text(item, "agent", "")?, name: record_text(item, "name", "")? })
+    }
+    agents.selected = record_text_map(value, "selected")?
+    for item in record_list(value, "automations")? { agents.automations.push(automation_from(item)?) }
+    agents.skipped_updates = record_text_map(value, "skipped_updates")?
+    agents
+}
+
+/// The stored `agents` object; any value of the wrong kind gives the defaults.
+fn agents_from(value: std.json.Value) -> AgentPreferences {
+    try { agents_from_record(value)? } catch { Mismatch { .. } => AgentPreferences.new() }
+}
+
+/// The `agents` object as it is written.
+fn agents_value(agents: AgentPreferences) -> std.json.Value {
+    let providers: Vec<Member> = []
+    for entry in agents.providers {
+        let provider = entry.provider.clone()
+        providers.push(member(entry.agent, object_value([
+            member("disabled", bool_value(provider.disabled))
+            member("label", text_value(provider.label))
+            member("command", text_value(provider.command))
+            member("model", text_value(provider.model))
+            member("effort", text_value(provider.effort))
+            member("prompt_flag", text_value(provider.prompt_flag))
+            member("resume_flag", text_value(provider.resume_flag))])))
+    }
+    let accounts: Vec<std.json.Value> = []
+    for account in agents.accounts {
+        accounts.push(object_value([member("id", text_value(account.id)), member("agent", text_value(account.agent)), member("name", text_value(account.name))]))
+    }
+    let automations: Vec<std.json.Value> = []
+    for automation in agents.automations {
+        automations.push(object_value([
+            member("id", text_value(automation.id))
+            member("name", text_value(automation.name))
+            member("project", text_value(automation.project))
+            member("agent", text_value(automation.agent))
+            member("prompt", text_value(automation.prompt))
+            member("every", text_value(automation.every.name()))
+            member("enabled", bool_value(automation.enabled))
+            member("last_run", number_value(automation.last_run))
+            member("once", bool_value(automation.once))
+            member("completed", bool_value(automation.completed))
+            member("model", text_value(automation.model))
+            member("effort", text_value(automation.effort))
+            member("same_conversation", bool_value(automation.same_conversation))
+            member("conversation", text_value(automation.conversation))]))
+    }
+    object_value([
+        member("default_agent", text_value(agents.default_agent))
+        member("mode", text_value(agents.mode))
+        member("plan", bool_value(agents.plan))
+        member("chat", bool_value(agents.chat))
+        member("favorites", strings_value(agents.favorites))
+        member("providers", object_value(providers))
+        member("accounts", list_value(move accounts))
+        member("selected", agents.selected.to_json())
+        member("automations", list_value(move automations))
+        member("skipped_updates", agents.skipped_updates.to_json())])
+}

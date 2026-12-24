@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "/work/app": {
+      "active": "default",
+      "profiles": {
+        "default": {
+          "API_URL": "http://localhost:3000",
+          "MODE": "dev"
+        }
+      }
+    }
+  },
+  "schema_version": 1
+}

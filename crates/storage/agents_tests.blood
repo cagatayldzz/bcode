@@ -1,0 +1,72 @@
+namespace ws.storage
+
+/// An account of the `claude` agent.
+fn claude_account(id: str) -> AgentAccount { AgentAccount { id: id.clone(), agent: "claude", name: id.clone() } }
+
+test "an automation is due after its period" {
+    let automation = Automation { every: .Hour, enabled: true, last_run: 1000 }
+    assert !automation.due(4599)
+    assert automation.due(4600)
+    automation.enabled = false
+    assert !automation.due(1000000)
+}
+
+test "the selected account belongs to its agent" {
+    let agents = AgentPreferences.new()
+    agents.accounts = [claude_account("a")]
+    agents.selected.set("claude", "a")
+    agents.selected.set("codex", "a")
+    assert agents.selected_account("claude").is_some()
+    assert agents.selected_account("codex").is_none()
+    agents.accounts = []
+    assert agents.selected_account("claude").is_none()
+}
+
+test "profiles share everything but automations" {
+    let shared = AgentPreferences.new()
+    shared.accounts = [claude_account("a")]
+    shared.plan = true
+    shared.automations = [Automation { id: "theirs" }]
+    let mine = AgentPreferences.new()
+    mine.automations = [Automation { id: "mine" }]
+    assert !mine.same_shared(shared)
+    mine.adopt_shared(shared)
+    assert mine.same_shared(shared)
+    assert mine.accounts == shared.accounts && mine.plan
+    assert mine.automations.len() == 1 && mine.automations[0].id == "mine"
+}
+
+test "only accounts that are still signed in are gathered" {
+    let shared = AgentPreferences.new()
+    shared.accounts = [claude_account("a")]
+    let other = AgentPreferences.new()
+    other.accounts = [claude_account("a"), claude_account("b"), claude_account("removed")]
+    other.selected.set("claude", "b")
+    shared.gather_accounts(other) { account => account.id != "removed" }
+    assert shared.accounts == [claude_account("a"), claude_account("b")]
+    assert shared.selected.is_empty()
+}
+
+test "advancing keeps the time of day and completes a single run" {
+    let automation = Automation { every: .Hour, enabled: true, last_run: 1000 }
+    automation.advance(1000 + 3 * 3600 + 50)
+    assert automation.next_run() == 1000 + 4 * 3600
+    automation.once = true
+    automation.advance(20000)
+    assert automation.completed && !automation.enabled && !automation.due(18446744073709551615)
+}
+
+test "the first run is the next matching time of the local clock" {
+    provide { std.sys.Clock.Fixed } {
+        // 1970-01-01 was a Thursday.
+        assert first_automation_run(0, 9, 30, .None) == .Some(9u64 * 3600 + 30 * 60)
+        assert first_automation_run(10 * 3600, 9, 0, .None) == .Some(86400u64 + 9 * 3600)
+        assert first_automation_run(0, 0, 0, .Some(3)) == .Some(7u64 * 86400)
+    }
+}
+
+test "skipping a missed time does not complete a single run" {
+    let automation = Automation { every: .Day, once: true, enabled: true, last_run: 100 }
+    automation.skip_missed(100 + 86400 + 60)
+    assert !automation.completed && automation.next_run() == 100 + 2 * 86400
+}

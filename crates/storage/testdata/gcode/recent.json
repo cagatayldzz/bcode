@@ -1,0 +1,15 @@
+{
+  "files": [
+    {
+      "profile": "default",
+      "path": "/work/app/a.rs"
+    }
+  ],
+  "projects": [
+    {
+      "profile": "default",
+      "path": "/work/app"
+    }
+  ],
+  "schema_version": 1
+}

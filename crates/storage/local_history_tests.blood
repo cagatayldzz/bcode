@@ -1,0 +1,46 @@
+namespace ws.storage
+
+test "replaced versions are kept newest first and bounded" {
+    provide { std.sys.Host, ws.crypto.Native } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let history = LocalHistory.new(dir.join("profile")?)
+        let file = dir.join("a.rs")?
+        history.record(file)?
+        assert history.versions(file)?.is_empty()
+        for number in 0..KEPT_VERSIONS + 5 {
+            std.sys.write_text(file, "$number")?
+            history.record(file)?
+            history.record(file)?
+        }
+        let versions = history.versions(file)?
+        assert versions.len() == KEPT_VERSIONS
+        assert history.read(file, versions[0].saved_at)? == std.bytes.of_str("24")
+        assert history.read(file, versions[KEPT_VERSIONS - 1].saved_at)? == std.bytes.of_str("5")
+        std.sys.write_text(file, "changed elsewhere")?
+        history.record(file)?
+        assert history.read(file, history.versions(file)?[0].saved_at)? == std.bytes.of_str("changed elsewhere")
+    }
+}
+
+test "large and sensitive files are not copied and versions are private" {
+    provide { std.sys.Host, ws.crypto.Native } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let history = LocalHistory.new(dir.join("profile")?)
+        let secret = dir.join(".env")?
+        let big = dir.join("big.bin")?
+        std.sys.write_text(secret, "aaaa")?
+        std.sys.write_text(big, std.text.repeat("x", LARGEST_VERSIONED + 1))?
+        for file in [secret, big] {
+            history.record(file)?
+            assert history.versions(file)?.is_empty()
+        }
+        let small = dir.join("a.txt")?
+        std.sys.write_text(small, "x")?
+        history.record(small)?
+        let folder = history.file_folder(small)
+        assert mode_of(folder)? == 448u16
+        assert mode_of(std.path.join(folder, "${history.versions(small)?[0].saved_at}"))? == 384u16
+    }
+}

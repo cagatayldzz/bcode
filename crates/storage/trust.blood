@@ -1,0 +1,236 @@
+namespace ws.storage
+
+// Workspace trust and credential grants of a profile (`trust.json`). Everything is denied until the user
+// says otherwise. A project must be trusted before it may run its own executable features, and a stored
+// secret reaches a process only through a grant. A grant never reaches a project that is not trusted.
+
+/// The kind of process a credential may be handed to: an interactive shell, a command that runs the
+/// project's own code, or a coding agent session.
+@derive(Copy, std.Eq)
+pub enum ProcessKind { Shell, Script, Agent }
+
+/// Every kind of process.
+pub const PROCESS_KINDS: [ProcessKind; 3] = [ProcessKind.Shell, ProcessKind.Script, ProcessKind.Agent]
+
+/// The stable identifier written to `trust.json`.
+pub fn ProcessKind.id(kind: ProcessKind) -> str {
+    match kind {
+        .Shell => "shell"
+        .Script => "script"
+        .Agent => "agent"
+    }
+}
+
+/// The kind with this identifier; an unknown one is not a kind.
+pub fn ProcessKind.from_id(id: str) -> Option<ProcessKind> {
+    match id {
+        "shell" => .Some(.Shell)
+        "script" => .Some(.Script)
+        "agent" => .Some(.Agent)
+        _ => .None
+    }
+}
+
+/// Permission for a secret to reach processes.
+@derive(std.Eq)
+pub struct Grant {
+    /// The secret's name, which is also its environment variable.
+    secret: str
+    /// The canonical project folder it may go to; none for every trusted project of the profile.
+    project: Option<str>
+    /// The kind of process it may go to; none for every kind.
+    process: Option<ProcessKind>
+}
+
+/// Whether this grant names the project at `root`.
+fn Grant.names_project(grant: Grant, root: str) -> bool {
+    if grant.project is .Some(project) { project == root } else { false }
+}
+
+/// Whether this grant covers a start of `kind` in the project at `root`.
+fn Grant.covers(grant: Grant, secret: str, root: str, kind: ProcessKind) -> bool {
+    let process_fits = if grant.process is .Some(process) { process == kind } else { true }
+    grant.secret == secret && (grant.project.is_none() || grant.names_project(root)) && process_fits
+}
+
+/// The trusted projects and credential grants of one profile.
+@derive(std.Eq)
+pub struct Trust {
+    /// Canonical folders of the projects the user trusts.
+    projects: Vec<str> = []
+    grants: Vec<Grant> = []
+    /// Canonical folders of the projects in which the user confirmed that agents may act without asking.
+    full_access: Vec<str> = []
+}
+
+/// One secret a trusted project may receive.
+pub struct Access {
+    secret: str
+    /// The kinds of process that get it, in the order of `PROCESS_KINDS`.
+    kinds: Vec<ProcessKind>
+    /// Whether a grant that names this project is among the reasons.
+    project_grant: bool
+}
+
+/// Trusts nothing and grants nothing.
+pub fn Trust.new() -> Trust { Trust { projects: [], grants: [], full_access: [] } }
+
+/// Reads `trust.json`; a missing or damaged file trusts nothing, which is the safe reading.
+pub fn Trust.load(path: str) -> Trust needs { std.sys.Fs } {
+    let trust = Trust.new()
+    let .Some(root) = read_document(path, .Trust) else { return trust }
+    trust.projects = strings_of(value_at(root, "projects"))
+    for item in items_of(value_at(root, "grants")) {
+        let .Some(secret) = text_at(item, "secret") else { continue }
+        // A kind this version does not know is dropped with its grant: guessing "every kind" would widen
+        // the access.
+        let process: Option<ProcessKind> = .None
+        if text_at(item, "process") is .Some(id) {
+            process = ProcessKind.from_id(id)
+            if process.is_none() { continue }
+        }
+        trust.grants.push(Grant { secret: secret.clone(), project: text_at(item, "project"), process })
+    }
+    trust.full_access = strings_of(value_at(root, "full_access"))
+    trust
+}
+
+/// Writes `trust.json`, private to the user.
+pub fn Trust.save(trust: Trust, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let grants: Vec<std.json.Value> = []
+    for grant in trust.grants {
+        let process: std.json.Value = if grant.process is .Some(kind) { text_value(kind.id()) } else { .Null }
+        grants.push(object_value([member("secret", text_value(grant.secret)), member("project", optional_value(grant.project)), member("process", process)]))
+    }
+    let value = object_value([
+        member("projects", strings_value(trust.projects))
+        member("full_access", strings_value(trust.full_access))
+        member("grants", list_value(move grants))])
+    let text = pretty_json(stamped(path, .Trust, value))
+    text.push("\n")
+    let folder = parent_folder(path)
+    if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+    write_private(path, std.bytes.of_str(text).view_of())?
+}
+
+/// The texts without `text`.
+fn without(texts: Vec<str>, text: str) -> Vec<str> { toggled(texts, text, false) }
+
+/// Whether the user trusts the project at `root` (a canonical folder).
+pub fn Trust.is_trusted(trust: Trust, root: str) -> bool { trust.projects.contains(root) }
+
+/// Trusts the project at `root`.
+pub fn Trust.trust(mut trust: Trust, root: str) {
+    if !trust.is_trusted(root) { trust.projects.push(root.clone()) }
+}
+
+/// Whether the user confirmed full access for the project at `root`.
+pub fn Trust.full_access_confirmed(trust: Trust, root: str) -> bool { trust.full_access.contains(root) }
+
+/// Remembers that the user confirmed full access for the project at `root`.
+pub fn Trust.confirm_full_access(mut trust: Trust, root: str) {
+    if !trust.full_access_confirmed(root) { trust.full_access.push(root.clone()) }
+}
+
+/// Takes trust back from the project at `root` together with every credential granted to it alone.
+pub fn Trust.distrust(mut trust: Trust, root: str) {
+    let projects = without(trust.projects, root)
+    trust.projects = projects
+    let grants: Vec<Grant> = []
+    for grant in trust.grants {
+        if !grant.names_project(root) { grants.push(grant.clone()) }
+    }
+    trust.grants = grants
+    let confirmed = without(trust.full_access, root)
+    trust.full_access = confirmed
+}
+
+/// Whether the secret may be handed to a process of `kind` started in the project at `root`: the project is
+/// trusted and a grant covers the start.
+pub fn Trust.allows(trust: Trust, secret: str, root: str, kind: ProcessKind) -> bool {
+    if !trust.is_trusted(root) { return false }
+    for grant in trust.grants {
+        if grant.covers(secret, root, kind) { return true }
+    }
+    false
+}
+
+/// Whether exactly this grant is recorded, for a toggle in a list.
+pub fn Trust.has(trust: Trust, grant: Grant) -> bool {
+    for existing in trust.grants {
+        if existing == grant { return true }
+    }
+    false
+}
+
+/// Records `grant` once.
+pub fn Trust.grant(mut trust: Trust, grant: Grant) {
+    if !trust.has(grant) { trust.grants.push(grant.clone()) }
+}
+
+/// Removes exactly this grant. Other grants that still cover the same start stay.
+pub fn Trust.revoke(mut trust: Trust, grant: Grant) {
+    let grants: Vec<Grant> = []
+    for existing in trust.grants {
+        if existing != grant { grants.push(existing.clone()) }
+    }
+    trust.grants = grants
+}
+
+/// The secrets the project at `root` may receive and which kinds of process get them, sorted by name. An
+/// untrusted project receives nothing.
+pub fn Trust.access_for(trust: Trust, root: str) -> Vec<Access> {
+    let found: Vec<Access> = []
+    if !trust.is_trusted(root) { return found }
+    let names = TextMap.new()
+    for grant in trust.grants { names.set(grant.secret, "") }
+    for entry in names.entries {
+        let kinds: Vec<ProcessKind> = []
+        for kind in PROCESS_KINDS {
+            if trust.allows(entry.key, root, kind) { kinds.push(kind) }
+        }
+        if kinds.len() == 0 { continue }
+        // A grant made for this project alone can be taken back from the project's own row.
+        let project_grant = false
+        for grant in trust.grants {
+            if grant.secret == entry.key && grant.names_project(root) { project_grant = true }
+        }
+        found.push(Access { secret: entry.key.clone(), kinds: move kinds, project_grant })
+    }
+    found
+}
+
+/// Drops every grant of a secret that no longer exists, so a new secret with the same name starts without
+/// access.
+pub fn Trust.forget_secret(mut trust: Trust, secret: str) {
+    let grants: Vec<Grant> = []
+    for grant in trust.grants {
+        if grant.secret != secret { grants.push(grant.clone()) }
+    }
+    trust.grants = grants
+}
+
+/// Moves the grants of a renamed secret to its new name.
+pub fn Trust.rename_secret(mut trust: Trust, old: str, new: str) {
+    for grant in mut trust.grants {
+        if grant.secret == old { grant.secret = new.clone() }
+    }
+}
+
+/// Moves the projects whose language servers were approved before workspace trust existed into the trusted
+/// projects. The trust file is written first: when that fails nothing is removed from the preferences, and
+/// the next start tries again. Returns how many approvals were moved.
+pub fn migrate_language_approvals(preferences_path: str, trust_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let preferences = Preferences.load(preferences_path)
+    let moved = preferences.language_projects.len()
+    if moved == 0 { return 0 }
+    let trust = Trust.load(trust_path)
+    for root in preferences.language_projects {
+        // Approvals were recorded under canonical roots; a folder that is gone is not trusted.
+        if kind_of(root).is_some() { trust.trust(root) }
+    }
+    preferences.language_projects = []
+    trust.save(trust_path)?
+    preferences.save(preferences_path)?
+    moved
+}

@@ -1,0 +1,14 @@
+{
+  "profiles": [
+    {
+      "id": "default",
+      "name": "Default"
+    },
+    {
+      "id": "work",
+      "name": "Work"
+    }
+  ],
+  "last": "work",
+  "schema_version": 1
+}

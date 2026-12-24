@@ -1,0 +1,9 @@
+{
+  "bindings": [
+    {
+      "action": "editor::Save",
+      "keys": "cmd-alt-s"
+    }
+  ],
+  "schema_version": 1
+}

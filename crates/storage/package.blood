@@ -1,0 +1,11 @@
+/// `ws.storage`: persistent state, kept in the data directory in the same files gCode writes.
+Package {
+    name: "ws.storage"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ws.activity" }
+        Dep { name: "ws.crypto", allow_ffi: true }
+        Dep { name: "ws.product" }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler]
+}

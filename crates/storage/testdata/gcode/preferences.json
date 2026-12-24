@@ -1,0 +1,100 @@
+{
+  "theme": "dark",
+  "palette": "carbon",
+  "font": "inter",
+  "code_font": "",
+  "window_opacity": 90,
+  "projects_dir": "/work",
+  "code_font_size": 14,
+  "explorer_font_size": 14,
+  "auto_save": true,
+  "preview_editors": true,
+  "hide_minimap": false,
+  "devices_ready": false,
+  "commit_instructions": null,
+  "branch_after_turn": true,
+  "merge_after_turn": false,
+  "check_updates": true,
+  "welcome_shown": true,
+  "locale": "tr",
+  "conventional_commits": false,
+  "terminal_scrollback": 10000,
+  "sidebar_width": 320,
+  "language_projects": [],
+  "agent_environment": [
+    "EXAMPLE_API_KEY"
+  ],
+  "shell_integration": true,
+  "command_finished_notice": true,
+  "favorite_commands": [
+    "Settings"
+  ],
+  "theme_colors": {
+    "dark.text": "#abcdef"
+  },
+  "sidebar_hidden": false,
+  "terminal_dock": "bottom",
+  "experiments": [
+    "inline_blame"
+  ],
+  "agents": {
+    "default_agent": "codex",
+    "mode": "",
+    "plan": false,
+    "chat": true,
+    "favorites": [
+      "claude/Opus"
+    ],
+    "providers": {
+      "codex": {
+        "disabled": false,
+        "label": "Mine",
+        "command": "",
+        "model": "",
+        "effort": "",
+        "prompt_flag": "",
+        "resume_flag": ""
+      }
+    },
+    "accounts": [
+      {
+        "id": "a",
+        "agent": "codex",
+        "name": "Work"
+      }
+    ],
+    "selected": {
+      "codex": "a"
+    },
+    "automations": [
+      {
+        "id": "b",
+        "name": "Nightly",
+        "project": "/work/app",
+        "agent": "codex",
+        "prompt": "Run the tests.",
+        "every": "week",
+        "enabled": true,
+        "last_run": 1795682858,
+        "once": false,
+        "completed": false,
+        "model": "",
+        "effort": "",
+        "same_conversation": false,
+        "conversation": ""
+      }
+    ],
+    "skipped_updates": {}
+  },
+  "enabled_language_servers": [
+    "rust"
+  ],
+  "offered_language_servers": [
+    "rust",
+    "go"
+  ],
+  "language_server_programs": {
+    "rust": "/opt/tools/rust-analyzer"
+  },
+  "schema_version": 1
+}

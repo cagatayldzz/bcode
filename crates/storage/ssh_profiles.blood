@@ -1,0 +1,142 @@
+namespace ws.storage
+
+// Named SSH connections (`ssh_profiles.json`). A profile holds where to connect, never a secret:
+// authentication is the user's own `ssh`, and the host key is checked by that program.
+
+/// The default port of SSH.
+pub const DEFAULT_PORT: u64 = 22
+
+/// The largest port number.
+const LARGEST_PORT: u64 = 65535
+
+/// One saved connection.
+@derive(std.Eq)
+pub struct SshProfile {
+    /// What the user calls it; unique within the file.
+    name: str
+    host: str
+    user: Option<str>
+    port: u64
+    /// A private key file to offer first; the key itself stays where it is.
+    identity_file: Option<str>
+}
+
+/// The program and arguments that open a connection.
+pub struct SshCommand { program: str, arguments: Vec<str> }
+
+/// The saved connections.
+@derive(std.Eq)
+pub struct SshProfiles { profiles: Vec<SshProfile> = [] }
+
+/// A host or user name: letters, digits and `. - _ :`, never starting with "-" (`ssh` would read it as an
+/// option).
+fn is_plain_host(text: str) -> bool { text.len() > 0 && !text.starts_with("-") && only_name_bytes(text, ".-_:") }
+
+/// Reads `user@host` or `user@host:port` (or just `host`) into a profile named after the host.
+pub fn SshProfile.parse(text: str) -> SshProfile fails { Refused } {
+    let trimmed = std.text.trim(text)
+    let user: Option<str> = .None
+    let rest = trimmed.clone()
+    let at = try { Option.Some(trimmed.find("@")?) } catch { std.NotFound { .. } => .None }
+    if at is .Some(position) {
+        user = .Some(trimmed[0..position].clone())
+        rest = trimmed[position + 1..trimmed.len()].clone()
+    }
+    let host = rest.clone()
+    let port = DEFAULT_PORT
+    // Only a single colon separates a port; an address with more of them is an IPv6 address.
+    let parts = rest.split(":")
+    if parts.len() == 2 {
+        host = parts[0].clone()
+        port = try { std.num.parse_u64(parts[1])? } catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        if port == 0 || port > LARGEST_PORT { fail Refused { message: "The port must be a number from 1 to 65535." } }
+    }
+    let profile = SshProfile { name: host.clone(), host: host.clone(), user, port, identity_file: .None }
+    profile.check()?
+    profile
+}
+
+/// Refuses what could not be a connection, or would be read by `ssh` as something else.
+pub fn SshProfile.check(profile: SshProfile) fails { Refused } {
+    if std.text.trim(profile.name).len() == 0 { fail Refused { message: "A connection needs a name." } }
+    if !is_plain_host(profile.host) { fail Refused { message: "\"${profile.host}\" is not a host name or address." } }
+    if profile.user is .Some(user) && !is_plain_host(user) { fail Refused { message: "The user name may only have letters, digits and . - _" } }
+    if profile.identity_file is .Some(file) && (file.starts_with("-") || file.contains("\n")) { fail Refused { message: "The key file is not a path." } }
+}
+
+/// The command that opens this connection. `--` ends the options, so nothing after it can be one.
+pub fn SshProfile.command(profile: SshProfile) -> SshCommand fails { Refused } {
+    profile.check()?
+    let arguments: Vec<str> = []
+    if profile.port != DEFAULT_PORT {
+        arguments.push("-p")
+        arguments.push("${profile.port}")
+    }
+    if profile.identity_file is .Some(file) {
+        arguments.push("-i")
+        arguments.push(file.clone())
+    }
+    arguments.push("--")
+    if profile.user is .Some(user) { arguments.push("$user@${profile.host}") } else { arguments.push(profile.host.clone()) }
+    SshCommand { program: "ssh", arguments }
+}
+
+/// No connection.
+pub fn SshProfiles.new() -> SshProfiles { SshProfiles { profiles: [] } }
+
+/// The file shared by every profile of the app.
+pub fn SshProfiles.default_path() -> str needs { std.sys.Env } { std.path.join(data_dir(), "ssh_profiles.json") }
+
+/// Reads the connections; a missing or damaged file gives none, and one that does not pass `check` is
+/// skipped.
+pub fn SshProfiles.load(path: str) -> SshProfiles needs { std.sys.Fs } {
+    let saved = SshProfiles.new()
+    let .Some(root) = read_document(path, .SshProfiles) else { return saved }
+    for item in items_of(value_at(root, "profiles")) {
+        let .Some(name) = text_at(item, "name") else { continue }
+        let .Some(host) = text_at(item, "host") else { continue }
+        let port = number_at(item, "port") ?? DEFAULT_PORT
+        if port == 0 || port > LARGEST_PORT { port = DEFAULT_PORT }
+        let profile = SshProfile { name: name.clone(), host: host.clone(), user: text_at(item, "user"), port, identity_file: text_at(item, "identity_file") }
+        let usable = try {
+            profile.check()?
+            true
+        } catch { Refused { .. } => false }
+        if usable { saved.profiles.push(move profile) }
+    }
+    saved
+}
+
+/// Persists the connections.
+pub fn SshProfiles.save(saved: SshProfiles, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let profiles: Vec<std.json.Value> = []
+    for profile in saved.profiles {
+        profiles.push(object_value([
+            member("name", text_value(profile.name))
+            member("host", text_value(profile.host))
+            member("user", optional_value(profile.user))
+            member("port", number_value(profile.port))
+            member("identity_file", optional_value(profile.identity_file))]))
+    }
+    write_document(path, .SshProfiles, object_value([member("profiles", list_value(move profiles))]))?
+}
+
+/// Forgets a connection; returns whether there was one.
+pub fn SshProfiles.remove(mut saved: SshProfiles, name: str) -> bool {
+    let before = saved.profiles.len()
+    let profiles: Vec<SshProfile> = []
+    for profile in saved.profiles {
+        if profile.name != name { profiles.push(profile.clone()) }
+    }
+    saved.profiles = profiles
+    saved.profiles.len() != before
+}
+
+/// Adds a connection, replacing the one with the same name.
+pub fn SshProfiles.upsert(mut saved: SshProfiles, profile: SshProfile) {
+    let _replaced = saved.remove(profile.name)
+    saved.profiles.push(profile.clone())
+}

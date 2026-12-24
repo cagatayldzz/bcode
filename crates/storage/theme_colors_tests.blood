@@ -1,0 +1,38 @@
+namespace ws.storage
+
+/// Why a theme file is refused, or empty when it is accepted.
+fn theme_refusal(text: str) -> str {
+    try {
+        let _colors = import_theme(text)?
+        ""
+    } catch { Refused { message } => message.clone() }
+}
+
+test "a theme survives export and import" {
+    let colors = TextMap.new()
+    colors.set("dark.background", "#101010")
+    colors.set("light.text", "#222222")
+    let back = try { import_theme(export_theme(colors))? } catch { Refused { .. } => TextMap.new() }
+    assert back == colors
+}
+
+test "a malformed theme file says what is wrong" {
+    assert theme_refusal("nope").contains("not a theme file")
+    assert theme_refusal("[]").contains("not a theme file")
+    assert theme_refusal(r#"{"sepia":{}}"#).contains("appearance")
+    assert theme_refusal(r##"{"dark":{"glow":"#ffffff"}}"##).contains("glow")
+    assert theme_refusal(r#"{"dark":{"text":"red"}}"#).contains("dark.text")
+    assert theme_refusal(r#"{"dark":{}}"#).contains("no color")
+}
+
+test "malformed theme settings are dropped when the preferences load" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        std.sys.write_text(file, r##"{"theme":7,"theme_colors":{"dark.text":"#abcdef","dark.glow":"#000000","light.text":"blue","x":1}}"##)?
+        let loaded = Preferences.load(file)
+        assert loaded.theme == .System
+        assert loaded.theme_colors.len() == 1 && loaded.theme_colors.get("dark.text") == .Some("#abcdef")
+    }
+}

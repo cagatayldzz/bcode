@@ -12,6 +12,7 @@ crates/language     ws.language: language server client, workspace edits, format
 crates/terminal     ws.terminal: shell sessions (PTY, emulation), key and mouse encoding, project scripts
 crates/version      ws.version: release version comparison
 crates/crypto       ws.crypto: Argon2id, XChaCha20-Poly1305, Ed25519 (vendored C, FFI)
+crates/storage      ws.storage: what is kept on disk (profiles, projects, preferences, trust, recovery)
 crates/product      ws.product: the product's name, generated from product.toml
 tools/genproduct    ws.genproduct: writes crates/product/generated.blood
 scripts/build       build helpers: the pinned TypeScript language server for the app bundle

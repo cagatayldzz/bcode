@@ -1,0 +1,54 @@
+namespace ws.storage
+
+/// Whether the connection text is refused.
+fn refuses_connection(text: str) -> bool {
+    try {
+        let _profile = SshProfile.parse(text)?
+        false
+    } catch { Refused { .. } => true }
+}
+
+/// The connection a text names, or an empty one.
+fn connection(text: str) -> SshProfile {
+    try { SshProfile.parse(text)? } catch { Refused { .. } => SshProfile { name: "", host: "", user: .None, port: 0, identity_file: .None } }
+}
+
+/// The arguments of the command, or none when it is refused.
+fn arguments_of(profile: SshProfile) -> Vec<str> {
+    try { profile.command()?.arguments.clone() } catch { Refused { .. } => [] }
+}
+
+test "a connection text becomes a profile and a command" {
+    let profile = connection("deploy@build.example.com:2222")
+    assert profile.user == .Some("deploy") && profile.host == "build.example.com" && profile.port == 2222
+    assert arguments_of(profile) == ["-p", "2222", "--", "deploy@build.example.com"]
+    assert arguments_of(connection("example.com")) == ["--", "example.com"]
+}
+
+test "text that ssh would read as an option is refused" {
+    for bad in ["-oProxyCommand=touch /tmp/x", "host;rm -rf", "user@-host", "host:99999", "host:0", "", "a b"] { assert refuses_connection(bad) }
+    let profile = connection("example.com")
+    profile.identity_file = .Some("-oProxyCommand=x")
+    assert arguments_of(profile).is_empty()
+}
+
+test "connections survive a save and a hand-edited bad one is skipped" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("ssh_profiles.json")?
+        let saved = SshProfiles.new()
+        saved.upsert(connection("me@a.example"))
+        let again = connection("me@a.example:2200")
+        again.identity_file = .Some("/keys/id_ed25519")
+        saved.upsert(again)
+        saved.save(file)?
+        let loaded = SshProfiles.load(file)
+        assert loaded.profiles.len() == 1 && loaded.profiles[0].port == 2200 && loaded.profiles[0].identity_file == .Some("/keys/id_ed25519")
+        std.sys.write_text(file, r#"{"schema_version":1,"profiles":[{"name":"x","host":"-oEvil"},{"name":"ok","host":"ok.example"}]}"#)?
+        let cleaned = SshProfiles.load(file)
+        assert cleaned.profiles.len() == 1 && cleaned.profiles[0].name == "ok"
+        assert cleaned.remove("ok")
+        assert !cleaned.remove("ok")
+    }
+}

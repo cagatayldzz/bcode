@@ -1,0 +1,30 @@
+namespace ws.storage
+
+test "the history is bounded, newest first, and survives a restart" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("notifications.json")?
+        let history = NotificationHistory.new()
+        for number in 0..KEPT_NOTIFICATIONS + 10 { history.push(number, "failure $number") }
+        assert history.notices.len() == KEPT_NOTIFICATIONS
+        assert history.notices[0].message == "failure 109"
+        history.save(file)?
+        assert NotificationHistory.load(file) == history
+        std.sys.write_text(file, "{ torn")?
+        std.sys.Fs.remove("$file.bak") ?? ()
+        assert NotificationHistory.load(file).notices.is_empty()
+    }
+}
+
+test "messages are cut and notifications can be dismissed" {
+    let history = NotificationHistory.new()
+    history.push(1, std.text.repeat("ç", LONGEST_MESSAGE + 50))
+    history.push(2, "second")
+    assert history.notices[1].message == std.text.repeat("ç", LONGEST_MESSAGE)
+    assert history.dismiss(0)
+    assert !history.dismiss(5)
+    assert history.notices.len() == 1
+    history.clear()
+    assert history.notices.is_empty()
+}

@@ -1,0 +1,28 @@
+namespace ws.storage
+
+test "a private journal restores the latest draft and its original disk version" {
+    provide { std.sys.Host, ws.crypto.Native } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let profile = dir.join("profile")?
+        let file = dir.join("document-ç-📄.txt")?
+        std.sys.write_text(file, "base")?
+        let base = FileVersion.read(file)?
+        let journal = RecoveryJournal.new(profile)
+        journal.store(Draft { path: file.clone(), text: "first edit", base: base.clone() })?
+        journal.store(Draft { path: file.clone(), text: "latest edit", base: base.clone() })?
+        std.sys.write_text(file, "external edit")?
+        let found = journal.load()?
+        assert found.unreadable == 0 && found.drafts.len() == 1
+        assert found.drafts[0].path == file && found.drafts[0].text == "latest edit" && found.drafts[0].base == base
+        assert RecoveryJournal.new(dir.join("other")?).load()?.drafts.is_empty()
+        assert mode_of(journal.folder)? == 448u16
+        assert mode_of(journal.entry_path(file))? == 384u16
+        // A record under a foreign name is counted, not restored.
+        std.sys.write_text(std.path.join(journal.folder, "bad.json"), "{")?
+        assert journal.load()?.unreadable == 1
+        journal.remove(file)?
+        journal.remove(file)?
+        assert journal.load()?.drafts.is_empty()
+    }
+}

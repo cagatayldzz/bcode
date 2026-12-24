@@ -1,0 +1,96 @@
+namespace ws.storage
+
+/// The name of the field a newer build added.
+const FUTURE: str = "from_the_future"
+
+/// Adds a future field to every object of a document, but not to the maps whose keys are data.
+fn add_future(value: std.json.Value, key: str) -> std.json.Value {
+    if value.is_array() {
+        let items: Vec<std.json.Value> = []
+        for item in items_of(value) { items.push(add_future(item, key)) }
+        return list_value(move items)
+    }
+    if !value.is_object() { return value.clone() }
+    let members = members_of(value)
+    // The `projects` of layouts and environments is keyed by folder, unlike the list of the same name.
+    let is_map = key == "providers" || key == "selected" || key == "theme_colors" || key == "language_server_programs" || (key == "projects" && members.len() > 0 && members[0].key.starts_with("/"))
+    for item in mut members {
+        let changed = add_future(item.value, item.key)
+        item.value = changed
+    }
+    if !is_map { members.push(member(FUTURE, object_value([member("kept", bool_value(true))]))) }
+    object_value(members)
+}
+
+/// Fails for the first future field of `before` that `after` lost.
+fn check_kept(before: std.json.Value, after: std.json.Value, at: str) needs { std.test.Asserts } {
+    if before.is_object() {
+        for item in members_of(before) {
+            if item.key == FUTURE {
+                if !same_json(value_at(after, item.key), item.value) { std.test.fail_msg("$at.${item.key} was removed") }
+            } else if has_member(after, item.key) {
+                check_kept(item.value, value_at(after, item.key), "$at.${item.key}")
+            }
+        }
+    } else if before.is_array() {
+        let mine = items_of(before)
+        let theirs = items_of(after)
+        for i in 0..mine.len() { check_kept(mine[i], theirs[i], "$at[$i]") }
+    }
+}
+
+/// Writes a document as a newer build would, loads and saves it, and expects every future field to be there.
+fn survives(name: str, file: str, written: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let document = add_future(parse_json(written) ?? .Null, "")
+    std.sys.write_text(file, document.encode())?
+    load_and_save(name, file)?
+    check_kept(document, read_json(file) ?? .Null, name)
+}
+
+test "saving a document keeps the fields a newer build added, however deep" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("document.json")?
+        survives("projects.json", file, r#"{"schema_version":1,"projects":[{"path":"/work/a","editor":{"tab_size":4},"actions":[{"name":"Build","command":"make"}]}],"categories":[{"id":"one","name":"One"}]}"#)?
+        survives("preferences.json", file, r##"{"schema_version":1,"theme_colors":{"light.text":"#000000","light.from_later":"#ffffff"},"agents":{"providers":{"claude":{"label":"Mine"}},"accounts":[{"id":"a","agent":"claude","name":"Work"}],"automations":[{"id":"b","name":"Nightly"}]}}"##)?
+        // A color this build does not offer is a field it does not know either.
+        assert text_at(value_at(read_json(file) ?? .Null, "theme_colors"), "light.from_later") == .Some("#ffffff")
+        survives("profiles.json", file, r#"{"profiles":[{"id":"default","name":"Default"}]}"#)?
+        survives("recent.json", file, r#"{"files":[{"profile":"default","path":"/a"}],"projects":[]}"#)?
+        survives("trust.json", file, r#"{"projects":["/work"],"grants":[{"secret":"TOKEN","project":null,"process":"shell"}]}"#)?
+        survives("notifications.json", file, r#"{"notices":[{"time":1,"message":"m"}]}"#)?
+        survives("keybindings.json", file, r#"{"bindings":[{"action":"a::B","keys":"cmd-b"}]}"#)?
+        survives("ssh_profiles.json", file, r#"{"profiles":[{"name":"box","host":"example.org","port":22}]}"#)?
+        survives("window.json", file, r#"{"x":1.0,"y":2.0,"width":800.0,"height":600.0}"#)?
+        survives("terminal_layouts.json", file, r#"{"projects":{"/work":{"active":0,"tabs":[{"columns":true,"first":{"directory":"/a"},"second":{"directory":"/b"}}]}}}"#)?
+        // The profiles and their variables are data, so only the project's own entry gets a field.
+        std.sys.write_text(file, r#"{"projects":{"/work":{"active":"default","profiles":{"default":{}},"from_the_future":1}}}"#)?
+        Environments.load(file).save(file)?
+        let project = value_at(value_at(read_json(file) ?? .Null, "projects"), "/work")
+        assert number_at(project, "from_the_future") == .Some(1u64)
+        std.sys.write_text(file, add_future(parse_json(r#"{"accounts":[{"provider":"github","host":"github.com"}]}"#) ?? .Null, "").encode())?
+        write_document(file, .Accounts, parse_json(r#"{"accounts":[{"provider":"github","host":"github.com","organization":null}]}"#) ?? .Null)?
+        assert has_member(items_of(value_at(read_json(file) ?? .Null, "accounts"))[0], FUTURE)
+    }
+}
+
+test "removed entries stay removed and renamed ones keep their fields" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("projects.json")?
+        std.sys.write_text(file, add_future(parse_json(r#"{"projects":[{"path":"/a"},{"path":"/b"}]}"#) ?? .Null, "").encode())?
+        let list = ProjectList.load(file)
+        assert list.relocate("/b", "/c")
+        list.save(file)?
+        let second = items_of(value_at(read_json(file) ?? .Null, "projects"))[1]
+        assert text_at(second, "path") == .Some("/c")
+        assert has_member(second, FUTURE)
+        list.remove("/a")
+        list.save(file)?
+        let left = items_of(value_at(read_json(file) ?? .Null, "projects"))
+        assert left.len() == 1
+        assert text_at(left[0], "path") == .Some("/c")
+    }
+}

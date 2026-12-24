@@ -1,0 +1,204 @@
+namespace ws.storage
+
+// Named sets of plain environment variables per project (`environments.json`). One set is active, and its
+// variables are added to the processes started in the project. They are not secrets.
+
+/// The most variables one profile holds.
+pub const MAX_VARIABLES: u64 = 100
+
+/// The longest value kept, in bytes.
+pub const MAX_VALUE: u64 = 4096
+
+/// The name of the profile a project starts with.
+pub const DEFAULT_ENVIRONMENT: str = "default"
+
+/// One named set of variables.
+@derive(std.Eq)
+pub struct EnvironmentProfile { name: str, variables: TextMap }
+
+/// The profiles of one project.
+@derive(std.Eq)
+pub struct ProjectEnvironments {
+    project: str
+    /// The profile whose variables processes receive.
+    active: str
+    /// In the order of their names.
+    profiles: Vec<EnvironmentProfile> = []
+}
+
+/// The environments of every project, in the order of the project paths.
+@derive(std.Eq)
+pub struct Environments { projects: Vec<ProjectEnvironments> = [] }
+
+/// No project.
+pub fn Environments.new() -> Environments { Environments { projects: [] } }
+
+/// Whether `name` can name a variable: letters, digits and `_`, not starting with a digit.
+fn valid_variable_name(name: str) -> bool { name.len() > 0 && !is_ascii_digit(name.byte(0)) && only_name_bytes(name, "_") }
+
+/// Whether `name` can name an environment profile: short, printable, without path characters.
+fn valid_environment_name(name: str) -> bool { name.len() > 0 && name.len() <= 40 && only_name_bytes(name, "-_.") }
+
+/// Whether a value can be passed to a program.
+fn valid_variable_value(value: str) -> bool { value.len() <= MAX_VALUE && !value.contains("\0") && !value.contains("\n") }
+
+/// The variables of a profile.
+pub fn ProjectEnvironments.variables(environments: ProjectEnvironments, profile: str) -> Option<TextMap> {
+    for known in environments.profiles {
+        if known.name == profile { return .Some(known.variables.clone()) }
+    }
+    .None
+}
+
+/// Puts the variables of a profile in place, keeping the order of the names.
+fn ProjectEnvironments.put(mut environments: ProjectEnvironments, profile: str, variables: TextMap) {
+    let profiles: Vec<EnvironmentProfile> = []
+    let placed = false
+    for known in environments.profiles {
+        if !placed && std.text.cmp(profile, known.name) is .Less {
+            profiles.push(EnvironmentProfile { name: profile.clone(), variables: variables.clone() })
+            placed = true
+        }
+        if known.name == profile {
+            profiles.push(EnvironmentProfile { name: profile.clone(), variables: variables.clone() })
+            placed = true
+        } else {
+            profiles.push(known.clone())
+        }
+    }
+    if !placed { profiles.push(EnvironmentProfile { name: profile.clone(), variables: variables.clone() }) }
+    environments.profiles = profiles
+}
+
+/// The environments file shared by every profile of the app.
+pub fn Environments.default_path() -> str needs { std.sys.Env } { std.path.join(data_dir(), "environments.json") }
+
+/// The environments of one project.
+pub fn Environments.of_project(environments: Environments, project: str) -> Option<ProjectEnvironments> {
+    for known in environments.projects {
+        if known.project == project { return .Some(known.clone()) }
+    }
+    .None
+}
+
+/// The environments of one project, or the ones a new project starts with.
+fn Environments.or_new(environments: Environments, project: str) -> ProjectEnvironments {
+    environments.of_project(project) ?? ProjectEnvironments { project: project.clone(), active: DEFAULT_ENVIRONMENT.clone(), profiles: [] }
+}
+
+/// Puts the environments of a project in place, keeping the order of the paths.
+fn Environments.put(mut environments: Environments, project: ProjectEnvironments) {
+    let projects: Vec<ProjectEnvironments> = []
+    let placed = false
+    for known in environments.projects {
+        if !placed && compare_paths(project.project, known.project) is .Less {
+            projects.push(project.clone())
+            placed = true
+        }
+        if known.project == project.project {
+            projects.push(project.clone())
+            placed = true
+        } else {
+            projects.push(known.clone())
+        }
+    }
+    if !placed { projects.push(project.clone()) }
+    environments.projects = projects
+}
+
+/// Reads the environments; a missing or damaged file gives none, and a variable or profile that is not
+/// valid is skipped.
+pub fn Environments.load(path: str) -> Environments needs { std.sys.Fs } {
+    let result = Environments.new()
+    let .Some(root) = read_document(path, .Environments) else { return result }
+    for item in members_of(value_at(root, "projects")) {
+        let project = result.or_new(item.key)
+        for profile in members_of(value_at(item.value, "profiles")) {
+            if !valid_environment_name(profile.key) { continue }
+            let variables = TextMap.new()
+            for entry in members_of(profile.value) {
+                if variables.len() >= MAX_VARIABLES || !valid_variable_name(entry.key) { continue }
+                if entry.value.as_str() is .Some(value) && valid_variable_value(value) { variables.set(entry.key, value) }
+            }
+            project.put(profile.key, variables)
+        }
+        if text_at(item.value, "active") is .Some(active) && valid_environment_name(active) { project.active = active.clone() }
+        result.put(project)
+    }
+    result
+}
+
+/// Persists the environments.
+pub fn Environments.save(environments: Environments, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let projects: Vec<Member> = []
+    for project in environments.projects {
+        let profiles: Vec<Member> = []
+        for profile in project.profiles { profiles.push(member(profile.name, profile.variables.to_json())) }
+        projects.push(member(project.project, object_value([member("active", text_value(project.active)), member("profiles", object_value(profiles))])))
+    }
+    write_document(path, .Environments, object_value([member("projects", object_value(projects))]))?
+}
+
+/// The refusal for a profile name that cannot be used.
+fn bad_environment_name() -> Refused { Refused { message: "A profile name has letters, digits, - _ and . only (at most 40)." } }
+
+/// Sets a variable in a profile of a project, creating the profile. A name or value that could not be passed
+/// to a program, or a profile that is full, is refused with the reason.
+pub fn Environments.set(mut environments: Environments, project: str, profile: str, name: str, value: str) fails { Refused } {
+    if !valid_environment_name(profile) { fail bad_environment_name() }
+    if !valid_variable_name(name) { fail Refused { message: "\"$name\" is not a variable name: letters, digits and _, not starting with a digit." } }
+    if !valid_variable_value(value) { fail Refused { message: "The value is too long or has a line break." } }
+    let entry = environments.or_new(project)
+    let variables = entry.variables(profile) ?? TextMap.new()
+    if variables.len() >= MAX_VARIABLES && variables.get(name).is_none() { fail Refused { message: "A profile holds at most $MAX_VARIABLES variables." } }
+    variables.set(name, value)
+    entry.put(profile, variables)
+    environments.put(entry)
+}
+
+/// Removes a variable; returns whether it was there.
+pub fn Environments.remove(mut environments: Environments, project: str, profile: str, name: str) -> bool {
+    let .Some(entry) = environments.of_project(project) else { return false }
+    let .Some(variables) = entry.variables(profile) else { return false }
+    if !variables.remove(name) { return false }
+    entry.put(profile, variables)
+    environments.put(entry)
+    true
+}
+
+/// Makes a profile the active one of a project, creating it empty if it is new.
+pub fn Environments.activate(mut environments: Environments, project: str, profile: str) fails { Refused } {
+    if !valid_environment_name(profile) { fail bad_environment_name() }
+    let entry = environments.or_new(project)
+    let variables = entry.variables(profile) ?? TextMap.new()
+    entry.put(profile, variables)
+    entry.active = profile.clone()
+    environments.put(entry)
+}
+
+/// The variables a process started in the project receives: those of its active profile.
+pub fn Environments.active_variables(environments: Environments, project: str) -> Vec<TextEntry> {
+    let .Some(entry) = environments.of_project(project) else { return [] }
+    let .Some(variables) = entry.variables(entry.active) else { return [] }
+    variables.entries.clone()
+}
+
+/// The names of the profiles of a project.
+pub fn Environments.profile_names(environments: Environments, project: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(entry) = environments.of_project(project) else { return names }
+    for profile in entry.profiles { names.push(profile.name.clone()) }
+    names
+}
+
+/// The active profile of a project.
+pub fn Environments.active_profile(environments: Environments, project: str) -> str { environments.or_new(project).active.clone() }
+
+/// Forgets a project's environments, as when it is removed from the list.
+pub fn Environments.forget(mut environments: Environments, project: str) {
+    let projects: Vec<ProjectEnvironments> = []
+    for known in environments.projects {
+        if known.project != project { projects.push(known.clone()) }
+    }
+    environments.projects = projects
+}

@@ -1,0 +1,79 @@
+namespace ws.storage
+
+// The colors a user can change on top of the built-in appearances, and the file format they travel in. A
+// value is `#rrggbb`; anything else is refused on import and ignored in the preferences. The changed colors
+// are a `TextMap` keyed `light.text` or `dark.background`.
+
+/// The colors that can be changed, by the name used in files.
+pub const THEME_TOKENS: [str; 12] = ["background", "text", "text_secondary", "surface", "surface_alt", "widget", "border", "accent", "link", "new", "deleted", "modified"]
+
+/// Why something the user wrote or chose cannot be used, in words for the interface.
+pub struct Refused { message: str }
+
+/// Whether `value` is a `#rrggbb` color.
+pub fn is_color(value: str) -> bool {
+    if value.len() != 7 || !value.starts_with("#") { return false }
+    for i in 1..value.len() {
+        let byte = std.text.ascii_lower(value.byte(i))
+        if !(is_ascii_digit(byte) || (byte >= 97u8 && byte <= 102u8)) { return false }
+    }
+    true
+}
+
+/// Whether `token` is one of `THEME_TOKENS`.
+fn is_theme_token(token: str) -> bool {
+    for known in THEME_TOKENS {
+        if token == known { return true }
+    }
+    false
+}
+
+/// Whether `key` names a color of one of the appearances.
+pub fn is_theme_key(key: str) -> bool {
+    let parts = key.split(".")
+    parts.len() == 2 && (parts[0] == "light" || parts[0] == "dark") && is_theme_token(parts[1])
+}
+
+/// The valid entries of a JSON object; the rest is dropped.
+fn valid_colors(value: std.json.Value) -> TextMap {
+    let colors = TextMap.new()
+    for item in members_of(value) {
+        if !is_theme_key(item.key) { continue }
+        if item.value.as_str() is .Some(color) && is_color(color) { colors.set(item.key, color) }
+    }
+    colors
+}
+
+/// The changed colors of one appearance, keyed by token.
+fn colors_of_mode(colors: TextMap, mode: str) -> std.json.Value {
+    let members: Vec<Member> = []
+    let prefix = "$mode."
+    for entry in colors.entries {
+        if entry.key.starts_with(prefix) { members.push(member(entry.key[prefix.len()..entry.key.len()].clone(), text_value(entry.value))) }
+    }
+    object_value(members)
+}
+
+/// The changed colors as a theme file.
+pub fn export_theme(colors: TextMap) -> str {
+    pretty_json(object_value([member("light", colors_of_mode(colors, "light")), member("dark", colors_of_mode(colors, "dark"))]))
+}
+
+/// Reads a theme file. Unlike loading the preferences it says what is wrong instead of dropping it.
+pub fn import_theme(text: str) -> TextMap fails { Refused } {
+    let .Some(root) = parse_json(text) else { fail Refused { message: "This is not a theme file: it is not valid JSON." } }
+    if !root.is_object() { fail Refused { message: "This is not a theme file: it should hold \"light\" and \"dark\" colors." } }
+    let colors = TextMap.new()
+    for mode in members_of(root) {
+        if mode.key != "light" && mode.key != "dark" { fail Refused { message: "\"${mode.key}\" is not an appearance; use \"light\" or \"dark\"." } }
+        if !mode.value.is_object() { fail Refused { message: "\"${mode.key}\" should hold colors by name." } }
+        for item in members_of(mode.value) {
+            if !is_theme_token(item.key) { fail Refused { message: "\"${item.key}\" is not a color that can be changed." } }
+            let color = item.value.as_str() ?? ""
+            if !is_color(color) { fail Refused { message: "${mode.key}.${item.key} should be a color like #1f2328." } }
+            colors.set("${mode.key}.${item.key}", color)
+        }
+    }
+    if colors.is_empty() { fail Refused { message: "The theme file changes no color." } }
+    colors
+}

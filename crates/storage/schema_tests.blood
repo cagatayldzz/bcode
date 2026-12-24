@@ -1,0 +1,79 @@
+namespace ws.storage
+
+test "old project lists are migrated and the original is kept" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("projects.json")?
+        let original = r#"{ "projects": ["/work/a"], "active": "/work/a" }"#
+        std.sys.write_text(file, original)?
+        let document = read_document(file, .Projects) ?? .Null
+        assert text_at(items_of(value_at(document, "projects"))[0], "path") == .Some("/work/a")
+        assert document_version(document) == Document.Projects.version()
+        // Reading does not rewrite the file, and a second read changes neither the result nor the backup.
+        assert std.sys.Fs.read_text(file)? == original
+        assert same_json(read_document(file, .Projects) ?? .Null, document)
+        assert std.sys.Fs.read_text("$file.v0.bak")? == original
+        let list = ProjectList.load(file)
+        assert list.projects.len() == 1
+        list.save(file)?
+        assert document_version(read_json(file) ?? .Null) == 1
+        assert std.sys.Fs.read_text("$file.v0.bak")? == original
+    }
+}
+
+test "a change of version alone needs no backup" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        std.sys.write_text(file, r#"{ "theme": "dark" }"#)?
+        assert text_at(read_document(file, .Preferences) ?? .Null, "theme") == .Some("dark")
+        assert !std.sys.Fs.exists("$file.v0.bak")?
+    }
+}
+
+test "unknown fields and newer versions survive a save, retired ones do not" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("preferences.json")?
+        std.sys.write_text(file, r#"{ "schema_version": 7, "theme": "dark", "from_the_future": [1] }"#)?
+        write_document(file, .Preferences, object_value([member("theme", text_value("light"))]))?
+        let expected = parse_json(r#"{ "schema_version": 7, "theme": "light", "from_the_future": [1] }"#) ?? .Null
+        assert same_json(read_json(file) ?? .Null, expected)
+        let commit = dir.join("commit.json")?
+        std.sys.write_text(commit, r#"{ "api_key": "plain", "model": "m" }"#)?
+        write_document(commit, .Commit, object_value([member("model", text_value("n"))]))?
+        assert !has_member(read_json(commit) ?? .Null, "api_key")
+    }
+}
+
+test "damaged data falls back to the backup and an interrupted migration restarts" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("projects.json")?
+        let original = r#"{ "projects": ["/work/a"], "extra": true }"#
+        std.sys.write_text("$file.bak", original)?
+        std.sys.write_text(file, "{ torn")?
+        for _round in 0..2u64 {
+            let document = read_document(file, .Projects) ?? .Null
+            assert text_at(items_of(value_at(document, "projects"))[0], "path") == .Some("/work/a")
+        }
+        assert std.sys.Fs.exists("$file.corrupt")?
+        assert !std.sys.Fs.exists(file)?
+        assert std.sys.Fs.read_text("$file.v0.bak")? == original
+        ProjectList.load(file).save(file)?
+        assert bool_at(read_document(file, .Projects) ?? .Null, "extra", false)
+    }
+}
+
+test "every document has its own name and a version" {
+    let names = TextMap.new()
+    for document in DOCUMENTS {
+        names.set(document.file_name(), "")
+        assert document.version() > 0
+    }
+    assert names.len() == DOCUMENTS.len()
+}

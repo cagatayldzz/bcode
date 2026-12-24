@@ -1,0 +1,197 @@
+namespace ws.storage
+
+// Versions the JSON documents the app keeps: their schemas, their ordered migrations, and the reading and
+// writing that applies both.
+
+/// The key a document stores its schema version under. A file without it is version 0.
+pub const VERSION_KEY: str = "schema_version"
+
+/// The versioned documents. `secrets.json` is a list at its root and stays unversioned.
+@derive(Copy, std.Eq)
+pub enum Document { Preferences, Projects, Profiles, Window, Recent, Trust, Accounts, Extensions, Commit, Notifications, Keybindings, SshProfiles, Environments, TerminalLayouts }
+
+/// Every versioned document.
+pub const DOCUMENTS: [Document; 14] = [Document.Preferences, Document.Projects, Document.Profiles, Document.Window, Document.Recent, Document.Trust, Document.Accounts, Document.Extensions, Document.Commit, Document.Notifications, Document.Keybindings, Document.SshProfiles, Document.Environments, Document.TerminalLayouts]
+
+/// The name of the file.
+pub fn Document.file_name(document: Document) -> str {
+    match document {
+        .Preferences => "preferences.json"
+        .Projects => "projects.json"
+        .Profiles => "profiles.json"
+        .Window => "window.json"
+        .Recent => "recent.json"
+        .Trust => "trust.json"
+        .Accounts => "accounts.json"
+        .Extensions => "extensions.json"
+        .Commit => "commit.json"
+        .Notifications => "notifications.json"
+        .Keybindings => "keybindings.json"
+        .SshProfiles => "ssh_profiles.json"
+        .Environments => "environments.json"
+        .TerminalLayouts => "terminal_layouts.json"
+    }
+}
+
+/// The version this build writes: the number of migrations the document has had.
+pub fn Document.version(document: Document) -> u64 { 1 }
+
+/// Keys an earlier version wrote that must never be carried over into a saved document. The plain-text key
+/// of earlier commit settings lives in the credential store.
+fn Document.is_retired(document: Document, key: str) -> bool { document == .Commit && key == "api_key" }
+
+/// One step from a version to the next. It gives the same result when run again on its own output, because
+/// a document is migrated on every read until something saves it.
+fn Document.migrate_step(document: Document, root: std.json.Value, from: u64) -> std.json.Value {
+    // The first version of most documents only adds the version number. The oldest project lists held
+    // plain paths, which version 1 makes into objects.
+    if document != .Projects || from != 0 || !value_at(root, "projects").is_array() { return root.clone() }
+    let projects: Vec<std.json.Value> = []
+    for item in items_of(value_at(root, "projects")) {
+        if item.is_str() { projects.push(object_value([member("path", item)])) } else { projects.push(item.clone()) }
+    }
+    with_member(root, "projects", list_value(move projects))
+}
+
+/// The top-level fields that hold objects, with their layout, so that unknown fields inside them survive a
+/// save. Every field a build writes is listed: one that is missing would come back after being removed.
+fn Document.nested(document: Document) -> Vec<Field> {
+    match document {
+        .Preferences => [Field { name: "agents", shape: agent_shape() }, Field { name: "theme_colors", shape: .ThemeKeys }]
+        .Projects => [
+            Field { name: "projects", shape: items_shape(["path"], project_shape()) },
+            Field { name: "categories", shape: items_shape(["id"], plain_shape(["id", "name", "collapsed"])) }]
+        .Profiles => [Field { name: "profiles", shape: items_shape(["id"], plain_shape(["id", "name"])) }]
+        .Recent => [
+            Field { name: "files", shape: items_shape(["profile", "path"], plain_shape(["profile", "path"])) },
+            Field { name: "projects", shape: items_shape(["profile", "path"], plain_shape(["profile", "path"])) }]
+        .Trust => [Field { name: "grants", shape: items_shape(["secret", "project", "process"], plain_shape(["secret", "project", "process"])) }]
+        .Accounts => [Field { name: "accounts", shape: items_shape(["provider", "host", "organization"], plain_shape(["provider", "host", "organization", "username", "issue"])) }]
+        .Notifications => [Field { name: "notices", shape: items_shape(["time", "message"], plain_shape(["time", "message"])) }]
+        .Keybindings => [Field { name: "bindings", shape: items_shape(["action"], plain_shape(["action", "keys"])) }]
+        .SshProfiles => [Field { name: "profiles", shape: items_shape(["name"], plain_shape(["name", "host", "user", "port", "identity_file"])) }]
+        .Environments => [Field { name: "projects", shape: entries_shape(plain_shape(["active", "profiles"])) }]
+        .TerminalLayouts => [Field { name: "projects", shape: entries_shape(layout_shape()) }]
+        .Window | .Extensions | .Commit => []
+    }
+}
+
+/// The layout of one project of `projects.json`.
+fn project_shape() -> Shape {
+    let fields = plain_fields(["path", "category", "name", "icon", "color", "favorite", "listed", "pinned", "disabled_assistants", "favorite_branches", "bookmarked_commits", "remote_url"])
+    fields.push(Field { name: "editor", shape: plain_shape(["tab_size", "hard_tabs", "line_endings", "format_on_save"]) })
+    fields.push(Field { name: "actions", shape: items_shape(["name"], plain_shape(["name", "icon", "command", "right"])) })
+    .Fields { fields }
+}
+
+/// The layout of the `agents` object of the preferences.
+fn agent_shape() -> Shape {
+    let fields = plain_fields(["default_agent", "mode", "plan", "chat", "favorites"])
+    fields.push(Field { name: "providers", shape: entries_shape(plain_shape(["disabled", "label", "command", "model", "effort", "prompt_flag", "resume_flag"])) })
+    fields.push(Field { name: "accounts", shape: items_shape(["id"], plain_shape(["id", "agent", "name"])) })
+    fields.push(Field { name: "selected", shape: .Value })
+    fields.push(Field { name: "automations", shape: items_shape(["id"], plain_shape(["id", "name", "project", "agent", "prompt", "every", "enabled", "last_run", "once", "completed", "model", "effort", "same_conversation", "conversation"])) })
+    .Fields { fields }
+}
+
+/// The layout of one project of `terminal_layouts.json`.
+fn layout_shape() -> Shape {
+    let fields = plain_fields(["active"])
+    fields.push(Field { name: "tabs", shape: items_shape([], .TerminalNode) })
+    .Fields { fields }
+}
+
+/// The version a document claims; a missing or unusable value means it predates versions.
+pub fn document_version(root: std.json.Value) -> u64 { number_at(root, VERSION_KEY) ?? 0 }
+
+/// Brings a document that was read from somewhere else (a backup) up to the current version, in memory
+/// only. A document from a newer build is returned as it is.
+pub fn migrate_document(document: Document, root: std.json.Value) -> std.json.Value {
+    let from = document_version(root)
+    if from >= document.version() { return root.clone() }
+    let migrated = root.clone()
+    for step in from..document.version() { migrated = document.migrate_step(migrated, step) }
+    with_member(migrated, VERSION_KEY, number_value(document.version()))
+}
+
+/// Brings a document that was just read up to the current version. Nothing is written to `path`: the
+/// migrated document reaches the disk with the next save. When a migration changes the content, the
+/// original is first copied to `<name>.v<old>.bak`, once, so an upgrade can be undone.
+pub fn migrate(path: str, document: Document, root: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let from = document_version(root)
+    if from >= document.version() { return root.clone() }
+    let changed = root.clone()
+    for step in from..document.version() { changed = document.migrate_step(changed, step) }
+    let backup = "$path.v$from.bak"
+    if !same_json(changed, root) && !is_file(backup) { keep_original(path, backup, root) }
+    with_member(changed, VERSION_KEY, number_value(document.version()))
+}
+
+/// Saves the bytes that belong to the migration under way. Recovery may have read the backup, or another
+/// writer may have saved the primary, so the content is compared first.
+fn keep_original(path: str, backup: str, root: std.json.Value) needs { std.sys.Fs } {
+    for source in [path.clone(), "$path.bak"] {
+        let _kept: bool = try {
+            let text = std.sys.Fs.read_text(source)?
+            let same = if parse_json(text) is .Some(contents) { same_json(contents, root) } else { false }
+            if same && !std.sys.Fs.exists(backup)? {
+                // Published once, without following links or replacing a concurrent backup.
+                publish_new(backup, std.bytes.of_str(text).view_of(), PRIVATE_MODE)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+    }
+}
+
+/// Reads a document and migrates it; a missing or damaged file, or one that is not an object, gives none.
+pub fn read_document(path: str, document: Document) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(root) = read_json(path) else { return .None }
+    if !root.is_object() { return .None }
+    .Some(migrate(path, document, root))
+}
+
+/// Completes a document about to replace the one at `path`: it is stamped with the version, and keys this
+/// build does not know are carried over, so a newer build that shares the data folder loses nothing.
+pub fn stamped(path: str, document: Document, value: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if !value.is_object() { return value.clone() }
+    let result = value.clone()
+    let version = document.version()
+    let existing = read_for_save(path)
+    if existing.is_object() {
+        version = std.num.max<u64>(version, document_version(existing))
+        let nested = document.nested()
+        for kept in members_of(existing) {
+            if document.is_retired(kept.key) { continue }
+            if !has_member(result, kept.key) {
+                result = with_member(result, kept.key, kept.value)
+                continue
+            }
+            // A field this build also writes may still hold unknown fields further in.
+            for field in nested {
+                if field.name == kept.key {
+                    result = with_member(result, kept.key, carry_unknown(value_at(result, kept.key), kept.value, field.shape))
+                }
+            }
+        }
+    }
+    with_member(result, VERSION_KEY, number_value(version))
+}
+
+/// What is on the disk now, or `null`. After a damaged file was set aside, the backup is the source of the
+/// fields the current build does not know.
+fn read_for_save(path: str) -> std.json.Value needs { std.sys.Fs } {
+    try {
+        parse_json(std.sys.Fs.read_text(path)?) ?? .Null
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound && is_file("$path.corrupt") { read_json_backup(path) ?? .Null } else { .Null }
+        std.Malformed { .. } => .Null
+    }
+}
+
+/// Writes a document with `write_json` after `stamped` has completed it.
+pub fn write_document(path: str, document: Document, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_json(path, stamped(path, document, value))?
+}

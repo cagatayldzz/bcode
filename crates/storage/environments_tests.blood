@@ -1,0 +1,56 @@
+namespace ws.storage
+
+/// Whether setting the variable is refused.
+fn refuses_variable(mut environments: Environments, profile: str, name: str, value: str) -> bool {
+    try {
+        environments.set("/p", profile, name, value)?
+        false
+    } catch { Refused { .. } => true }
+}
+
+test "the active profile supplies the variables and switching changes them" {
+    let environments = Environments.new()
+    assert environments.active_variables("/work/app").is_empty()
+    assert !refuses_variable(mut environments, DEFAULT_ENVIRONMENT, "API_URL", "local")
+    assert !refuses_variable(mut environments, "staging", "API_URL", "staging")
+    assert environments.active_variables("/p")[0].value == "local"
+    try { environments.activate("/p", "staging")? } catch { Refused { .. } => std.test.fail_msg("activate") }
+    assert environments.active_variables("/p")[0].value == "staging"
+    assert environments.active_variables("/work/other").is_empty()
+    try { environments.activate("/p", "fresh")? } catch { Refused { .. } => std.test.fail_msg("activate") }
+    assert environments.active_variables("/p").is_empty()
+    assert environments.profile_names("/p") == ["default", "fresh", "staging"]
+    assert environments.active_profile("/p") == "fresh"
+    assert environments.remove("/p", "staging", "API_URL")
+    assert !environments.remove("/p", "staging", "API_URL")
+}
+
+test "names, values and sizes that cannot reach a program are refused" {
+    let environments = Environments.new()
+    for name in ["", "1A", "A-B", "A B"] { assert refuses_variable(mut environments, "default", name, "x") }
+    assert refuses_variable(mut environments, "default", "A", "line\nbreak")
+    assert refuses_variable(mut environments, "default", "A", "nul\0")
+    assert refuses_variable(mut environments, "bad/profile", "A", "x")
+    for index in 0..MAX_VARIABLES { assert !refuses_variable(mut environments, "default", "V$index", "x") }
+    assert refuses_variable(mut environments, "default", "ONE_MORE", "x")
+    assert !refuses_variable(mut environments, "default", "V0", "y")
+}
+
+test "environments survive a save and a hand-edited file is cleaned" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("environments.json")?
+        let environments = Environments.new()
+        assert !refuses_variable(mut environments, "staging", "MODE", "staging")
+        environments.save(file)?
+        assert Environments.load(file) == environments
+        std.sys.write_text(file, r#"{"schema_version":1,"projects":{"/p":{"active":"../x","profiles":{"ok":{"GOOD":"1","bad name":"2","MULTI":"a\nb","NUM":3},"bad/profile":{"A":"1"}}}}}"#)?
+        let loaded = Environments.load(file)
+        assert loaded.active_profile("/p") == DEFAULT_ENVIRONMENT
+        assert loaded.profile_names("/p") == ["ok"]
+        let project = loaded.of_project("/p") ?? ProjectEnvironments { project: "", active: "", profiles: [] }
+        let variables = project.variables("ok") ?? TextMap.new()
+        assert variables.len() == 1
+    }
+}
